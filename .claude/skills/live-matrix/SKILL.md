@@ -132,6 +132,7 @@ npm run test:live -- --list                        # print the rows and the pref
 10. It loads the first models of each one-model-at-a-time source again.
 11. Real config proof: the two SHA-256 values are the same as in step 2.
 12. `build_evidence.py` writes `evidence.html` and `result.json`.
+    - The builder replaces each local path in captured text with a label (`<run folder>`, `<repo>`, `<local path>/<file name>`). The checks read the raw text. Before a share, the page must have 0 local paths: `grep -cE '/Users/|/home/|/private/|/var/folders|/tmp/|file://|~/\.pi|~/Documents|\.live-matrix' .live-matrix/<date-time>/evidence.html` must print 0.
 13. Cleanup (also on Ctrl-C): stop the `run_model.sh` child, stop the `md-*` tmux sessions of the run (also `md-live`), swap back to llama.cpp when an engine start was sent, load the models again, delete `<run>/agent`, remove the lock.
 
 ## Verify

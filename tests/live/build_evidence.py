@@ -193,9 +193,36 @@ _MASK_RES = [(re.compile(re.escape(host) + ("" if ":" in host else r"(?::\d+)?")
 ]
 
 
+def _home_form(path):
+    """Regex for a folder in each spelling: absolute, with ~, and with the home folder of any user."""
+    home = os.path.expanduser("~")
+    rel = os.path.relpath(path, home) if path.startswith(home + os.sep) else None
+    alt = [re.escape(path)]
+    if rel:
+        alt.append(r"(?:/Users/[^/\s\"'<&]+|/home/[^/\s\"'<&]+|~)/" + re.escape(rel))
+    return re.compile("(?:" + "|".join(alt) + ")")
+
+
+_REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+_LABEL_RES = [(_home_form(HERE), "<run folder>"), (_home_form(_REPO), "<repo>")]
+_LOCAL_RE = re.compile(r"(?:(?:/Users|/home)/[^/\s\"'<&]+|/private/tmp|/private/var|/var/folders|/tmp|/opt|/usr|/etc|/Applications|/Volumes|~)/[^\s\"'<&`]*")
+
+
+def _local_name(m):
+    last = [x for x in m.group(0).split("/") if x]
+    return "<local path>/" + last[-1] if len(last) > 1 else m.group(0)
+
+
+def scrub_paths(s):
+    """Output stage only: replace each local path with a label. The checks read the raw text."""
+    for rx, rep in _LABEL_RES + _PATH_RES[:3]:
+        s = rx.sub(rep, s)
+    return _LOCAL_RE.sub(_local_name, s)
+
+
 def clean(s):
     """Remove local paths, IP addresses and strings that look like a key."""
-    s = str(s)
+    s = scrub_paths(str(s))
     for rx, rep in _PATH_RES + _MASK_RES:
         s = rx.sub(rep, s)
     return s
@@ -897,7 +924,7 @@ _TEXT_RE = re.compile(r'(<text\b[^>]*?textLength=")([\d.]+)("[^>]*>)([^<]*)(</te
 
 def _fix_text(m):
     old = m.group(4)
-    new = clean(old)
+    new = clean(old).replace("<", "&lt;")                             # the old text has no "<"; a label must show as text
     if new == old:
         return m.group(0)
     n_old, n_new = len(html.unescape(old)) or 1, len(html.unescape(new))
@@ -912,7 +939,7 @@ def inline_svg(path):
     svg = re.sub(r"<!--.*?-->", "", svg, flags=re.S)
     svg = re.sub(r"@font-face\s*\{.*?\}", "", svg, flags=re.S)          # no external font
     svg = _TEXT_RE.sub(_fix_text, svg)                                  # mask paths, keep the column width
-    svg = re.sub(r"(<title>)(.*?)(</title>)", lambda m: m.group(1) + clean(m.group(2)) + m.group(3), svg, flags=re.S)
+    svg = re.sub(r"(<title>)(.*?)(</title>)", lambda m: m.group(1) + clean(m.group(2)).replace("<", "&lt;") + m.group(3), svg, flags=re.S)
     prefixes = set(re.findall(r"terminal-\d+", svg))
     for p in sorted(prefixes):
         if p in _SVG_IDS:                                               # same id set in an earlier picture
@@ -1377,6 +1404,7 @@ def method_section():
 <li>pi writes a session file for each run. The file holds each assistant message with its thinking text, its text and its tool calls.</li>
 <li>The server log gives the server view of the same requests. The lines are a copy for the time window of the run.</li>
 <li>Each picture is a capture of the terminal screen. The same screen is also saved as text.</li>
+<li>Local paths in the captured text are replaced with labels: &lt;run folder&gt;, &lt;repo&gt; and &lt;local path&gt;/&lt;file name&gt;. The checks read the raw text.</li>
 <li>This page compares the expected values with the values in these files. A script computes each "pass" and each "fail". Nobody edits the results by hand.</li>
 <li>The expected wire values are computed from the family files and the server report by the code of the extension. A logic error of the level map shows in <code>npm test</code>, not here.</li>
 <li>These checks do not use the code of the extension: reasoning text is absent at level off and present at the other levels, the image word, the tool call line, no error text in the server log or on the screen, and the wire lines of the adaptive alias equal the wire lines of the base model.</li>
