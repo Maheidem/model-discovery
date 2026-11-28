@@ -1,0 +1,71 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "gemma4-31b:latest",
+   "object": "model",
+   "created": 1795804214,
+   "owned_by": "library"
+  },
+  {
+   "id": "gemma4-26b:latest",
+   "object": "model",
+   "created": 1795804194,
+   "owned_by": "library"
+  },
+  {
+   "id": "gemma4-12b:latest",
+   "object": "model",
+   "created": 1795804178,
+   "owned_by": "library"
+  },
+  {
+   "id": "gemma4-e4b:latest",
+   "object": "model",
+   "created": 1795804170,
+   "owned_by": "library"
+  },
+  {
+   "id": "gemma4-e2b:latest",
+   "object": "model",
+   "created": 1795804164,
+   "owned_by": "library"
+  },
+  {
+   "id": "qwen3.5-0.8b:latest",
+   "object": "model",
+   "created": 1795804160,
+   "owned_by": "library"
+  },
+  {
+   "id": "qwen3.5-2b:latest",
+   "object": "model",
+   "created": 1795804159,
+   "owned_by": "library"
+  },
+  {
+   "id": "qwen3.5-4b:latest",
+   "object": "model",
+   "created": 1795804157,
+   "owned_by": "library"
+  },
+  {
+   "id": "qwen3.5-9b:latest",
+   "object": "model",
+   "created": 1795804153,
+   "owned_by": "library"
+  },
+  {
+   "id": "qwen3.6-35b:latest",
+   "object": "model",
+   "created": 1795804144,
+   "owned_by": "library"
+  },
+  {
+   "id": "qwen3.8-27b:latest",
+   "object": "model",
+   "created": 1795804118,
+   "owned_by": "library"
+  }
+ ]
+}

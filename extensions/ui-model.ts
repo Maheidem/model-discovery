@@ -1,8 +1,19 @@
 import type { SelectItem } from "@earendil-works/pi-tui";
-import { redactSecret } from "./providers.ts";
+import { contextLimitWarning } from "./model-plan.ts";
+import { extractModelConfig, redactSecret } from "./providers.ts";
 import { STORAGE_PATH, getInvalidModelProfiles, getStorageDiagnostic, type DiscoveredProvider } from "./storage.ts";
 
-export type SourceAvailability = "ready" | "degraded" | "unavailable" | "unscanned";
+/**
+ * `standby` = the engine of the source does not run; the cached catalogue is in use.
+ * `unknown` = llama-swap did not say which engine runs; no scan was made.
+ */
+export type SourceAvailability = "ready" | "degraded" | "unavailable" | "unscanned" | "standby" | "unknown";
+
+/** The words for an availability value. */
+export function availabilityLabel(availability: SourceAvailability): string {
+	if (availability === "standby") return "engine not running";
+	return availability === "unknown" ? "engine state unknown" : availability;
+}
 
 export interface DiscoverySummary {
 	sourceCount: number;
@@ -11,6 +22,8 @@ export interface DiscoverySummary {
 	degradedCount: number;
 	unavailableCount: number;
 	unscannedCount: number;
+	standbyCount: number;
+	unknownCount: number;
 }
 
 export function homeRelativePath(path: string, home = process.env.HOME): string {
@@ -19,6 +32,8 @@ export function homeRelativePath(path: string, home = process.env.HOME): string 
 }
 
 export function sourceAvailability(provider: DiscoveredProvider): SourceAvailability {
+	if (provider.lastScanSkipped === "engine-not-running") return "standby";
+	if (provider.lastScanSkipped === "engine-state-unknown") return "unknown";
 	if (provider.lastScanError) return provider.cachedModels?.length ? "degraded" : "unavailable";
 	if (provider.lastScanned) return "ready";
 	return "unscanned";
@@ -32,6 +47,8 @@ export function summarizeSources(providers: readonly DiscoveredProvider[]): Disc
 		degradedCount: 0,
 		unavailableCount: 0,
 		unscannedCount: 0,
+		standbyCount: 0,
+		unknownCount: 0,
 	};
 	for (const provider of providers) {
 		summary.modelCount += provider.cachedModels?.length ?? 0;
@@ -50,6 +67,8 @@ export function buildHomeSummary(providers: readonly DiscoveredProvider[]): stri
 	if (summary.degradedCount) health.push(`${summary.degradedCount} cached`);
 	if (summary.unavailableCount) health.push(`${summary.unavailableCount} unavailable`);
 	if (summary.unscannedCount) health.push(`${summary.unscannedCount} not scanned`);
+	if (summary.standbyCount) health.push(`${summary.standbyCount} engine not running`);
+	if (summary.unknownCount) health.push(`${summary.unknownCount} engine state unknown`);
 	return [
 		`${summary.sourceCount} source${summary.sourceCount === 1 ? "" : "s"} · ${summary.modelCount} cached model${summary.modelCount === 1 ? "" : "s"}`,
 		health.join(" · "),
@@ -63,7 +82,7 @@ export function buildHomeItems(providers: readonly DiscoveredProvider[]): Select
 		return {
 			value: `provider:${provider.name}`,
 			label: provider.name,
-			description: `${availability} · ${provider.serverType ?? "unknown server"} · ${modelCount} model${modelCount === 1 ? "" : "s"} · ${provider.baseUrl}`,
+			description: `${availabilityLabel(availability)} · ${provider.serverType ?? "unknown server"} · ${modelCount} model${modelCount === 1 ? "" : "s"} · ${provider.baseUrl}`,
 		};
 	});
 	return [
@@ -77,10 +96,18 @@ export function buildHomeItems(providers: readonly DiscoveredProvider[]): Select
 	];
 }
 
+/** The counts of sources that were not scanned because of the engine state. No text for a zero count. */
+function standbyText(summary: DiscoverySummary, separator: string): string {
+	return [
+		summary.standbyCount ? `${separator}${summary.standbyCount} engine not running` : "",
+		summary.unknownCount ? `${separator}${summary.unknownCount} engine state unknown` : "",
+	].join("");
+}
+
 function sourceStatusLine(provider: DiscoveredProvider): string {
 	const status = sourceAvailability(provider);
 	const modelCount = provider.cachedModels?.length ?? 0;
-	return `- ${provider.name}: ${status} · ${provider.serverType ?? "unknown"} · ${modelCount} model${modelCount === 1 ? "" : "s"} · ${provider.baseUrl}`;
+	return `- ${provider.name}: ${availabilityLabel(status)} · ${provider.serverType ?? "unknown"} · ${modelCount} model${modelCount === 1 ? "" : "s"} · ${provider.baseUrl}`;
 }
 
 export function formatDiscoveryStatus(
@@ -93,7 +120,7 @@ export function formatDiscoveryStatus(
 		"Model Discovery",
 		`Sources: ${summary.sourceCount}`,
 		`Cached models: ${summary.modelCount}`,
-		`Health: ${summary.readyCount} ready, ${summary.degradedCount} cached/degraded, ${summary.unavailableCount} unavailable, ${summary.unscannedCount} not scanned`,
+		`Health: ${summary.readyCount} ready, ${summary.degradedCount} cached/degraded, ${summary.unavailableCount} unavailable, ${summary.unscannedCount} not scanned${standbyText(summary, ", ")}`,
 		`Storage: ${path}`,
 	];
 	if (providers.length) lines.push(...providers.map(sourceStatusLine));
@@ -113,7 +140,7 @@ export function buildDiagnosticsLines(
 	const lines = [
 		`Configuration: ${homeRelativePath(STORAGE_PATH)}`,
 		`Sources: ${summary.sourceCount} · cached models: ${summary.modelCount}`,
-		`Health: ${summary.readyCount} ready · ${summary.degradedCount} cached/degraded · ${summary.unavailableCount} unavailable · ${summary.unscannedCount} not scanned`,
+		`Health: ${summary.readyCount} ready · ${summary.degradedCount} cached/degraded · ${summary.unavailableCount} unavailable · ${summary.unscannedCount} not scanned${standbyText(summary, " · ")}`,
 	];
 	const diagnostic = getStorageDiagnostic();
 	if (diagnostic) lines.push(`Warning: ${diagnostic.message}`);
@@ -127,6 +154,20 @@ export function buildDiagnosticsLines(
 		lines.push(`  authentication: ${provider.apiKey ? "API key configured" : "anonymous"}`);
 		if (provider.lastScanned) lines.push(`  last successful scan: ${new Date(provider.lastScanned).toLocaleString()}`);
 		if (provider.lastScanError) lines.push(`  latest error: ${redactSecret(provider.lastScanError, provider.apiKey)}`);
+		if (provider.lastScanSkipped === "engine-not-running") {
+			lines.push(`  engine not running: the cached catalogue is in use · \`/discover source rescan ${provider.name}\` starts the engine`);
+		}
+		if (provider.lastScanSkipped === "engine-state-unknown") {
+			lines.push(`  engine state unknown: llama-swap did not answer /running, so no scan was made · \`/discover source rescan ${provider.name}\` starts the engine`);
+		}
+		const serverType = provider.serverType ?? "";
+		for (const raw of provider.cachedModels ?? []) {
+			const config = extractModelConfig(raw);
+			// A value from another model is an estimate. The report shows measured values only.
+			if (config.contextWindowFrom === "other-model") continue;
+			const warning = contextLimitWarning(serverType, config);
+			if (warning) lines.push(`  ${config.id}: ${warning}`);
+		}
 		for (const invalid of getInvalidModelProfiles(provider)) {
 			lines.push(`  invalid preset kept in the file, not registered: ${invalid.modelId}@${invalid.slug} (${invalid.error})`);
 		}

@@ -1,0 +1,731 @@
+/**
+ * Ollama, LM Studio and llama-swap: detection, native data and the member check.
+ * The fixtures in `tests/fixtures/engines/` are trimmed copies of real answers
+ * (captured 2026-11-27). Each test uses a local fake server. No test calls a real engine.
+ */
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { test } from "node:test";
+import { loadBundledFamilies } from "../extensions/family-store.ts";
+import { resolveModel } from "../extensions/model-plan.ts";
+import {
+	backgroundScanBlock,
+	detectServerType,
+	ENRICH_KEY,
+	enrichModels,
+	extractModelConfig,
+	fetchModels,
+	fetchRunningMembers,
+	normalizeEndpointUrl,
+	restoreEnrichment,
+	upstreamMember,
+	type ModelEnrichment,
+} from "../extensions/providers.ts";
+
+type Json = Record<string, unknown>;
+
+function fixture(name: string): Json {
+	return JSON.parse(readFileSync(new URL(`./fixtures/engines/${name}`, import.meta.url), "utf8")) as Json;
+}
+
+/** A route gives a JSON body, or an HTTP status code. A path that is not in the map gives 404. */
+type Routes = Record<string, Json | number | ((body: Json) => Json | number)>;
+
+interface FakeServer {
+	url: string;
+	/** Each request as `METHOD path`, in the order of arrival. */
+	requests: string[];
+	close(): Promise<void>;
+}
+
+async function fakeServer(routes: Routes): Promise<FakeServer> {
+	const requests: string[] = [];
+	const server: Server = createServer(async (request, response) => {
+		requests.push(`${request.method} ${request.url}`);
+		const chunks: Buffer[] = [];
+		for await (const chunk of request) chunks.push(Buffer.from(chunk));
+		const route = routes[request.url ?? ""];
+		const text = Buffer.concat(chunks).toString("utf8");
+		const answer = typeof route === "function" ? route(text ? (JSON.parse(text) as Json) : {}) : route;
+		const status = answer === undefined ? 404 : typeof answer === "number" ? answer : 200;
+		response.writeHead(status, { "content-type": "application/json" });
+		response.end(JSON.stringify(typeof answer === "object" ? answer : { error: status }));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const { port } = server.address() as AddressInfo;
+	return {
+		url: `http://127.0.0.1:${port}`,
+		requests,
+		close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+	};
+}
+
+async function withServer<T>(routes: Routes, work: (server: FakeServer) => Promise<T>): Promise<T> {
+	const server = await fakeServer(routes);
+	try {
+		return await work(server);
+	} finally {
+		await server.close();
+	}
+}
+
+const registry = loadBundledFamilies();
+const QWEN_OLLAMA = "qwen3.8-27b:latest";
+const QWEN_LMSTUDIO = "qwen3.8-27b";
+
+function configOf(models: Json[], id: string) {
+	const raw = models.find((model) => model.id === id);
+	assert.ok(raw, `no model ${id}`);
+	return extractModelConfig(raw);
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint URL and llama-swap members
+// ---------------------------------------------------------------------------
+
+test("normalizeEndpointUrl removes a trailing /v1 and a trailing slash", () => {
+	assert.equal(normalizeEndpointUrl("http://host:8080/v1"), "http://host:8080");
+	assert.equal(normalizeEndpointUrl("http://host:8080/v1/"), "http://host:8080");
+	assert.equal(normalizeEndpointUrl("host:8080/"), "http://host:8080");
+	assert.equal(normalizeEndpointUrl("http://host/upstream/ollama/v1"), "http://host/upstream/ollama");
+	// Only a full last path part is removed.
+	assert.equal(normalizeEndpointUrl("http://host/api/v1beta"), "http://host/api/v1beta");
+	assert.throws(() => normalizeEndpointUrl("ftp://host"), /HTTP or HTTPS/);
+	assert.throws(() => normalizeEndpointUrl("  "), /blank/);
+});
+
+test("upstreamMember reads the llama-swap member from the URL path", () => {
+	assert.deepEqual(upstreamMember("http://192.0.2.10/upstream/ollama"), { origin: "http://192.0.2.10", member: "ollama" });
+	assert.deepEqual(upstreamMember("http://host:8080/upstream/lmstudio/v1"), { origin: "http://host:8080", member: "lmstudio" });
+	assert.equal(upstreamMember("http://192.0.2.10"), null);
+	assert.equal(upstreamMember("http://host/api/upstream/ollama"), null);
+	assert.equal(upstreamMember("not a url"), null);
+	// A malformed percent escape does not throw. The raw path part is the member.
+	assert.deepEqual(upstreamMember("http://host/upstream/%zz"), { origin: "http://host", member: "%zz" });
+	assert.deepEqual(upstreamMember("http://host/upstream/my%20engine"), { origin: "http://host", member: "my engine" });
+});
+
+test("fetchRunningMembers gives the members whose state is ready", async () => {
+	await withServer({ "/running": fixture("llamaswap-running.json") }, async (server) => {
+		assert.deepEqual(await fetchRunningMembers(server.url), { state: "llama-swap", ready: ["llamacpp"] });
+		assert.deepEqual(server.requests, ["GET /running"]);
+	});
+	const starting = { running: [{ model: "ollama", state: "starting" }, { model: "llamacpp", state: "ready" }] };
+	await withServer({ "/running": starting }, async (server) => {
+		assert.deepEqual(await fetchRunningMembers(server.url), { state: "llama-swap", ready: ["llamacpp"] });
+	});
+	await withServer({ "/running": { running: [] } }, async (server) => {
+		assert.deepEqual(await fetchRunningMembers(server.url), { state: "llama-swap", ready: [] });
+	});
+});
+
+test("fetchRunningMembers: HTTP 404 and a different HTTP 200 body mean that the server is not llama-swap", async () => {
+	const notLlamaSwap = { state: "not-llama-swap" };
+	await withServer({}, async (server) => assert.deepEqual(await fetchRunningMembers(server.url), notLlamaSwap));
+	await withServer({ "/running": { status: "ok" } }, async (server) => assert.deepEqual(await fetchRunningMembers(server.url), notLlamaSwap));
+	await withServer({ "/running": { running: ["llamacpp"] } }, async (server) => assert.deepEqual(await fetchRunningMembers(server.url), notLlamaSwap));
+});
+
+/** A server that accepts the connection and does not answer. */
+async function silentServer(): Promise<{ url: string; close: () => Promise<void> }> {
+	const server = createServer(() => {});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const { port } = server.address() as AddressInfo;
+	return {
+		url: `http://127.0.0.1:${port}`,
+		close: () =>
+			new Promise<void>((resolve) => {
+				server.closeAllConnections();
+				server.close(() => resolve());
+			}),
+	};
+}
+
+test("fetchRunningMembers: a timeout, a network error and an HTTP 500 give the state unknown", async () => {
+	const unknown = { state: "unknown" };
+	await withServer({ "/running": 500 }, async (server) => assert.deepEqual(await fetchRunningMembers(server.url), unknown));
+	await withServer({ "/running": 503 }, async (server) => assert.deepEqual(await fetchRunningMembers(server.url), unknown));
+	await withServer({ "/running": 401 }, async (server) => assert.deepEqual(await fetchRunningMembers(server.url), unknown));
+	assert.deepEqual(await fetchRunningMembers("http://127.0.0.1:1"), unknown);
+	const silent = await silentServer();
+	try {
+		assert.deepEqual(await fetchRunningMembers(silent.url, { timeoutMs: 100 }), unknown);
+	} finally {
+		await silent.close();
+	}
+});
+
+test("backgroundScanBlock: a member is scanned only when /running lists it as ready", async () => {
+	const block = (url: string, timeoutMs?: number) => backgroundScanBlock(`${url}/upstream/ollama`, { timeoutMs });
+	const ready = (member: string) => ({ running: [{ model: member, state: "ready" }] });
+	// The scan can run.
+	await withServer({ "/running": ready("ollama") }, async (server) => assert.equal(await block(server.url), null));
+	// The scan must not run.
+	// The URL has a member path, so an answer that is not llama-swap gives no engine state (fail closed).
+	// Example: a proxy that forwards only /upstream/* answers 404 for /running.
+	await withServer({}, async (server) => assert.equal(await block(server.url), "engine-state-unknown"));
+	await withServer({ "/running": { status: "ok" } }, async (server) => assert.equal(await block(server.url), "engine-state-unknown"));
+	await withServer({ "/running": ready("llamacpp") }, async (server) => assert.equal(await block(server.url), "engine-not-running"));
+	await withServer({ "/running": { running: [] } }, async (server) => assert.equal(await block(server.url), "engine-not-running"));
+	await withServer({ "/running": 500 }, async (server) => {
+		assert.equal(await block(server.url), "engine-state-unknown");
+		assert.deepEqual(server.requests, ["GET /running"]);
+	});
+	assert.equal(await block("http://127.0.0.1:1"), "engine-state-unknown");
+	const silent = await silentServer();
+	try {
+		assert.equal(await block(silent.url, 100), "engine-state-unknown");
+	} finally {
+		await silent.close();
+	}
+	// A URL with no member path has no check and no request.
+	await withServer({ "/running": 500 }, async (server) => {
+		assert.equal(await backgroundScanBlock(server.url), null);
+		assert.deepEqual(server.requests, []);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Detection through a proxy
+// ---------------------------------------------------------------------------
+
+test("a proxy removes the engine headers: the body of /v1/models gives the engine", () => {
+	// The headers that the proxy gave on 2026-11-27. They name no engine.
+	const lmStudioHeaders = new Headers({ server: "nginx/1.24.0 (Ubuntu)", "x-powered-by": "Express" });
+	const ollamaHeaders = new Headers({ server: "nginx/1.24.0 (Ubuntu)" });
+	assert.equal(detectServerType(lmStudioHeaders, fixture("lmstudio-v1-models.json").data as Json[]), "LM Studio");
+	assert.equal(detectServerType(ollamaHeaders, fixture("ollama-v1-models.json").data as Json[]), "Ollama");
+	assert.equal(detectServerType(new Headers(), [{ id: "m", owned_by: "organization_owner" }]), "LM Studio");
+	assert.equal(detectServerType(new Headers(), [{ id: "m", owned_by: "library" }]), "Ollama");
+	// `X-Powered-By: Express` alone is too generic to name an engine.
+	assert.equal(detectServerType(lmStudioHeaders, [{ id: "m", owned_by: "someone" }]), "OpenAI-compatible");
+});
+
+// ---------------------------------------------------------------------------
+// Ollama
+// ---------------------------------------------------------------------------
+
+const ollamaRoutes = (ps: string): Routes => ({
+	"/v1/models": fixture("ollama-v1-models.json"),
+	"/api/tags": fixture("ollama-api-tags.json"),
+	"/api/ps": fixture(ps),
+});
+
+test("Ollama: a loaded model has the context of its load, and the maximum is a separate value", async () => {
+	await withServer(ollamaRoutes("ollama-api-ps-after-qwen.json"), async (server) => {
+		const scan = await fetchModels(server.url);
+		assert.equal(scan.serverType, "Ollama");
+		assert.equal(scan.enrichment, "ok");
+		assert.equal(scan.models.length, 11);
+
+		const qwen = configOf(scan.models, QWEN_OLLAMA);
+		assert.equal(qwen.contextWindow, 32768);
+		assert.equal(qwen.contextWindowFrom, "loaded");
+		assert.equal(qwen.maxContextWindow, 262144);
+		assert.equal(qwen.loaded, true);
+		// The capability list has no "vision": the server says no image input.
+		assert.equal(qwen.vision, false);
+		assert.deepEqual(qwen.thinking, { thinkingDefault: true, preserveThinkingDefault: null, reasoningEfforts: null });
+
+		// A model that was never seen loaded gets the value of the loaded model.
+		const gemma = configOf(scan.models, "gemma4-e4b:latest");
+		assert.equal(gemma.contextWindow, 32768);
+		assert.equal(gemma.contextWindowFrom, "other-model");
+		assert.equal(gemma.maxContextWindow, 131072);
+		assert.notEqual(gemma.loaded, true);
+
+		// Each card has a capability list, so /api/show is not called.
+		assert.deepEqual(server.requests.sort(), ["GET /api/ps", "GET /api/tags", "GET /v1/models"]);
+	});
+});
+
+test("Ollama: a model that is not loaded keeps the value of its last load, else the context is unknown", async () => {
+	const loadedScan = await withServer(ollamaRoutes("ollama-api-ps-after-qwen.json"), (server) => fetchModels(server.url));
+
+	await withServer(ollamaRoutes("ollama-api-ps-empty.json"), async (server) => {
+		// With the cache of the earlier scan.
+		const withCache = await fetchModels(server.url, undefined, undefined, { previous: loadedScan.models });
+		const qwen = configOf(withCache.models, QWEN_OLLAMA);
+		assert.equal(qwen.contextWindow, 32768);
+		assert.equal(qwen.contextWindowFrom, "last-seen");
+		assert.notEqual(qwen.loaded, true);
+		// The value of another model is not a value of this model. It is not kept.
+		assert.equal(configOf(withCache.models, "gemma4-e4b:latest").contextWindow, null);
+
+		// With no cache: the context is unknown. The maximum is never the registered window.
+		const noCache = await fetchModels(server.url);
+		const unknown = configOf(noCache.models, QWEN_OLLAMA);
+		assert.equal(unknown.contextWindow, null);
+		assert.equal(unknown.maxContextWindow, 262144);
+		const resolved = resolveModel({}, unknown, registry, "Ollama");
+		assert.notEqual(resolved.contextWindowSource, "server");
+		assert.equal(resolved.maxContextWindow, 262144);
+		assert.equal(resolved.contextWarning, undefined);
+	});
+});
+
+test("Ollama: an unknown loaded context uses the source default, then the family, then 128000", () => {
+	const unknown = { ...extractModelConfig({ id: "some-model:latest" }), maxContextWindow: 262144 };
+	const fromSource = resolveModel({ defaultContextWindow: 65536 }, unknown, registry, "Ollama");
+	assert.deepEqual([fromSource.contextWindow, fromSource.contextWindowSource], [65536, "source default"]);
+	const fallback = resolveModel({}, unknown, registry, "Ollama");
+	assert.deepEqual([fallback.contextWindow, fallback.contextWindowSource], [128000, "default"]);
+	const family = resolveModel({}, { ...unknown, id: QWEN_OLLAMA, name: QWEN_OLLAMA }, registry, "Ollama");
+	assert.equal(family.contextWindowSource, "family");
+});
+
+test("Ollama: the capability list gives the model type, image input and thinking", async () => {
+	const tags = {
+		models: [
+			{ name: "chat:latest", capabilities: ["completion", "vision"], details: { context_length: 8192 } },
+			{ name: "embed:latest", capabilities: ["embedding"], details: { context_length: 2048 } },
+			{ name: "levels:latest", capabilities: ["completion", "thinking"], thinking: { values: ["low", "medium", "high"] } },
+		],
+	};
+	const models: Json[] = [{ id: "chat:latest" }, { id: "embed:latest" }, { id: "levels:latest" }];
+	await withServer({ "/api/tags": tags, "/api/ps": { models: [] } }, async (server) => {
+		assert.equal(await enrichModels(server.url, undefined, "Ollama", models), "ok");
+	});
+	const chat = extractModelConfig(models[0]);
+	assert.equal(chat.vision, true);
+	assert.equal(chat.modelType, null);
+	// A capability list with no "thinking": the engine reports no thinking control.
+	const chatResolved = resolveModel({}, chat, registry, "Ollama");
+	assert.deepEqual(chatResolved.thinking, { toggle: false, efforts: [], preserveThinking: false, defaultOn: true, source: "server" });
+	assert.deepEqual([chatResolved.reasoning, chatResolved.reasoningSource], [false, "server"]);
+	// No family: no presets. No level sends a field, and the extension compat stays on.
+	assert.equal(chatResolved.defaults, undefined);
+	assert.equal(chatResolved.baseThinkingLevelMap, undefined);
+	assert.deepEqual(chatResolved.baseLevelParams?.high, {});
+
+	const embed = resolveModel({}, extractModelConfig(models[1]), registry, "Ollama");
+	assert.equal(embed.kind, "embedding");
+	assert.equal(embed.hidden, true);
+
+	// The server names levels and no switch.
+	const levels = resolveModel({}, extractModelConfig(models[2]), registry, "Ollama");
+	assert.deepEqual(levels.thinking?.efforts, ["low", "medium", "high"]);
+	assert.equal(levels.thinking?.toggle, false);
+});
+
+test("Ollama: /api/show is called only for a card with no capability list", async () => {
+	const tags = {
+		models: [
+			{ name: "new:latest", capabilities: ["completion"], details: { context_length: 8192 } },
+			{ name: "gemma4-e4b:latest", details: {} },
+			{ name: "qwen3.8-27b:latest", details: {} },
+		],
+	};
+	const shows: Record<string, Json> = {
+		"gemma4-e4b:latest": fixture("ollama-api-show-gemma4-e4b.json"),
+		"qwen3.8-27b:latest": fixture("ollama-api-show-qwen3.8-27b.json"),
+	};
+	const models: Json[] = [{ id: "new:latest" }, { id: "gemma4-e4b:latest" }, { id: "qwen3.8-27b:latest" }];
+	await withServer(
+		{ "/api/tags": tags, "/api/ps": { models: [] }, "/api/show": (body) => shows[String(body.model)] ?? 404 },
+		async (server) => {
+			assert.equal(await enrichModels(server.url, undefined, "Ollama", models), "ok");
+			assert.equal(server.requests.filter((request) => request === "POST /api/show").length, 2);
+		},
+	);
+	// `model_info["<arch>.context_length"]` gives the maximum.
+	const gemma = extractModelConfig(models[1]);
+	assert.equal(gemma.maxContextWindow, 131072);
+	assert.equal(gemma.contextWindow, null);
+	// `thinking.values` false and true: the switch.
+	assert.deepEqual(gemma.thinking, { thinkingDefault: true, preserveThinkingDefault: null, reasoningEfforts: null });
+	const qwen = extractModelConfig(models[2]);
+	assert.equal(qwen.maxContextWindow, 262144);
+	assert.equal(qwen.thinking?.thinkingDefault, true);
+});
+
+test("Ollama: Gemma 4 and Qwen 3.8 get the switch as a top-level reasoning_effort, with OpenAI sampling only", async () => {
+	const scan = await withServer(ollamaRoutes("ollama-api-ps-after-qwen.json"), (server) => fetchModels(server.url));
+	const gemma = resolveModel({}, configOf(scan.models, "gemma4-e4b:latest"), registry, "Ollama");
+	assert.equal(gemma.family?.id, "gemma4");
+	assert.deepEqual(gemma.levelMap?.offered, ["off", "high"]);
+	assert.deepEqual(gemma.baseLevelParams?.off, { temperature: 1, top_p: 0.95, reasoning_effort: "none" });
+	assert.deepEqual(gemma.baseLevelParams?.high, { temperature: 1, top_p: 0.95, reasoning_effort: "medium" });
+
+	// The server report gives a switch only. The family efforts are not used.
+	const qwen = resolveModel({}, configOf(scan.models, QWEN_OLLAMA), registry, "Ollama");
+	assert.deepEqual(qwen.thinking, { toggle: true, efforts: [], preserveThinking: false, defaultOn: true, source: "server" });
+	assert.deepEqual(qwen.baseLevelParams?.off, { temperature: 0.7, top_p: 0.8, presence_penalty: 1.5, reasoning_effort: "none" });
+	assert.deepEqual(qwen.baseLevelParams?.high, { temperature: 1, top_p: 0.95, presence_penalty: 0, reasoning_effort: "medium" });
+	assert.equal(qwen.contextWindow, 32768);
+	assert.match(qwen.contextWarning ?? "", /32,768 \(loaded\) of 262,144 maximum/);
+});
+
+test("the context of another loaded model is not more than the maximum of the model", async () => {
+	const tags = {
+		models: [
+			{ name: "big:latest", capabilities: ["completion"], details: { context_length: 262144 } },
+			{ name: "small:latest", capabilities: ["completion"], details: { context_length: 131072 } },
+			{ name: "no-maximum:latest", capabilities: ["completion"], details: {} },
+		],
+	};
+	const models: Json[] = [{ id: "big:latest" }, { id: "small:latest" }, { id: "no-maximum:latest" }];
+	await withServer({ "/api/tags": tags, "/api/ps": { models: [{ name: "big:latest", context_length: 200000 }] } }, async (server) => {
+		await enrichModels(server.url, undefined, "Ollama", models);
+	});
+	assert.equal(extractModelConfig(models[0]).contextWindow, 200000);
+	const small = extractModelConfig(models[1]);
+	assert.deepEqual([small.contextWindow, small.contextWindowFrom, small.maxContextWindow], [131072, "other-model", 131072]);
+	// At its maximum, the model needs no context line.
+	assert.equal(resolveModel({}, small, registry, "Ollama").contextWarning, undefined);
+	// With no known maximum the value of the other model is used as it is.
+	assert.equal(extractModelConfig(models[2]).contextWindow, 200000);
+
+	// The same rule for LM Studio.
+	const v0 = {
+		data: [
+			{ id: "big", type: "llm", state: "loaded", max_context_length: 262144, loaded_context_length: 200000 },
+			{ id: "small", type: "llm", state: "not-loaded", max_context_length: 131072 },
+		],
+	};
+	const lm: Json[] = [{ id: "big" }, { id: "small" }];
+	await withServer({ "/api/v0/models": v0 }, async (server) => {
+		await enrichModels(server.url, undefined, "LM Studio", lm);
+	});
+	assert.equal(extractModelConfig(lm[1]).contextWindow, 131072);
+});
+
+test("only a loaded chat model gives the context of another loaded model, and a source default wins over it", async () => {
+	// Review finding 2026-11-28: the loaded embedding model gave its 2048 to the chat model.
+	const tags = {
+		models: [
+			{ name: "nomic-embed-text:latest", capabilities: ["embedding"], details: { context_length: 2048 } },
+			{ name: "qwen3:32b", capabilities: ["completion"], details: { context_length: 40960 } },
+		],
+	};
+	const ps = (...entries: Array<[string, number]>) => ({ models: entries.map(([name, context_length]) => ({ name, context_length })) });
+	const scan = async (running: Json) => {
+		const models: Json[] = [{ id: "nomic-embed-text:latest" }, { id: "qwen3:32b" }];
+		await withServer({ "/api/tags": tags, "/api/ps": running }, (server) => enrichModels(server.url, undefined, "Ollama", models));
+		return extractModelConfig(models[1]);
+	};
+	// Only the embedding model is loaded: the chat model gets no estimate.
+	const alone = await scan(ps(["nomic-embed-text:latest", 2048]));
+	assert.equal(alone.contextWindow, null);
+	assert.equal(alone.contextWindowFrom, undefined);
+	assert.equal(resolveModel({ defaultContextWindow: 131072 }, alone, registry, "Ollama").contextWindow, 131072);
+
+	// A loaded chat model gives the estimate. A source default of the user wins over it, with no warning.
+	const models: Json[] = [{ id: "nomic-embed-text:latest" }, { id: "qwen3:32b" }, { id: "other:latest" }];
+	const tags2 = { models: [...tags.models, { name: "other:latest", capabilities: ["completion"], details: { context_length: 262144 } }] };
+	await withServer({ "/api/tags": tags2, "/api/ps": ps(["nomic-embed-text:latest", 2048], ["other:latest", 16384]) }, (server) =>
+		enrichModels(server.url, undefined, "Ollama", models),
+	);
+	const estimated = extractModelConfig(models[1]);
+	assert.deepEqual([estimated.contextWindow, estimated.contextWindowFrom], [16384, "other-model"]);
+	const withoutDefault = resolveModel({}, estimated, registry, "Ollama");
+	assert.deepEqual([withoutDefault.contextWindow, withoutDefault.contextWindowSource], [16384, "server"]);
+	const withDefault = resolveModel({ defaultContextWindow: 32768 }, estimated, registry, "Ollama");
+	assert.deepEqual([withDefault.contextWindow, withDefault.contextWindowSource], [32768, "source default"]);
+	assert.equal(withDefault.contextWarning, undefined);
+	// A measured load value still wins over the source default.
+	const loaded = resolveModel({ defaultContextWindow: 32768 }, extractModelConfig(models[2]), registry, "Ollama");
+	assert.deepEqual([loaded.contextWindow, loaded.contextWindowSource], [16384, "server"]);
+});
+
+// ---------------------------------------------------------------------------
+// LM Studio
+// ---------------------------------------------------------------------------
+
+const lmStudioRoutes = (v0: string, v1: string): Routes => ({
+	"/v1/models": fixture("lmstudio-v1-models.json"),
+	"/api/v0/models": fixture(v0),
+	"/api/v1/models": fixture(v1),
+});
+
+/** The ids that stay visible with the rules of 2026-11-27. `mtp` is a draft file: a known limit. */
+const LM_STUDIO_VISIBLE = [
+	"qwen3.8-27b",
+	"mtp",
+	"gemma-4-12b-it@q4_k_xl",
+	"gemma-4-e2b-it@q4_k_xl",
+	"gemma-4-e4b-it@q4_k_xl",
+	"gemma-4-31b-it@q4_k_xl",
+	"gemma-4-26b-a4b-it@q4_k_xl",
+	"qwen3.5-9b-mtp@q6_k",
+	"qwen3.5-9b-mtp@q8_0",
+	"qwen3.5-9b-mtp@q4_k_xl",
+	"qwen3.5-4b-mtp@q6_k",
+	"qwen3.5-4b-mtp@q8_0",
+	"qwen3.5-4b-mtp@q4_k_xl",
+	"qwen3.5-2b-mtp@q6_k",
+	"qwen3.5-2b-mtp@q8_0",
+	"qwen3.5-2b-mtp@q4_k_xl",
+	"qwen3.5-0.8b-mtp@q6_k",
+	"qwen3.5-0.8b-mtp@q8_0",
+	"qwen3.5-0.8b-mtp@q4_k_xl",
+	"qwen3.6-35b-a3b-mtp",
+];
+
+test("LM Studio: the loaded context, the maximum, image input and thinking of the loaded model", async () => {
+	await withServer(lmStudioRoutes("lmstudio-api-v0-models-after-qwen.json", "lmstudio-api-v1-models.json"), async (server) => {
+		const scan = await fetchModels(server.url);
+		assert.equal(scan.serverType, "LM Studio");
+		assert.equal(scan.enrichment, "ok");
+		assert.equal(scan.models.length, 38);
+
+		const qwen = configOf(scan.models, QWEN_LMSTUDIO);
+		assert.equal(qwen.contextWindow, 8192);
+		assert.equal(qwen.contextWindowFrom, "loaded");
+		assert.equal(qwen.maxContextWindow, 262144);
+		assert.equal(qwen.loaded, true);
+		assert.equal(qwen.vision, true);
+		assert.deepEqual(qwen.thinking, { thinkingDefault: true, preserveThinkingDefault: null, reasoningEfforts: null });
+
+		// `mtp` is a text-only draft file: the server says no image input.
+		assert.equal(configOf(scan.models, "mtp").vision, false);
+		// A model that is not loaded gets the value of the loaded model.
+		const gemma = configOf(scan.models, "gemma-4-e4b-it@q4_k_xl");
+		assert.deepEqual([gemma.contextWindow, gemma.contextWindowFrom, gemma.maxContextWindow], [8192, "other-model", 131072]);
+	});
+});
+
+test("LM Studio: 38 ids are listed and 20 stay visible (19 chat models and the mtp draft file)", async () => {
+	const scan = await withServer(lmStudioRoutes("lmstudio-api-v0-models.json", "lmstudio-api-v1-models.json"), (server) =>
+		fetchModels(server.url),
+	);
+	const resolved = scan.models.map((raw) => resolveModel({}, extractModelConfig(raw), registry, "LM Studio"));
+	assert.equal(resolved.length, 38);
+	assert.deepEqual(resolved.filter((model) => !model.hidden).map((model) => model.config.id), LM_STUDIO_VISIBLE);
+
+	const kindOf = (id: string) => resolved.find((model) => model.config.id === id)?.kind;
+	assert.equal(kindOf("text-embedding-nomic-embed-text-v1.5"), "embedding");
+	// `arch` with "tts".
+	assert.equal(kindOf("qwen3-tts-12hz-1.7b-customvoice"), "text-to-speech");
+	assert.equal(kindOf("speech_tokenizer"), "text-to-speech");
+	// `arch` eagle3, `arch` gemma4-assistant, `format` torch_safetensors, and an id that v1 does not list.
+	assert.equal(kindOf("qwen3.6-27b-prism-eagle3"), "other");
+	assert.equal(kindOf("gemma-4-12b-it@?"), "other");
+	assert.equal(kindOf("compressed"), "other");
+	// The server calls it a chat model. The name rule finds "asr".
+	assert.equal(kindOf("qwen3-asr-1.7b@q8_0"), "speech-to-text");
+
+	// No model is loaded: the context is unknown, and the maximum is not the registered window.
+	const qwen = resolved.find((model) => model.config.id === QWEN_LMSTUDIO);
+	assert.equal(qwen?.config.contextWindow, null);
+	assert.equal(qwen?.maxContextWindow, 262144);
+	assert.notEqual(qwen?.contextWindowSource, "server");
+});
+
+test("LM Studio: thinking is the switch, sent as a top-level reasoning_effort, for Qwen 3.8 and Gemma 4", async () => {
+	const scan = await withServer(lmStudioRoutes("lmstudio-api-v0-models-after-qwen.json", "lmstudio-api-v1-models.json"), (server) =>
+		fetchModels(server.url),
+	);
+	const qwen = resolveModel({}, configOf(scan.models, QWEN_LMSTUDIO), registry, "LM Studio", { repetitionPenaltyKey: "repeat_penalty" });
+	assert.deepEqual(qwen.levelMap?.offered, ["off", "high"]);
+	assert.equal(qwen.baseLevelParams?.off.reasoning_effort, "none");
+	assert.equal(qwen.baseLevelParams?.high.reasoning_effort, "medium");
+	// LM Studio keeps the sampling fields of llama.cpp.
+	assert.equal(qwen.baseLevelParams?.high.top_k, 20);
+	assert.match(qwen.contextWarning ?? "", /8,192 \(loaded\) of 262,144 maximum/);
+
+	const gemma = resolveModel({}, configOf(scan.models, "gemma-4-e4b-it@q4_k_xl"), registry, "LM Studio");
+	assert.equal(gemma.thinking?.toggle, true);
+	assert.equal(gemma.baseLevelParams?.high.reasoning_effort, "medium");
+});
+
+test("LM Studio: with no /api/v0 the loaded instance of /api/v1 gives the context; a missing endpoint is not an error", async () => {
+	const routes: Routes = { "/api/v1/models": fixture("lmstudio-api-v1-models-qwen-loaded.json") };
+	const models = (fixture("lmstudio-v1-models.json").data as Json[]).map((model) => ({ ...model }));
+	await withServer(routes, async (server) => {
+		assert.equal(await enrichModels(server.url, undefined, "LM Studio", models), "ok");
+	});
+	const qwen = configOf(models, QWEN_LMSTUDIO);
+	assert.deepEqual([qwen.contextWindow, qwen.contextWindowFrom, qwen.maxContextWindow, qwen.loaded], [65536, "loaded", 262144, true]);
+
+	// More option names than off and on: the names are levels.
+	const levels = {
+		models: [{ key: "m", type: "llm", format: "gguf", capabilities: { vision: false, reasoning: { allowed_options: ["off", "low", "high"], default: "low" } } }],
+	};
+	const one: Json[] = [{ id: "m" }];
+	await withServer({ "/api/v1/models": levels }, async (server) => {
+		await enrichModels(server.url, undefined, "LM Studio", one);
+	});
+	assert.deepEqual(extractModelConfig(one[0]).thinking, { thinkingDefault: true, preserveThinkingDefault: null, reasoningEfforts: ["low", "high"] });
+
+	// An older LM Studio has no native endpoint: no data, no error, and the family decides the thinking.
+	const old: Json[] = [{ id: QWEN_LMSTUDIO }];
+	await withServer({}, async (server) => {
+		assert.equal(await enrichModels(server.url, undefined, "LM Studio", old), "none");
+	});
+	assert.equal(old[0][ENRICH_KEY], undefined);
+	assert.equal(extractModelConfig(old[0]).thinking, null);
+});
+
+// ---------------------------------------------------------------------------
+// Inkling 2 Mini: the engine reports no thinking control (probes of 2026-11-28)
+// ---------------------------------------------------------------------------
+
+const INKLING_OLLAMA = "inkling-2-mini:latest";
+const INKLING_LMSTUDIO = "ggml-org/inkling-2-mini";
+
+/** Ollama with Inkling loaded. The /api/tags entry is built from the reported values, not captured (see its `_note`). */
+const inklingOllamaRoutes: Routes = {
+	"/v1/models": { object: "list", data: [{ id: INKLING_OLLAMA, object: "model", created: 1795850880, owned_by: "library" }] },
+	"/api/tags": fixture("ollama-api-tags-inkling-reported.json"),
+	"/api/ps": { models: [{ name: INKLING_OLLAMA, model: INKLING_OLLAMA, size: 29178892122, size_vram: 28002305965, context_length: 65536 }] },
+};
+
+const inklingLmStudioRoutes = (v1: Json | number = fixture("lmstudio-api-v1-models-inkling.json")): Routes => ({
+	"/v1/models": fixture("lmstudio-v1-models-inkling.json"),
+	"/api/v0/models": fixture("lmstudio-api-v0-models-inkling.json"),
+	"/api/v1/models": v1,
+});
+
+/** The checks that are the same on both engines: no thinking control, the family sampling only, pi offers "off". */
+function assertNoThinkingControl(resolved: ReturnType<typeof resolveModel>): void {
+	assert.equal(resolved.family?.id, "inkling2-mini");
+	assert.deepEqual(resolved.thinking, { toggle: false, efforts: [], preserveThinking: false, defaultOn: true, source: "server" });
+	assert.deepEqual([resolved.reasoning, resolved.reasoningSource], [false, "server"]);
+	assert.deepEqual(resolved.levelMap?.offered, ["off"]);
+	assert.equal(resolved.baseThinkingLevelMap, undefined);
+	for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const) {
+		assert.deepEqual(resolved.baseLevelParams?.[level], { temperature: 1 }, `level ${level}`);
+		assert.deepEqual(resolved.plan?.levelParams[level], {}, `plan level ${level}`);
+	}
+	assert.deepEqual(resolved.defaults?.presets, [{ slug: "default", sampling: { temperature: 1 }, exposeAsModel: false }]);
+	assert.deepEqual(Object.values(resolved.defaults?.routing.levels ?? {}), Array(7).fill("default"));
+	assert.equal(resolved.defaults?.routing.aliasSlug, "adaptive");
+}
+
+test("Ollama: Inkling has no thinking capability, thus it gets no thinking control and the family sampling only", async () => {
+	const scan = await withServer(inklingOllamaRoutes, (server) => fetchModels(server.url));
+	assert.equal(scan.serverType, "Ollama");
+	const config = configOf(scan.models, INKLING_OLLAMA);
+	assert.deepEqual(config.thinking, { thinkingDefault: null, preserveThinkingDefault: null, reasoningEfforts: null });
+	assert.equal(config.vision, true);
+	assert.deepEqual([config.contextWindow, config.maxContextWindow], [65536, 1048576]);
+	const resolved = resolveModel({}, config, registry, "Ollama");
+	assertNoThinkingControl(resolved);
+	assert.equal(resolved.vision, true);
+	assert.equal(resolved.visionSource, "server");
+});
+
+test("LM Studio: the dflash drafters are hidden, and Inkling (an id with a slash) has image input and no thinking control", async () => {
+	const scan = await withServer(inklingLmStudioRoutes(), (server) => fetchModels(server.url));
+	assert.equal(scan.serverType, "LM Studio");
+	const resolved = scan.models.map((raw) => resolveModel({}, extractModelConfig(raw), registry, "LM Studio"));
+	assert.deepEqual(
+		resolved.map((model) => [model.config.id, model.config.modelType, model.kind, model.hidden]),
+		[
+			["inkling-2-mini-dflash2", "helper", "other", true],
+			["unsloth/inkling-2-mini", "helper", "other", true],
+			[INKLING_LMSTUDIO, null, "chat", false],
+		],
+	);
+	// A hidden drafter gets no family, although its id matches the family pattern.
+	assert.equal(resolved[1].family, undefined);
+	const inkling = resolved[2];
+	assert.deepEqual(inkling.config.thinking, { thinkingDefault: null, preserveThinkingDefault: null, reasoningEfforts: null });
+	assert.deepEqual([inkling.vision, inkling.visionSource], [true, "server"]);
+	assert.equal(inkling.config.maxContextWindow, 1048576);
+	assertNoThinkingControl(inkling);
+});
+
+test("LM Studio: with /api/v1 missing or failed, the dflash rule still hides both drafters", async () => {
+	for (const v1 of [404, 500]) {
+		const scan = await withServer(inklingLmStudioRoutes(v1), (server) => fetchModels(server.url));
+		const kinds = scan.models.map((raw) => {
+			const model = resolveModel({}, extractModelConfig(raw), registry, "LM Studio");
+			return [model.config.id, model.kind, model.hidden];
+		});
+		assert.deepEqual(
+			kinds,
+			[
+				["inkling-2-mini-dflash2", "other", true],
+				["unsloth/inkling-2-mini", "other", true],
+				[INKLING_LMSTUDIO, "chat", false],
+			],
+			`/api/v1 answers ${v1}`,
+		);
+		// With no /api/v1 there is no thinking report. The family profile applies (the risk R3 of the plan).
+		assert.equal(configOf(scan.models, INKLING_LMSTUDIO).thinking, null);
+	}
+});
+
+test("LM Studio: only an /api/v1 entry with a capabilities object gives a thinking report", async () => {
+	const v1 = { models: [{ key: "a", type: "llm", format: "gguf" }, { key: "b", type: "llm", format: "gguf", capabilities: {} }] };
+	const models: Json[] = [{ id: "a" }, { id: "b" }, { id: "c" }];
+	await withServer({ "/api/v1/models": v1 }, async (server) => {
+		await enrichModels(server.url, undefined, "LM Studio", models);
+	});
+	// "a" has no capabilities object, and "c" is not in /api/v1: no report.
+	assert.equal(extractModelConfig(models[0]).thinking, null);
+	assert.equal(extractModelConfig(models[2]).thinking, null);
+	// "c" is a helper (not in /api/v1), thus it is hidden. The missing report has no effect on it.
+	assert.equal(resolveModel({}, extractModelConfig(models[2]), registry, "LM Studio").hidden, true);
+	// "b" has a capabilities object with no "reasoning": no thinking control.
+	assert.deepEqual(extractModelConfig(models[1]).thinking, { thinkingDefault: null, preserveThinkingDefault: null, reasoningEfforts: null });
+});
+
+test("oMLX: a status entry with no thinking value keeps the earlier result (no profile, no family)", () => {
+	// The rule of no thinking control is for the engines that list capabilities only.
+	const config = extractModelConfig({ id: "Inkling-2-Mini", __md: { hasThinkingReport: true, thinkingDefault: null, preserveThinkingDefault: true, reasoningEfforts: null } });
+	const resolved = resolveModel({}, config, registry, "oMLX");
+	assert.equal(resolved.thinking, undefined);
+	assert.equal(resolved.reasoningSource, "default");
+});
+
+test("no thinking control: a reasoning flag of /v1/models and the user setting win over the report", () => {
+	const raw = { id: INKLING_OLLAMA, capabilities: ["reasoning"], __md: { hasThinkingReport: true, thinkingDefault: null, preserveThinkingDefault: null, reasoningEfforts: null } };
+	const flagged = resolveModel({}, extractModelConfig(raw), registry, "Ollama");
+	assert.deepEqual([flagged.reasoning, flagged.reasoningSource], [true, "server"]);
+	assert.equal(flagged.baseThinkingLevelMap, undefined);
+	const user = resolveModel({ modelOverrides: { [INKLING_OLLAMA]: { reasoning: true } } }, extractModelConfig({ ...raw, capabilities: [] }), registry, "Ollama");
+	assert.deepEqual([user.reasoning, user.reasoningSource], [true, "your setting"]);
+	// Still no thinking value at any level.
+	assert.deepEqual(user.baseLevelParams?.max, { temperature: 1 });
+});
+
+// ---------------------------------------------------------------------------
+// A native call that fails
+// ---------------------------------------------------------------------------
+
+test("a failed native call gives the result failed, and the earlier server values stay", async () => {
+	const loadedScan = await withServer(ollamaRoutes("ollama-api-ps-after-qwen.json"), (server) => fetchModels(server.url));
+	const broken: Routes = { "/v1/models": fixture("ollama-v1-models.json"), "/api/tags": 500, "/api/ps": 500 };
+
+	await withServer(broken, async (server) => {
+		// With no cache the scan still succeeds, with no native data.
+		const bare = await fetchModels(server.url);
+		assert.equal(bare.enrichment, "failed");
+		assert.equal(configOf(bare.models, QWEN_OLLAMA).maxContextWindow, undefined);
+
+		// With the cache, each model with the same id gets its earlier values back.
+		const kept = await fetchModels(server.url, undefined, undefined, { previous: loadedScan.models });
+		assert.equal(kept.enrichment, "failed");
+		const qwen = configOf(kept.models, QWEN_OLLAMA);
+		assert.equal(qwen.maxContextWindow, 262144);
+		assert.equal(qwen.contextWindow, 32768);
+		// The load state of the earlier scan is not a fact of this scan.
+		assert.equal(qwen.contextWindowFrom, "last-seen");
+		assert.notEqual(qwen.loaded, true);
+		assert.equal(qwen.vision, false);
+	});
+});
+
+test("restoreEnrichment keeps a value of the new scan and fills only the gaps", () => {
+	const previous: Json[] = [{ id: "a", [ENRICH_KEY]: { maxContextWindow: 1000, vision: true, loaded: true } satisfies ModelEnrichment }];
+	const models: Json[] = [{ id: "a", [ENRICH_KEY]: { maxContextWindow: 2000 } satisfies ModelEnrichment }, { id: "b" }];
+	restoreEnrichment(models, previous);
+	assert.deepEqual(models[0][ENRICH_KEY], { maxContextWindow: 2000, vision: true });
+	assert.equal(models[1][ENRICH_KEY], undefined);
+});
+
+test("the result is ok for a call that gives data and none for an engine with no native endpoint", async () => {
+	await withServer({ "/v1/models/status": { models: [] } }, async (server) => {
+		assert.equal(await enrichModels(server.url, undefined, "oMLX", [{ id: "m" }]), "ok");
+		assert.equal(await enrichModels(server.url, undefined, "vLLM", [{ id: "m" }]), "none");
+		// A llama.cpp server with no /props, and an Ollama id rule on a server that is not Ollama.
+		assert.equal(await enrichModels(server.url, undefined, "llama.cpp", [{ id: "m" }]), "none");
+		assert.equal(await enrichModels(server.url, undefined, "Ollama", [{ id: "m:1" }]), "none");
+	});
+	assert.equal(await enrichModels("http://127.0.0.1:1", undefined, "oMLX", [{ id: "m" }]), "failed");
+});

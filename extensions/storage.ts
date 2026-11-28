@@ -8,7 +8,7 @@ import {
 	type ModelProfileRouting,
 } from "./profiles.ts";
 import { CONFIG_PATH } from "./config.ts";
-import { redactSecret } from "./providers.ts";
+import { redactSecret, restoreEnrichment, type EnrichmentResult, type ScanBlock } from "./providers.ts";
 
 export interface ModelOverride {
 	contextWindow?: number;
@@ -46,6 +46,13 @@ export interface DiscoveredProvider {
 	lastScanned?: number;
 	lastScanAttempt?: number;
 	lastScanError?: string;
+	/**
+	 * Why the last background scan did not run. It is a state, not an error.
+	 * `engine-not-running` = the source is a llama-swap member that does not
+	 * run, and a scan would start it. `engine-state-unknown` = llama-swap did
+	 * not say which member runs. A scan result removes the field.
+	 */
+	lastScanSkipped?: ScanBlock;
 }
 
 export interface StorageDiagnostic {
@@ -200,6 +207,7 @@ export function persistProviderScanState(provider: DiscoveredProvider): void {
 		stored.lastScanned = provider.lastScanned;
 		stored.lastScanAttempt = provider.lastScanAttempt;
 		stored.lastScanError = provider.lastScanError;
+		stored.lastScanSkipped = provider.lastScanSkipped;
 		saveProviders(providers);
 	} catch (error) {
 		// Runtime registration must not fail merely because scan metadata could not be persisted.
@@ -212,19 +220,36 @@ export function recordSuccessfulScan(
 	models: Record<string, unknown>[],
 	serverType: string,
 	persist = true,
+	enrichment: EnrichmentResult = "ok",
 ): void {
 	const now = Date.now();
+	// A native call failed: keep the server values of the earlier scan for each model with the same id.
+	if (enrichment === "failed") restoreEnrichment(models, provider.cachedModels);
 	provider.serverType = serverType;
 	provider.cachedModels = models;
 	provider.lastScanned = now;
 	provider.lastScanAttempt = now;
 	provider.lastScanError = undefined;
+	provider.lastScanSkipped = undefined;
 	if (persist) persistProviderScanState(provider);
 }
 
 export function recordFailedScan(provider: DiscoveredProvider, error: unknown, persist = true): void {
 	provider.lastScanAttempt = Date.now();
 	provider.lastScanError = redactSecret(errorMessage(error), provider.apiKey);
+	provider.lastScanSkipped = undefined;
+	if (persist) persistProviderScanState(provider);
+}
+
+/**
+ * The background scan did not run: the engine of the source does not run, or
+ * its state is not known. The cache and the time of the last scan do not
+ * change. The file is written only when the state is new.
+ */
+export function recordSkippedScan(provider: DiscoveredProvider, reason: ScanBlock, persist = true): void {
+	if (provider.lastScanSkipped === reason && provider.lastScanError === undefined) return;
+	provider.lastScanSkipped = reason;
+	provider.lastScanError = undefined;
 	if (persist) persistProviderScanState(provider);
 }
 

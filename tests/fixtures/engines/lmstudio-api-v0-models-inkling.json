@@ -1,0 +1,8 @@
+{
+  "object": "list",
+  "data": [
+    {"id":"inkling-2-mini-dflash2","object":"model","type":"llm","publisher":"incoai","arch":"dflash","compatibility_type":"gguf","quantization":"BF16","state":"not-loaded","max_context_length":1048576},
+    {"id":"unsloth/inkling-2-mini","object":"model","type":"llm","publisher":"unsloth","arch":"dflash","compatibility_type":"gguf","quantization":"Q8_0","state":"not-loaded","max_context_length":1048576},
+    {"id":"ggml-org/inkling-2-mini","object":"model","type":"vlm","publisher":"ggml-org","arch":"inkling2_loop","compatibility_type":"gguf","state":"not-loaded","max_context_length":1048576,"capabilities":["tool_use"]}
+  ]
+}

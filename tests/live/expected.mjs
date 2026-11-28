@@ -7,6 +7,7 @@
 // Run it with: node --experimental-strip-types expected.mjs ...
 // The script never prints and never writes an API key.
 import fs from "node:fs";
+import { hasThinkingControl } from "../../extensions/families.ts";
 import { loadBundledFamilies } from "../../extensions/family-store.ts";
 import { resolveModel, thinkingTransportForServer } from "../../extensions/model-plan.ts";
 import { repetitionPenaltyKeyForServer, THINKING_LEVELS } from "../../extensions/profiles.ts";
@@ -30,7 +31,7 @@ if (!source) fail(`the config has no source "${sourceName}"`);
 // `fetchModels` also calls `enrichModels`. The result is the catalogue that `registerProvider` gets.
 let live;
 try {
-	live = await fetchModels(source.baseUrl, source.apiKey, AbortSignal.timeout(15_000));
+	live = await fetchModels(source.baseUrl, source.apiKey, AbortSignal.timeout(15_000), { previous: source.cachedModels });
 } catch (error) {
 	fail(`"${sourceName}" does not answer: ${redactSecret(String(error?.message ?? error), source.apiKey)}`);
 }
@@ -62,10 +63,15 @@ const expected = {
 	familySource: resolved.familySource,
 	thinking: resolved.thinking ?? null,
 	thinkingSource: resolved.thinking?.source ?? null,
+	// false = the engine reports no thinking control. null = no thinking profile. build_evidence.py compares it with the matrix fact.
+	thinkingControl: resolved.thinking ? hasThinkingControl(resolved.thinking) : null,
 	reasoning: resolved.reasoning,
 	reasoningSource: resolved.reasoningSource,
 	vision: resolved.vision,
 	visionSource: resolved.visionSource,
+	// The context window that `registerProvider` gives to pi. The context case of the swap rows reads it.
+	contextWindow: resolved.contextWindow,
+	contextWindowSource: resolved.contextWindowSource,
 	defaultsOn: resolved.defaultsOn,
 	thinkingLevelMap: levelMap ?? null,
 	offeredLevels: offered,

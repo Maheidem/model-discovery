@@ -23,10 +23,13 @@ import sys
 # ---------------------------------------------------------------- constants
 # Fill this list by hand. Each item is one sentence.
 NOT_COVERED = [
-    "A source with the rule listOnly: only the model list. No request goes to that source, because no model may be loaded there in these tests. The llama.cpp settings maxTokensField and supportsStore are not checked for the same reason.",
-    "Ollama and LM Studio: the top-level reasoning_effort rule has unit tests only. No live server of these types exists here.",
+    "A source with the rule listOnly: only the model list. No row runs on that source. The one request to it is the swap-back chat at the end, when the run started an engine. The llama.cpp settings maxTokensField and supportsStore are not checked for the same reason.",
+    "The llama-swap rows (Ollama and LM Studio): the warning that shows the maximum context window is not checked. The context case checks only the registered window.",
+    "The nginx access log shows that a request arrived and its HTTP status. It does not show the request body. The wire log of pi is the source for the request fields.",
+    "The swap back loads the model of the swapBack rule on llama.cpp. The harness does not record which llama.cpp model was loaded before the run.",
     "The server log shows that a request arrived and how many tokens it made. It does not show the chat_template_kwargs. The wire log of pi is the source for those values.",
     "A model with no enable_thinking switch sends its lowest effort at level off. Some reasoning can still appear. The page shows the number of thinking characters as information.",
+    "A row with the matrix fact thinkingControl false: the engine reports no thinking control, and pi offers level off only. The model reasons at its template default (Inkling 2 Mini always returned reasoning text on both engines, 2026-11-28; the Ollama template uses the effort 0.9 when it gets no effort). The page shows the number of thinking characters as information. The levels above off are not tested, because pi offers none.",
     "The expected wire values come from the code of the extension. A logic error of the level map shows in npm test, not on this page.",
 ]
 
@@ -47,9 +50,15 @@ EV_OTHER = os.path.join(EV, "other")
 EV_FIRST = os.path.join(HERE, "ev-first-try")
 NOT_CHAT_RE = re.compile(r"asr|rerank|embed|tts|aligner|markitdown", re.I)
 OTHER_CASES = [("list", "Model list: chat models only"), ("listonly", "List-only sources"), ("hidden", "Hidden model row"),
-               ("realconfig", "Real config: no change"), ("families", "Family data update")]
+               ("realconfig", "Real config: no change"), ("families", "Family data update"),
+               ("noswap", "No engine swap at start"), ("context", "Context window: loaded value"),
+               ("enginehidden", "Engine list: hidden models"), ("swapback", "Swap back to llama.cpp")]
 
 ALL_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+FAMILIES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "families")
+# The wire key of each sampling key of a family file.
+WIRE_SAMPLING = {"temperature": "temperature", "topP": "top_p", "topK": "top_k", "minP": "min_p", "presencePenalty": "presence_penalty",
+                 "frequencyPenalty": "frequency_penalty", "repetitionPenalty": "repetition_penalty"}
 SAMPLING_KEYS = ["temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
                  "repetition_penalty", "repeat_penalty"]
 THINKING_KEYS = ("chat_template_kwargs", "reasoning_effort")
@@ -69,6 +78,46 @@ RUN = _read_json(os.path.join(HERE, "run.json")) or {}
 VERSION = str(RUN.get("version") or "?")
 SOURCES = RUN.get("sources") if isinstance(RUN.get("sources"), dict) else {}
 NOT_RUN = RUN.get("notRun") if isinstance(RUN.get("notRun"), dict) else {}
+
+
+def rules_of(source):
+    """The rules of a source from the matrix file (swapMember, log, effortValues, absentFields, notChatIds, ...)."""
+    v = SOURCES.get(source)
+    return v if isinstance(v, dict) else {}
+
+
+def fmt_tokens(n):
+    """The text that pi --list-models shows for a token count (formatTokenCount of pi 1.6.1): 65536 gives 65.5K."""
+    if not isinstance(n, (int, float)) or isinstance(n, bool):
+        return "?"
+    for limit, unit in ((1_000_000, "M"), (1_000, "K")):
+        if n >= limit:
+            v = n / limit
+            return ("%d%s" % (v, unit)) if v == int(v) else ("%.1f%s" % (v, unit))
+    return str(n)
+
+
+def list_rows(text, source):
+    """The lines of one source in the output of pi --list-models, as lists of columns."""
+    return [ln.split() for ln in (text or "").splitlines() if ln.split()[:1] == [source] and len(ln.split()) >= 2]
+
+
+def server_facts(d):
+    """(log type, lines, chat request lines, error lines) of the server lines of a row."""
+    kind = d["rules"].get("log") or "omlx"
+    lines = [ln for ln in (d["server"] or "").splitlines() if ln.strip()]
+    if kind == "nginx":       # one access-log line for each request; the status comes after the request text
+        return kind, lines, [ln for ln in lines if "/v1/chat/completions" in ln], [ln for ln in lines if re.search(r'" [45]\d\d ', ln)]
+    if kind == "lmstudio":
+        return kind, lines, [ln for ln in lines if "Received request: POST to /v1/chat/completions" in ln], [ln for ln in lines if "][ERROR]" in ln]
+    return kind, lines, [ln for ln in lines if "Chat completion" in ln], [ln for ln in lines if ERROR_RE.search(ln)]
+
+
+def _loads(text):
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return None
 
 
 def load_expected(tag):
@@ -98,6 +147,33 @@ CODING_PROMPTS = ("reverses a string", "n-th prime number")
 ERROR_RE = re.compile(r"\berror\b|Unknown reasoning_effort|raise_exception", re.I)
 # A screen holds the answer of the model, which can contain the word "error". Look for request errors only.
 SCREEN_ERROR_RE = re.compile(r"Unknown reasoning_effort|raise_exception|^\s*Error:|\b(400|422|500) \b.*(status|error)|API error", re.I)
+
+
+# A shorter screen line (for example a wrapped "Error:" or "Error: 400:") can match unrelated tool output.
+MIN_TOOL_LINE = 20
+
+
+def session_errors(turns):
+    """The error text of each assistant message with stopReason "error" in the turns of parse_sessions."""
+    return [a.get("error") or "(no error text)" for turn in (turns or []) for a in turn["assistants"] if a.get("stop") == "error"]
+
+
+def screen_errors(txt, tool_out, turns=None):
+    """The request-error lines of a screen text, then the error text of each request error in the sessions of the role.
+    A screen line that is part of a tool result in the session file is the output of a command that the model ran, not a request error.
+    Example (2026-11-28): the model ran "python prime_nth.py abc" and its script printed "Error: invalid literal for int()".
+    The line is dropped only when it has at least MIN_TOOL_LINE characters and one tool result holds the full line.
+    pi writes a request error as an assistant message with stopReason "error", never as a tool result.
+    That error text is always reported, also when its screen line is dropped."""
+    hits = []
+    for ln in (txt or "").splitlines():
+        if not SCREEN_ERROR_RE.search(ln):
+            continue
+        line = ln.strip()
+        if len(line) >= MIN_TOOL_LINE and any(line in t for t in tool_out):
+            continue
+        hits.append(ln)
+    return hits + ["session stopReason error: %s" % e for e in session_errors(turns)]
 
 # ---------------------------------------------------------------- text cleaning
 _PATH_RES = [
@@ -223,14 +299,45 @@ def parse_log(path):
     return log
 
 
-def level_lines(lines):
-    """Return [(is_start_line, level, footer)] from 'level=<lvl> footer=<text>' lines."""
+def level_lines(lines, no_control=False):
+    """Return [(is_start_line, level, footer)] from 'level=<lvl> footer=<text>' lines.
+    no_control: the row has the matrix fact thinkingControl false. pi shows no level text for such a model,
+    because it offers only the level off. Then an empty level is the level off. For any other row an empty level stays empty."""
     out = []
     for line in lines or []:
         m = re.match(r"^(start )?level=(\S*) footer=(.*)$", line)
         if m:
-            out.append((bool(m.group(1)), m.group(2), m.group(3).strip()))
+            out.append((bool(m.group(1)), m.group(2) or ("off" if no_control else ""), m.group(3).strip()))
     return out
+
+
+def no_control(d):
+    """The row has the matrix fact thinkingControl false: the engine reports no thinking control for the model."""
+    return (d.get("row") or {}).get("thinkingControl") is False
+
+
+def family_file_of(model_id):
+    """The bundled family file whose match pattern finds the model id, in the order of families/index.json.
+    This reads the files with Python, not with the code of the extension. None = no family or no file."""
+    index = _read_json(os.path.join(FAMILIES_DIR, "index.json")) or {}
+    for name in index.get("files") or []:
+        fam = _read_json(os.path.join(FAMILIES_DIR, name))
+        if not isinstance(fam, dict):
+            continue
+        for pattern in fam.get("match") or []:
+            try:
+                if re.search(pattern, str(model_id), re.I):
+                    return fam
+            except re.error:
+                continue
+    return None
+
+
+def family_wire_sampling(fam, absent):
+    """The sampling fields of the default state of a family file, with the wire keys. Fields in `absent` are left out."""
+    side = "on" if ((fam.get("thinking") or {}).get("defaultOn", True)) else "off"
+    vals = ((fam.get("sampling") or {}).get(side)) or {}
+    return {WIRE_SAMPLING[k]: v for k, v in vals.items() if k in WIRE_SAMPLING and WIRE_SAMPLING[k] not in absent}
 
 
 def json_lines(lines, key):
@@ -281,8 +388,20 @@ def parse_sessions(folder):
                                   for c in items if c.get("type") == "toolCall"],
                         "out": usage.get("output"),
                         "stop": msg.get("stopReason"),
+                        "error": msg.get("errorMessage"),
                     })
     return turns
+
+
+def tool_results(folder):
+    """The text of each tool result in the session files of a folder (the output of the commands that the model ran)."""
+    out = []
+    for f in sorted(glob.glob(os.path.join(folder, "sessions", "**", "*.jsonl"), recursive=True)):
+        for rec in read_jsonl(f) or []:
+            msg = rec.get("message") if rec.get("type") == "message" else None
+            if isinstance(msg, dict) and msg.get("role") == "toolResult" and isinstance(msg.get("content"), list):
+                out += [str(c.get("text", "")) for c in msg["content"] if isinstance(c, dict) and c.get("type") == "text"]
+    return out
 
 
 # ---------------------------------------------------------------- checks
@@ -292,13 +411,14 @@ def chk(name, expected, actual, ok, source=""):
 
 
 def load_tag(tag):
-    d = {"tag": tag, "log": parse_log(os.path.join(EV, tag + ".log")), "wire": {}, "sess": {}, "txt": {}, "svg": {}}
+    d = {"tag": tag, "log": parse_log(os.path.join(EV, tag + ".log")), "wire": {}, "sess": {}, "tool_out": {}, "txt": {}, "svg": {}}
     for role, _ in ROLES:
         folder = os.path.join(EV, "%s-%s" % (tag, role))
         if not os.path.isdir(folder):
             continue
         d["wire"][role] = read_jsonl(os.path.join(folder, "wire.jsonl"))
         d["sess"][role] = parse_sessions(folder)
+        d["tool_out"][role] = tool_results(folder)
         d["txt"][role] = {os.path.basename(p)[:-4]: read_text(p) or ""
                           for p in sorted(glob.glob(os.path.join(folder, "*.txt")))}
         d["svg"][role] = {os.path.basename(p)[:-4]: p for p in sorted(glob.glob(os.path.join(folder, "*.svg")))}
@@ -311,10 +431,11 @@ def load_tag(tag):
             break
     row = next((r for r in RUN.get("rows") or [] if r.get("tag") == tag), {})
     d["provider"], d["model"] = d["provider"] or row.get("source"), d["model"] or row.get("model")
+    d["row"], d["rules"] = row, rules_of(row.get("source") or d["provider"])
     d["exp"] = load_expected(tag)
     d["family"] = (d["exp"] or {}).get("familyId")
     d["why_not_run"] = NOT_RUN.get(tag)
-    d["offered"] = [lvl for _, lvl, _ in level_lines(log["sections"].get("1"))]
+    d["offered"] = [lvl for _, lvl, _ in level_lines(log["sections"].get("1"), no_control(d))]
     cfgs = json_lines(log["sections"].get("3"), "presets")
     d["cfg"] = cfgs[0] if cfgs else None
     return d
@@ -333,17 +454,24 @@ def case_panel(d):
     rea = next((r for r in rows if re.match(r"^(›\s*)?Reasoning\s{2,}", r)), None)
     label = exp.get("familyLabel") if exp else None
     if exp is None:
-        return [chk("expected values of the row", "the file <tag>.expected.json", "no expected values", None, "expected.mjs")], "?", "no expected values"
+        return [chk("expected values of the row", "the file <tag>.expected.json", "no expected values", None, "expected values step of the test harness")], "?", "no expected values"
     squeeze = lambda r: re.sub(r"\s{2,}", "  ", re.sub(r"^›\s*", "", r)) if r else None
     want_fam = "family: %s (%s)" % (label, "your setting" if exp.get("familySource") == "your setting" else "name") if label else "family: none"
     want_think = "from %s" % exp.get("thinkingSource") if exp.get("thinkingSource") else "thinking: none"
+    noctl = no_control(d)
     want_rea = "Reasoning  %s (%s)" % ("on" if exp.get("reasoning") else "off", exp.get("reasoningSource"))
     want_vis = "Vision (image input)  %s (%s)" % ("yes" if exp.get("vision") else "no", exp.get("visionSource"))
+    if noctl:
+        # The matrix fact, not the expected values: the exact text of a model with no thinking control.
+        think_chk = chk("thinking line: no thinking control from the server (matrix fact thinkingControl false)", "thinking: none · from server",
+                        think or "no thinking line", think == "thinking: none · from server", src)
+    else:
+        think_chk = chk("thinking line names the source of the thinking profile", "thinking: … " + want_think if exp.get("thinkingSource") else want_think,
+                        think or "no thinking line", bool(think and (think.endswith(want_think) if exp.get("thinkingSource") else think == want_think)), src)
     checks = [
         chk("family line names the family and its source", want_fam + " …", fam or "no family line",
             bool(fam and fam.startswith(want_fam)), src),
-        chk("thinking line names the source of the thinking profile", "thinking: … " + want_think if exp.get("thinkingSource") else want_think,
-            think or "no thinking line", bool(think and (think.endswith(want_think) if exp.get("thinkingSource") else think == want_think)), src),
+        think_chk,
         chk("Reasoning row: value and source", want_rea, squeeze(rea) or "no Reasoning row", squeeze(rea) == want_rea, src),
         chk("Vision row: value and source", want_vis, squeeze(vis) or "no Vision row", squeeze(vis) == want_vis, src),
     ]
@@ -397,11 +525,23 @@ def case_auto(d):
     exp_levels = exp.get("offeredLevels") if exp else None
     offered = d["offered"]
     slugs = (exp or {}).get("levelSlugs") or {}
-    foots = {lvl: foot for _, lvl, foot in level_lines(log["sections"].get("1"))}
+    noctl = no_control(d)
+    foots = {lvl: foot for _, lvl, foot in level_lines(log["sections"].get("1"), noctl)}
     checks.append(chk("offered levels", ", ".join(exp_levels) if exp_levels else "no expected values",
                       ", ".join(offered) if offered else ("no level line in the run log" if log["present"] else "no run log"),
                       (offered == exp_levels) if (offered and exp_levels) else (None if not log["present"] else False),
                       "run log, automatic defaults section"))
+    # The matrix fact (default true) and the result of the extension code must agree. A regression that gives
+    # "no control" to a thinking model, or a control to a model with none, fails here.
+    want_ctl = not noctl
+    have_ctl = (exp or {}).get("thinkingControl") if exp else None
+    checks.append(chk("thinking control: the expected value agrees with the matrix fact thinkingControl (default true)", j(want_ctl),
+                      "no expected values" if exp is None else j(have_ctl), None if exp is None else have_ctl is want_ctl,
+                      "expected values of the row; fixed fact of the row in the test matrix (the Expected column shows the value)"))
+    if noctl:
+        checks.append(chk("offered levels: pi offers off only (matrix fact thinkingControl false)", "off",
+                          ", ".join(offered) if offered else "no level line", (offered == ["off"]) if offered else (None if not log["present"] else False),
+                          "run log, automatic defaults section"))
     levels = offered or exp_levels or []
     lines = auto_lines(d)
     turns = coding_turns(d, "auto")
@@ -427,7 +567,12 @@ def case_auto(d):
         else:
             n = sum(a["thinking"] for a in turns[i]["assistants"])
             # A model with no enable_thinking switch sends its lowest effort at level off.
-            if lvl == "off" and exp and isinstance(exp.get("thinking"), dict) and exp["thinking"].get("toggle") is False:
+            # A model with no thinking control (matrix fact) reasons at its template default.
+            if lvl == "off" and noctl:
+                checks.append(chk("level off: thinking characters (information)",
+                                  "any number (the engine reports no thinking control; the model reasons at its template default)",
+                                  str(n), "info", ssrc))
+            elif lvl == "off" and exp and isinstance(exp.get("thinking"), dict) and exp["thinking"].get("toggle") is False:
                 checks.append(chk("level off: thinking characters (information)",
                                   "any number (the model has no thinking switch; level off sends the lowest effort)",
                                   str(n), "info", ssrc))
@@ -438,15 +583,56 @@ def case_auto(d):
     hits = []
     for name, txt in sorted(d["txt"].get("auto", {}).items()):
         if name.startswith("auto-"):
-            hits += ["screen %s: %s" % (name, ln.strip()[:200]) for ln in txt.splitlines() if SCREEN_ERROR_RE.search(ln)]
+            hits += ["screen %s: %s" % (name, ln.strip()[:200]) for ln in screen_errors(txt, d["tool_out"].get("auto") or [])]
+    # The request errors of the sessions count one time, not one time for each screen.
+    hits += ["session: %s" % e.strip()[:200] for e in session_errors(d["sess"].get("auto"))]
     checks.append(chk("error text on the automatic-defaults screens", "0 lines", "%d lines" % len(hits) + ("".join("\n" + h for h in hits[:8])),
                       not hits, "screen texts auto-<level> of the base model run"))
+    kind, _, chat, errs = server_facts(d)
+    err_name = {"nginx": "HTTP status 4xx or 5xx in the server lines", "lmstudio": "ERROR lines in the server lines"}.get(kind, "error text in the server lines")
     if d["server"] is None:
-        checks.append(chk("error text in the server lines", "0 lines", "server lines not collected", None, "server log lines"))
+        checks.append(chk(err_name, "0 lines", "server lines not collected", None, "server log lines (%s log)" % kind))
     else:
-        sh = [ln.strip()[:240] for ln in d["server"].splitlines() if ERROR_RE.search(ln)]
-        checks.append(chk("error text in the server lines", "0 lines", "%d lines" % len(sh) + "".join("\n" + h for h in sh[:8]),
-                          not sh, "server log lines"))
+        sh = [ln.strip()[:240] for ln in errs]
+        checks.append(chk(err_name, "0 lines", "%d lines" % len(sh) + "".join("\n" + h for h in sh[:8]),
+                          not sh, "server log lines (%s log) of the full time window of the row: all cases, not only this case" % kind))
+    # A row of a llama-swap member: fixed facts of the engine, and each request of pi is in the log of the engine.
+    all_lines = [w for role, _ in ROLES for w in (d["wire"].get(role) or [])]
+    rules, fsrc = d["rules"], "wire logs of all runs of the row; fixed fact of the source in the test matrix (the Expected column shows the value)"
+    if rules.get("swapMember"):
+        checks.append(chk("each request of pi is in the server log", "≥ %d chat request line(s) (= the wire lines of the row, ≥ 1)" % len(all_lines),
+                          "server lines not collected" if d["server"] is None else "%d chat request line(s)" % len(chat),
+                          None if d["server"] is None else (bool(all_lines) and len(chat) >= len(all_lines)), "server log lines (%s log)" % kind))
+    if noctl:
+        # The matrix fact thinkingControl false: no wire line may have a thinking field (Ollama answers HTTP 400 to each effort
+        # except "none" for such a model, 2026-11-28). This rule needs at least one wire line.
+        bad = [w for w in all_lines if any((w.get("request") or {}).get(k) is not None for k in THINKING_KEYS)]
+        checks.append(chk("matrix fact thinkingControl false: no wire line has reasoning_effort or chat_template_kwargs", "0 such lines (≥ 1 wire line)",
+                          "%d wire line(s); %d with a thinking field%s" % (len(all_lines), len(bad), "".join(
+                              "\n" + j({k: (w.get("request") or {}).get(k) for k in THINKING_KEYS}) for w in bad[:4])),
+                          bool(all_lines) and not bad, fsrc))
+        fam = family_file_of(d["model"])
+        absent = set(rules.get("absentFields") or [])
+        want_s = family_wire_sampling(fam, absent) if fam else None
+        lines_s = [sampling_of(w.get("request")) for w in lines]
+        checks.append(chk("matrix fact thinkingControl false: the sampling of each base wire line is the family file value of the default state",
+                          "family file %s: %s (≥ 1 line)" % (fam.get("id"), j(want_s)) if fam else "a family file that matches the id",
+                          "%d line(s): %s" % (len(lines_s), " | ".join(sorted({j(x) for x in lines_s})) or "none"),
+                          bool(fam) and bool(lines_s) and all(same(want_s, x) for x in lines_s),
+                          "wire log of the base model run; the bundled family data of the extension (the Expected column shows the values)"))
+        checks.append(chk("family of the expected values is the family file that matches the id", (fam or {}).get("id", "none"),
+                          (exp or {}).get("familyId") or "none", bool(fam) and (exp or {}).get("familyId") == fam.get("id"),
+                          "expected values of the row; the bundled family data of the extension (the Expected column shows the family id)"))
+    elif isinstance(rules.get("effortValues"), list):
+        seen = sorted({str((w.get("request") or {}).get("reasoning_effort")) for w in all_lines if (w.get("request") or {}).get("reasoning_effort") is not None})
+        none = sum(1 for w in all_lines if (w.get("request") or {}).get("reasoning_effort") is None)
+        checks.append(chk("engine fact: each top-level reasoning_effort is a value that the engine accepts", ", ".join(rules["effortValues"]),
+                          "%d wire line(s); values: %s; %d line(s) with no reasoning_effort" % (len(all_lines), ", ".join(seen) or "none", none),
+                          bool(seen) and set(seen) <= set(rules["effortValues"]), fsrc))
+    if isinstance(rules.get("absentFields"), list):
+        bad = sorted({k for w in all_lines for k in rules["absentFields"] if (w.get("request") or {}).get(k) is not None})
+        checks.append(chk("engine fact: these request fields are absent in every wire line", "absent: " + ", ".join(rules["absentFields"]),
+                          "%d wire line(s); present: %s" % (len(all_lines), ", ".join(bad) or "none"), bool(all_lines) and not bad, fsrc))
     return checks, "levels " + (", ".join(exp_levels) if exp_levels else "?"), "levels " + (", ".join(offered) if offered else "?")
 
 
@@ -491,7 +677,7 @@ def case_customize(d):
         breq = base.get("request") or {}
         checks += wire_checks("level %s" % lvl, line_at(adapt, lvl), lvl, kwargs_of(breq), sampling_of(breq),
                               wsrc, " (expected = base model run)")
-    lv = [(lvl, foot) for start, lvl, foot in level_lines(log["sections"].get("3")) if not start]
+    lv = [(lvl, foot) for start, lvl, foot in level_lines(log["sections"].get("3"), no_control(d)) if not start]
     if not lv:
         checks.append(chk("footer shows the preset", "preset: <slug>", "no level line in the customize section",
                           None if not log["present"] or "3" not in log["sections"] else False, "run log, customize section"))
@@ -545,7 +731,7 @@ def case_fixed(d):
         chk("one constant set of kwargs and sampling in %d wire line(s)" % len(wire), "1 set", "%d set(s): %s" % (len(sets), " | ".join(sets)),
             len(sets) == 1, src),
     ]
-    foots = [foot for _, _, foot in level_lines(log["sections"].get("5"))]
+    foots = [foot for _, _, foot in level_lines(log["sections"].get("5"), no_control(d))]
     want = "fixed preset: %s" % (slug or "<slug>")
     if not foots:
         checks.append(chk("footer shows the fixed preset", want, "no level line in the fixed alias section",
@@ -561,13 +747,17 @@ def case_image(d):
     if on is None and off is None and "img" not in d["txt"]:
         return None
     checks = []
+    if (d.get("row") or {}).get("image") == "not-offered":
+        return image_not_offered(d, on, off)
     first = on[0].get("imageCount") if on else None
     checks.append(chk("vision on: imageCount of the first wire line", "1", "no wire line" if not on else j(first),
                       (first == 1) if on else (None if on is None else False), "wire log of the image run, vision on"))
     txt = d["txt"].get("img", {}).get("image")
-    found = None if txt is None else "ZEBRA42" in txt
-    checks.append(chk("vision on: the screen contains ZEBRA42", "ZEBRA42 on the screen",
-                      "no screen text" if txt is None else ("ZEBRA42 on the screen" if found else "ZEBRA42 not on the screen"),
+    # The compare ignores the letter case. The prompt asks for the word, and "Zebra42" also shows that the model read the picture.
+    seen = None if txt is None else re.search(r"zebra42", txt, re.I)
+    found = None if txt is None else bool(seen)
+    checks.append(chk("vision on: the screen contains ZEBRA42 (any letter case)", "ZEBRA42 on the screen, any letter case",
+                      "no screen text" if txt is None else ("%s on the screen" % seen.group(0) if found else "ZEBRA42 not on the screen"),
                       found, "image screen text, vision on"))
     counts = [w.get("imageCount") for w in off] if off else []
     checks.append(chk("vision off: imageCount of every wire line", "0 in every line (≥ 1 line)",
@@ -575,6 +765,31 @@ def case_image(d):
                       None if off is None else (bool(off) and all(c == 0 for c in counts)), "wire log of the image run, vision off"))
     act_off = "?" if not off else ("0" if all(c == 0 for c in counts) else "≠0")
     return checks, "images on 1, off 0", "images on %s, off %s" % ("?" if first is None else j(first), act_off)
+
+
+def image_not_offered(d, on, off):
+    """The image case of a row with the matrix value image = not-offered: the engine has no image input.
+    pi must register the model with no image input, and no request may hold an image."""
+    exp = d["exp"]
+    vis = (exp or {}).get("vision")
+    checks = [chk("the expected value of vision is false", "false", "no expected values" if exp is None else j(vis),
+                  None if exp is None else vis is False, "expected values of the row; fixed fact of the row in the test matrix (the Expected column shows the value)")]
+    row = next((r for r in list_rows(read_text(os.path.join(EV_OTHER, "list-%s.txt" % d["provider"])), d["provider"]) if r[1] == d["model"]), None)
+    col = row[5] if row and len(row) >= 6 else None
+    checks.append(chk("pi model list: the images column of the model", "no", col or "no line for the model",
+                      None if row is None else col == "no", "output of pi --list-models for the source"))
+    for name, lines, src in (("automatic vision", on, "wire log of the image run, vision on"), ("vision off", off, "wire log of the image run, vision off")):
+        counts = [w.get("imageCount") for w in lines] if lines else []
+        checks.append(chk("%s: imageCount of every wire line" % name, "0 in every line (≥ 1 line)",
+                          "no wire log" if lines is None else ("no wire line" if not lines else "%d line(s): %s" % (len(lines), ", ".join(j(c) for c in counts))),
+                          None if lines is None else (bool(lines) and all(c == 0 for c in counts)), src))
+    txt = d["txt"].get("img", {}).get("image")
+    hits = [ln.strip()[:200] for ln in screen_errors(txt, d["tool_out"].get("img") or [], d["sess"].get("img"))]
+    checks.append(chk("automatic vision: error text on the image screen", "0 lines",
+                      "no screen text" if txt is None else "%d lines" % len(hits) + "".join("\n" + h for h in hits[:8]),
+                      None if txt is None else not hits, "image screen text"))
+    ok = all(c["ok"] is True for c in checks)
+    return checks, "image input not offered", "image input not offered" if ok else "see the checks"
 
 
 def case_tool(d):
@@ -594,12 +809,14 @@ def case_tool(d):
                 call_at = i if call_at is None else call_at
     all_calls = [tc for a in flat for tc in a["tools"]]
     later = [a["text"] for a in flat[call_at + 1:]] if call_at is not None else []
-    hit = next((t for t in later if "PINEAPPLE-7781" in t), None)
+    # The compare ignores the letter case. "Pineapple-7781" also shows the tool round trip; the case is not a spelling test.
+    hit_m = next((m for m in (re.search(r"pineapple-7781", t, re.I) for t in later) if m), None)
+    hit = hit_m.string if hit_m else None
     checks = [
         chk("tool call read with a path that ends with notes.txt", "≥ 1 call: read {path: …notes.txt}",
             "%d matching call(s); all tool calls: %s" % (len(calls), j(all_calls) if all_calls else "none"), bool(calls), src),
-        chk("a later assistant text contains PINEAPPLE-7781", "PINEAPPLE-7781 in the text",
-            clean(hit)[:100] if hit else ("no later assistant text with PINEAPPLE-7781" if calls else "no tool call before the text"),
+        chk("a later assistant text contains PINEAPPLE-7781 (any letter case)", "PINEAPPLE-7781 in the text, any letter case",
+            ("%s in the text: %s" % (hit_m.group(0), clean(hit)[:100])) if hit else ("no later assistant text with PINEAPPLE-7781" if calls else "no tool call before the text"),
             bool(hit) if calls else False, src),
     ]
     return checks, "read notes.txt, PINEAPPLE-7781", ("read notes.txt" if calls else "no read call") + (", PINEAPPLE-7781" if hit else ", no PINEAPPLE-7781")
@@ -803,9 +1020,9 @@ def wire_block(d):
 def server_block(d):
     if d["server"] is None:
         return '<p class="muted">server lines not collected</p>'
-    lines = [ln for ln in d["server"].splitlines() if ln.strip()]
-    chat = [ln for ln in lines if "Chat completion" in ln]
-    out = ["<p>%d line(s) from the server log for the time window of the run. %d line(s) are chat completions.</p>" % (len(lines), len(chat))]
+    kind, lines, chat, _ = server_facts(d)
+    name = {"nginx": "nginx access log of the desktop", "lmstudio": "LM Studio server log", "omlx": "oMLX server log"}.get(kind, kind)
+    out = ["<p>%d line(s) from the %s for the time window of the run. %d line(s) are chat requests.</p>" % (len(lines), e(name), len(chat))]
     if chat:
         out.append("<pre>%s</pre>" % e("\n".join(chat)))
     out.append("<details><summary>All server lines (%d)</summary><pre>%s</pre></details>" % (len(lines), e("\n".join(lines))))
@@ -933,10 +1150,10 @@ def other_cases():
         for name in list_only:
             lines = [ln.rstrip() for ln in txt.splitlines() if ln.split()[:1] == [name]]
             shown += lines
-            cb.append(chk("%s lists its models; the run sends no request to it" % name, "≥ 1 line that starts with %s" % name,
+            cb.append(chk("%s lists its models; no row runs on it" % name, "≥ 1 line that starts with %s" % name,
                           "%d line(s)" % len(lines), bool(lines), src))
         if not list_only:
-            cb.append(chk("list-only sources (information)", "a source with the rule listOnly", "no source has this rule", "info", "matrix file"))
+            cb.append(chk("list-only sources (information)", "a source with the rule listOnly", "no source has this rule", "info", "test matrix"))
         res["listonly"] = (cb, "≥ 1 line for each list-only source", "%d line(s) for %d source(s)" % (len(shown), len(list_only)))
         extra["listonly"] = "<details><summary>Lines of the list-only sources (%d)</summary><pre>%s</pre></details>" % (len(shown), e("\n".join(shown)))
     # C: hidden row
@@ -944,7 +1161,7 @@ def other_cases():
     hid = RUN.get("hiddenModel") if isinstance(RUN.get("hiddenModel"), dict) else None
     pics = [n for n in ("hidden-row", "hidden-model") if os.path.isfile(os.path.join(EV_OTHER, n + ".svg"))]
     if hid is None:
-        res["hidden"] = ([chk("hidden model (information)", "a hiddenModel entry in the matrix file", "no entry", "info", "matrix file")],
+        res["hidden"] = ([chk("hidden model (information)", "a hiddenModel entry in the test matrix", "no entry", "info", "test matrix")],
                          "no hidden model in the matrix", "no hidden model in the matrix")
     else:
         mid = str(hid.get("model"))
@@ -985,12 +1202,147 @@ def other_cases():
         ce = [chk("the typed command reports an update", "Family data update: updated (or not-modified)",
                   "no screen text" if verbs is None else next((ln.strip() for ln in verbs.splitlines() if "Family data update:" in ln), "no such line"),
                   None if verbs is None else v_upd, "screen text after /discover families update"),
-              chk("the family data cache equals the family files on origin/main", "ALL SAME: true and rejected: []",
+              chk("the family data cache equals the family files on the main branch of the public repository", "ALL SAME: true and rejected: []",
                   "no compare text" if upd is None else "ALL SAME: true %s, rejected: [] %s" % ("found" if a_same else "not found", "found" if a_rej else "not found"),
-                  None if upd is None else (a_same and a_rej), "compare of the family data cache with the family files on origin/main")]
+                  None if upd is None else (a_same and a_rej), "compare of the family data cache with the family files on the main branch of the public repository (the compare text is below)")]
         res["families"] = (ce, "updated, ALL SAME: true, rejected: []", "%s, ALL SAME %s, rejected [] %s" % ("updated" if v_upd else "no update line", "true" if a_same else "not found", "found" if a_rej else "not found"))
         extra["families"] = "".join("<h4>%s</h4><pre>%s</pre>" % (cap, e(t.rstrip())) for cap, t in
-                                    (("Compare of the cache with the family files on origin/main", upd), ("Screen text after the family data command", verbs)) if t)
+                                    (("Compare of the cache with the family files on the main branch of the public repository", upd), ("Screen text after the family data command", verbs)) if t)
+    # F to I: the cases of the llama-swap members (the engines on the desktop)
+    swap_srcs = [name for name, v in SOURCES.items() if isinstance(v, dict) and v.get("swapMember")]
+    members = sorted({str(SOURCES[name]["swapMember"]) for name in swap_srcs})
+    back = RUN.get("swapBack") if isinstance(RUN.get("swapBack"), dict) else None
+    want_run = j([{"member": str(back.get("member")), "state": "ready"}]) if back else "?"
+    # The engine members: the default member and each swapMember. llama-swap can run other members (an embedding
+    # model, a speech model). They are not part of this test and can start or stop during a run. Each check
+    # compares only the engine members of a /running answer. The page shows the raw answers.
+    engines = [str(m) for m in RUN.get("engineMembers") or sorted(set(members) | ({str(back.get("member"))} if back else set()))]
+
+    def engine_part(text):
+        """The engine members of one raw /running answer, as canonical JSON. None when the text is no JSON list."""
+        v = _loads(text)
+        if not isinstance(v, list):
+            return None
+        return j(sorted((x for x in v if isinstance(x, dict) and str(x.get("member")) in engines), key=lambda x: str(x.get("member"))))
+
+    def ignored(*texts):
+        names = sorted({str(x.get("member")) for t in texts for x in (_loads(t) or []) if isinstance(x, dict) and str(x.get("member")) not in engines})
+        return ("<p>The checks compare only the engine members (%s). They ignore these members of the raw answers: %s. "
+                "These are other llama-swap models. They are not part of this test and they can start or stop during a run.</p>"
+                % (e(", ".join(engines)), e(", ".join(names) or "none")))
+    pre = lambda cap, t: "<h4>%s</h4><pre>%s</pre>" % (e(cap), e((t or "").rstrip() or "no line")) if t is not None else ""
+    none_info = lambda what: ([chk("llama-swap members (information)", "a source with the rule swapMember", what, "info", "test matrix")], "no member", "no member")
+    # F: pi starts with all sources while llama.cpp runs. No engine may start.
+    win, before, after, ngx = rd("noswap.txt"), rd("noswap-before.json"), rd("noswap-after.json"), rd("noswap-nginx.log")
+    if not swap_srcs:
+        res["noswap"] = none_info("no source has this rule")
+    elif win is None:
+        res["noswap"] = None
+    else:
+        b_, a_ = (before or "").strip(), (after or "").strip()
+        hits = [ln for ln in (ngx or "").splitlines() if ln.strip()]
+        starts = next((ln.split(":", 1)[1].strip() for ln in win.splitlines() if ln.startswith("pi starts")), "?")
+        eb, ea, rsrc = engine_part(b_), engine_part(a_), "GET /running of llama-swap, engine members only (%s)" % ", ".join(engines)
+        cf = [chk("/running before the first pi start: of the engine members, only the default member is ready", want_run, eb or "no answer", eb is not None and eb == want_run, rsrc),
+              chk("/running after the last pi start of the window: the engine members are the same", eb or "no answer", ea or "no answer", eb is not None and eb == ea, rsrc),
+              chk("nginx access log: request lines of /upstream/(%s)/ in the window (%s pi starts)" % ("|".join(members), starts), "0 lines",
+                  "the log was not read" if ngx is None else "%d line(s)" % len(hits) + "".join("\n" + h[:200] for h in hits[:8]),
+                  None if ngx is None else not hits, "nginx access log of the desktop, read through SSH")]
+        shown = []
+        for name in sorted(swap_srcs):
+            lines = [" ".join(r) for r in list_rows(rd("noswap-list-%s.txt" % name), name)]
+            shown += lines
+            cf.append(chk("%s is registered from its cache: pi lists its models while its member does not run" % name, "≥ 1 line that starts with %s" % name,
+                          "%d line(s)" % len(lines), bool(lines), "output of pi --list-models %s in the window" % name))
+        okf = all(c["ok"] is True for c in cf)
+        res["noswap"] = (cf, "engine members same, 0 /upstream lines", "engine members same, 0 /upstream lines" if okf else "see the checks")
+        extra["noswap"] = (pre("Window", win) + ignored(b_, a_) + pre("/running before (raw answer)", before) + pre("/running after (raw answer)", after)
+                           + pre("nginx lines of /upstream/(%s)/ in the window" % "|".join(members), ngx)
+                           + "<details><summary>Cached model lists of the member sources (%d lines)</summary><pre>%s</pre></details>" % (len(shown), e("\n".join(shown))))
+    # G: the registered context window of each member row equals the loaded value that the engine reports
+    swap_rows = [r for r in RUN.get("rows") or [] if isinstance(r, dict) and r.get("source") in swap_srcs]
+    if not swap_srcs:
+        res["context"] = none_info("no source has this rule")
+    elif not swap_rows:
+        res["context"] = ([chk("rows of a llama-swap member (information)", "a member row in the run", "no member row is in this run", "info", "row list of the run")],
+                          "no member row", "no member row")
+    else:
+        cg, hg, shown = [], [], []
+        for r in swap_rows:
+            tag, src, model = str(r.get("tag")), str(r.get("source")), str(r.get("model"))
+            eng_txt = rd("context-%s.engine.json" % tag)
+            eng = _loads((eng_txt or "").strip().splitlines()[-1]) if (eng_txt or "").strip() else None
+            eng = eng if isinstance(eng, dict) else {}
+            loaded = eng.get("loaded")
+            has = isinstance(loaded, int) and not isinstance(loaded, bool)
+            esrc = "engine %s %s (field %s), read after the last chat of the row" % (rules_of(src).get("swapMember"), eng.get("endpoint") or "?", eng.get("field") or "?")
+            cg.append(chk("%s: the engine reports a loaded context window for the model" % tag, "a number", j(loaded) if eng else "no engine answer",
+                          (True if has else False) if eng_txt is not None else None, esrc))
+            lrow = next((x for x in list_rows(rd("context-%s.list.txt" % tag), src) if x[1] == model), None)
+            col = lrow[2] if lrow and len(lrow) >= 3 else None
+            cg.append(chk("%s: the context column of the pi model list = the loaded value" % tag, "%s (%s tokens)" % (fmt_tokens(loaded), j(loaded)) if has else "the loaded value",
+                          col or "no line for the model", (col == fmt_tokens(loaded)) if (has and lrow) else (None if eng_txt is None else False),
+                          "output of pi --list-models %s, at the same time" % src))
+            ex = _read_json(os.path.join(EV_OTHER, "context-%s.expected.json" % tag))
+            ex = ex if isinstance(ex, dict) else None
+            cg.append(chk("%s: the context window from the code of the extension = the loaded value" % tag, j(loaded) if has else "the loaded value",
+                          "no expected values" if ex is None else "%s (%s)" % (j(ex.get("contextWindow")), ex.get("contextWindowSource")),
+                          (ex.get("contextWindow") == loaded) if (has and ex) else (None if eng_txt is None else False), "expected values from the code of the extension, computed at the same time"))
+            cg.append(chk("%s: maximum context window that the engine reports (information)" % tag, "not registered", j(eng.get("max")), "info", esrc))
+            hg.append("%s %s" % (tag, col or "?"))
+            shown.append("%s engine: %s\n%s pi list: %s" % (tag, (eng_txt or "no file").strip(), tag, " ".join(lrow) if lrow else "no line"))
+        okg = all(c["ok"] in (True, "info") for c in cg)
+        res["context"] = (cg, "registered = loaded", ", ".join(hg) if okg else "see the checks")
+        extra["context"] = pre("Engine answer and pi model list line of each row", "\n".join(shown))
+    # H: the pi model list of an engine has no id that is not a chat model
+    hid_srcs = sorted(name for name in swap_srcs if SOURCES[name].get("notChatIds"))
+    if not hid_srcs:
+        res["enginehidden"] = none_info("no source has the rule notChatIds")
+    else:
+        ch, parts, n_bad = [], [], 0
+        for name in hid_srcs:
+            rx = re.compile(str(SOURCES[name]["notChatIds"]), re.I)
+            ids_txt = rd("engine-ids-%s.json" % name)
+            ids = _loads(ids_txt) if ids_txt else None
+            listed = [r[1] for r in list_rows(rd("list-%s.txt" % name), name)]
+            bad = [m for m in listed if rx.search(m)]
+            n_bad += len(bad)
+            ch.append(chk("%s: the pi model list has no id that is not a chat model" % name, "0 ids that match %s (≥ 1 line in the list)" % rx.pattern,
+                          "%d such id(s) in %d line(s)%s" % (len(bad), len(listed), "".join("\n" + b for b in bad)), bool(listed) and not bad,
+                          "output of pi --list-models %s (%s)" % (name, "live list" if isinstance(ids, list) else "list from the cache; the engine did not run")))
+            if isinstance(ids, list):
+                eng_bad = [m for m in ids if rx.search(str(m))]
+                ch.append(chk("%s: the engine lists such ids, thus the check above can fail" % name, "≥ 1 such id in the engine list",
+                              "%d of %d engine id(s): %s" % (len(eng_bad), len(ids), ", ".join(eng_bad[:12])), bool(eng_bad), "GET /v1/models of the engine"))
+                keep = sorted(str(m) for m in ids if not rx.search(str(m)))
+                diff = sorted(set(keep) ^ set(listed))
+                ch.append(chk("%s: the other engine ids and the pi model list (information)" % name, "%d id(s)" % len(keep),
+                              "%d id(s) in the pi list; different: %s" % (len(listed), ", ".join(diff) or "none"), "info", "GET /v1/models of the engine; pi model list"))
+                parts.append(pre("Engine ids of %s that match the pattern" % name, "\n".join(eng_bad)))
+            else:
+                ch.append(chk("%s: live engine list (information)" % name, "a row of this source in the run", "no row of this source ran; the engine did not start", "info", "row list of the run"))
+            parts.append("<details><summary>pi model list of %s (%d lines)</summary><pre>%s</pre></details>" % (e(name), len(listed), e("\n".join(listed))))
+        res["enginehidden"] = (ch, "0 ids that are not chat models", "%d" % n_bad)
+        extra["enginehidden"] = "".join(parts)
+    # I: llama.cpp is loaded again at the end
+    sb = rd("swap-back.txt")
+    if not swap_srcs or back is None:
+        res["swapback"] = none_info("no source has this rule, or the matrix has no swapBack entry")
+    elif sb is None:
+        res["swapback"] = None
+    else:
+        last = next((ln[len("after: "):].strip() for ln in reversed(sb.splitlines()) if ln.startswith("after: ")), None)
+        chat = next((ln for ln in sb.splitlines() if ln.startswith("chat: ")), None)
+        ci = []
+        if chat is not None:
+            ci.append(chk("the swap-back chat to %s got an answer" % back.get("source"), "HTTP 200", chat, " HTTP 200 " in chat, "one plain chat to the swapBack source"))
+        else:
+            ci.append(chk("swap-back chat (information)", "a chat only when this run started an engine", sb.splitlines()[0] if sb.strip() else "no line", "info", "run script"))
+        el = engine_part(last)
+        ci.append(chk("/running at the end: of the engine members, only %s is ready" % back.get("member"), want_run, el or "no /running answer",
+                      el is not None and el == want_run, "GET /running of llama-swap after the swap back, engine members only (%s)" % ", ".join(engines)))
+        res["swapback"] = (ci, "%s ready" % back.get("member"), "%s ready" % back.get("member") if all(c["ok"] in (True, "info") for c in ci) else "see the checks")
+        extra["swapback"] = ignored(last) + pre("Swap back (raw /running answers)", sb)
     out = {}
     for cid, _ in OTHER_CASES:
         r = res.get(cid)
@@ -1037,7 +1389,16 @@ def method_section():
 <li><b>Customize</b>: copy the recommended presets to the model. Send the same prompt at each level of the adaptive alias.</li>
 <li><b>Edit</b>: set the temperature of the preset for level off to 0.33. Send one prompt at level off.</li>
 <li><b>Fixed alias</b>: show one preset as a fixed model. Send the prompt through the fixed alias.</li>
-<li><b>Image</b>: send a picture with the word ZEBRA42. Then set vision to off and send the picture again. When the first answer has no ZEBRA42, the step runs one more time and the page shows the first answer too.</li>
+<li><b>Image</b>: send a picture with the word ZEBRA42. Then set vision to off and send the picture again. The compare of the word ignores the letter case. When the first answer has no ZEBRA42, the step runs one more time and the page shows the first answer too. A row with the matrix value image = not-offered has an engine with no image input: the case checks that pi registers no image input and sends no image.</li>
+</ul>
+<h3>The llama-swap members</h3>
+<ul>
+<li>The desktop runs llama-swap. Its members are llama.cpp (the default), Ollama and LM Studio. A request to <code>/upstream/&lt;member&gt;</code> starts that member and stops the others. <code>GET /running</code> shows the members that run and starts nothing. llama-swap can also run other members (an embedding model, a speech model). Each /running check compares only the engine members: the default member and the members of the matrix sources. The page shows the raw answers and names the members that a check ignores.</li>
+<li>The rows of one member run together. The server lines of an Ollama row are the nginx access-log lines of <code>/upstream/ollama/v1/chat/completions</code>. The server lines of an LM Studio row come from the LM Studio server log. Both are read through SSH.</li>
+<li><b>No engine swap at start</b>: pi starts many times with all sources while llama.cpp runs. The engine members of /running must stay the same, and the nginx log must have no <code>/upstream/</code> request line.</li>
+<li><b>Context window</b>: after the last chat of a member row, the harness reads the loaded context window from the engine. The window that pi registers must be the same.</li>
+<li><b>Engine list</b>: the pi model list of LM Studio has no embedding, speech or helper id.</li>
+<li><b>Swap back</b>: one plain chat to the default source loads llama.cpp again. Of the engine members, /running must show only llama.cpp as ready.</li>
 </ul>
 <h3 id="not-covered">Not covered</h3>
 <ul>%s</ul>""" % items
@@ -1088,7 +1449,7 @@ def build(reduced):
              "<h1>model-discovery %s — live test evidence</h1>" % VERSION,
              '<p class="muted">Test date: %s. Page built: %s. Each cell shows "expected = actual". Select a cell to see its checks.</p>'
              % (e(date), datetime.datetime.now().strftime("%Y-%m-%d %H:%M")),
-             table(["Model run"] + [c for _, c in CASES], rows, "sum") if rows else '<p class="notrun">The run has no row (run.json is absent or empty). All cases: not run.</p>',
+             table(["Model run"] + [c for _, c in CASES], rows, "sum") if rows else '<p class="notrun">The run has no row (the row list of the run is absent or empty). All cases: not run.</p>',
              table(["Other live cases"] + [c for _, c in OTHER_CASES], [orow], "sum"),
              '<p class="totals">%s</p>' % e(totals),
              '<p class="muted">"partial" = some checks of the case have no data and no check fails. Go to: <a href="#method">Method</a>, <a href="#not-covered">Not covered</a>.</p>']
@@ -1154,7 +1515,7 @@ def main():
     for tag, cases, res in groups:
         problems += problems_of(tag, cases, res)
     if not data:
-        problems.append({"status": "not run", "row": "-", "case": "-", "check": "the run has rows", "expected": "≥ 1 row in run.json", "actual": "no row"})
+        problems.append({"status": "not run", "row": "-", "case": "-", "check": "the run has rows", "expected": "≥ 1 row in the row list of the run", "actual": "no row"})
     for x in problems:
         print("- [%s] %s / %s / %s\n    expected: %s\n    actual:   %s" % (x["status"], x["row"], x["case"], x["check"], x["expected"], x["actual"]))
     if not problems:

@@ -3,13 +3,14 @@
  *
  * Pure module (no TUI, no storage): reads what the servers actually report — the
  * OpenAI-layer `/v1/models` catalogue plus per-type *native* enrichment endpoints
- * (llama.cpp `/props`, oMLX `/v1/models/status`, Ollama `/api/tags` + `/api/ps`) —
- * and turns it into the ModelConfig that registerProvider() registers with Pi.
+ * (llama.cpp `/props`, oMLX `/v1/models/status`, Ollama `/api/tags` + `/api/ps` +
+ * `/api/show`, LM Studio `/api/v0/models` + `/api/v1/models`) — and turns it into
+ * the ModelConfig that registerProvider() registers with Pi.
  *
  * The per-server API research this encodes lives in docs/providers/.
  */
 
-import type { ServerThinkingReport } from "./families.ts";
+import { detectModelKind, type ServerThinkingReport } from "./families.ts";
 
 export interface ModelConfig {
 	id: string;
@@ -26,6 +27,44 @@ export interface ModelConfig {
 	modelType: string | null;
 	/** The thinking controls that the server reports. `null` = the server says nothing. */
 	thinking: ServerThinkingReport | null;
+	/**
+	 * The largest context that the model accepts (Ollama, LM Studio). It is not
+	 * the registered window. Not set = the server says nothing.
+	 */
+	maxContextWindow?: number;
+	/** Where `contextWindow` comes from when a native endpoint gives it. */
+	contextWindowFrom?: ContextWindowOrigin;
+}
+
+/**
+ * The origin of a context value of Ollama or LM Studio:
+ * `loaded` = the model is loaded now and the server gives its context.
+ * `last-seen` = the model is not loaded; this is the value of its last load.
+ * `other-model` = the model was never seen loaded; this is the value of
+ * another loaded model of the same source.
+ */
+export type ContextWindowOrigin = "loaded" | "last-seen" | "other-model";
+
+/**
+ * The result of the native calls of one scan.
+ * `ok` = the calls gave data. `failed` = a call that the server has did not
+ * answer. `none` = the server type has no native endpoint, or the endpoint
+ * does not exist on this server.
+ */
+export type EnrichmentResult = "ok" | "failed" | "none";
+
+/** The timeout of a scan that the user starts for one source. An engine start can take many seconds. */
+export const EXPLICIT_SCAN_TIMEOUT_MS = 30_000;
+/** The timeout of one native call of a background scan. */
+const NATIVE_CALL_TIMEOUT_MS = 1_000;
+
+export interface ScanOptions {
+	/** The timeout of the `/v1/models` request. Not set = the caller signal only. */
+	timeoutMs?: number;
+	/** The timeout of each native call. Not set = 1 s. */
+	nativeTimeoutMs?: number;
+	/** The cached catalogue of the source. It gives the values of an earlier scan. */
+	previous?: readonly Record<string, unknown>[];
 }
 
 /**
@@ -34,18 +73,28 @@ export interface ModelConfig {
  * only when the /v1/models entry does not report the field itself.
  */
 export interface ModelEnrichment {
-	/** Effective runtime context (llama.cpp /props n_ctx, oMLX max_context_window, Ollama default num_ctx). */
+	/**
+	 * Effective runtime context (llama.cpp /props n_ctx, oMLX max_context_window,
+	 * Ollama /api/ps context_length, LM Studio loaded_context_length).
+	 */
 	contextWindow?: number;
+	/** Where `contextWindow` comes from (Ollama, LM Studio). */
+	contextWindowFrom?: ContextWindowOrigin;
+	/** The largest context that the model accepts (Ollama, LM Studio). Never the registered window. */
+	maxContextWindow?: number;
 	/** Effective max output tokens (oMLX per-model setting). */
 	maxTokens?: number;
-	/** Model is currently loaded in memory (oMLX status `loaded`, Ollama /api/ps). */
+	/** Model is currently loaded in memory (oMLX status `loaded`, Ollama /api/ps, LM Studio `state`). */
 	loaded?: boolean;
 	/**
 	 * Image input (llama.cpp /props `modalities.vision`, oMLX `model_type`).
 	 * true = the server says yes. false = the server says no.
 	 */
 	vision?: boolean;
-	/** The server model type (oMLX status `model_type`, else `engine_type`). */
+	/**
+	 * The server model type (oMLX status `model_type`, else `engine_type`).
+	 * Ollama and LM Studio set it only for a model that is not a chat model.
+	 */
 	modelType?: string;
 	/**
 	 * oMLX status `thinking_default`. A boolean = the template has the
@@ -73,6 +122,137 @@ export function redactSecret(value: string, secret?: string): string {
 }
 
 // ---------------------------------------------------------------------------
+// Endpoint URL and llama-swap members
+// ---------------------------------------------------------------------------
+
+/**
+ * Make the stored form of an endpoint URL: with a scheme, with no trailing
+ * slash and with no trailing `/v1`. The scan adds `/v1/models` to it.
+ */
+export function normalizeEndpointUrl(rawUrl: string): string {
+	let url = rawUrl.trim();
+	if (!url) throw new Error("Endpoint URL cannot be blank.");
+	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !/^https?:\/\//i.test(url)) {
+		throw new Error("Endpoint URL must use HTTP or HTTPS.");
+	}
+	if (!/^https?:\/\//i.test(url)) url = `http://${url}`;
+	const parsed = new URL(url);
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+		throw new Error("Endpoint URL must use HTTP or HTTPS.");
+	}
+	return url.replace(/\/+$/, "").replace(/\/v1$/i, "").replace(/\/+$/, "");
+}
+
+export interface UpstreamMember {
+	/** The llama-swap server, for example `http://192.168.31.222`. */
+	origin: string;
+	/** The engine name in the path, for example `ollama`. */
+	member: string;
+}
+
+/**
+ * A llama-swap server gives each engine at `/upstream/<member>`. A request to
+ * that path starts the engine and stops the engine that runs. The result is
+ * `null` when the URL has no such path.
+ */
+export function upstreamMember(baseUrl: string): UpstreamMember | null {
+	let parsed: URL;
+	try {
+		parsed = new URL(baseUrl);
+	} catch {
+		return null;
+	}
+	const match = parsed.pathname.match(/^\/upstream\/([^/]+)/);
+	if (!match) return null;
+	let member = match[1];
+	try {
+		member = decodeURIComponent(member);
+	} catch {
+		// A malformed percent escape: keep the raw path part.
+	}
+	return { origin: parsed.origin, member };
+}
+
+/**
+ * The answer of `GET {origin}/running`.
+ * `llama-swap` = a llama-swap answer; `ready` has the members whose state is `ready`.
+ * `not-llama-swap` = the server is not llama-swap: HTTP 404, or HTTP 200 with a different body.
+ * `unknown` = a timeout, a network error or any other HTTP status. The engine state is not known.
+ */
+export type RunningMembers =
+	| { state: "llama-swap"; ready: string[] }
+	| { state: "not-llama-swap" }
+	| { state: "unknown" };
+
+/** Read `GET {origin}/running` of a llama-swap server. The call starts no engine and never throws. */
+export async function fetchRunningMembers(
+	origin: string,
+	options: { apiKey?: string; signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<RunningMembers> {
+	const headers: Record<string, string> = { Accept: "application/json" };
+	if (options.apiKey) headers.Authorization = `Bearer ${options.apiKey}`;
+	let text: string;
+	try {
+		const response = await fetch(`${origin.replace(/\/+$/, "")}/running`, {
+			headers,
+			signal: joinSignals(options.signal, options.timeoutMs ?? 2_000),
+		});
+		if (response.status === 404) return { state: "not-llama-swap" };
+		if (response.status !== 200) return { state: "unknown" };
+		text = await response.text();
+	} catch {
+		return { state: "unknown" };
+	}
+	let data: unknown;
+	try {
+		data = JSON.parse(text);
+	} catch {
+		return { state: "not-llama-swap" };
+	}
+	if (!data || typeof data !== "object" || !Array.isArray((data as { running?: unknown }).running)) {
+		return { state: "not-llama-swap" };
+	}
+	const ready: string[] = [];
+	for (const entry of (data as { running: unknown[] }).running) {
+		if (!entry || typeof entry !== "object") return { state: "not-llama-swap" };
+		const { model, state } = entry as { model?: unknown; state?: unknown };
+		if (typeof model !== "string") return { state: "not-llama-swap" };
+		if (state === "ready") ready.push(model);
+	}
+	return { state: "llama-swap", ready };
+}
+
+/** Why a background scan of a llama-swap member must not run. */
+export type ScanBlock = "engine-not-running" | "engine-state-unknown";
+
+/**
+ * Decide if a background scan of a source can run. A request to
+ * `/upstream/<member>` starts that member and stops the member that runs.
+ * Thus the scan runs only when `/running` lists the member as ready. In each other case the result is the reason, and the caller
+ * must not send a request to the member. `null` = the scan can run.
+ */
+export async function backgroundScanBlock(
+	baseUrl: string,
+	options: { apiKey?: string; signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<ScanBlock | null> {
+	const upstream = upstreamMember(baseUrl);
+	if (!upstream) return null;
+	const running = await fetchRunningMembers(upstream.origin, options);
+	// The URL has a llama-swap member path. An answer that is not llama-swap
+	// (for example a proxy that forwards only /upstream/*) does not give the
+	// engine state. Fail closed.
+	if (running.state !== "llama-swap") return "engine-state-unknown";
+	return running.ready.includes(upstream.member) ? null : "engine-not-running";
+}
+
+/** One signal from the caller signal and a timeout. */
+function joinSignals(signal: AbortSignal | undefined, timeoutMs: number | undefined): AbortSignal | undefined {
+	const timeout = timeoutMs !== undefined ? AbortSignal.timeout(timeoutMs) : undefined;
+	if (signal && timeout) return AbortSignal.any([signal, timeout]);
+	return signal ?? timeout;
+}
+
+// ---------------------------------------------------------------------------
 // Server detection (headers first, then model-object fingerprints)
 // ---------------------------------------------------------------------------
 
@@ -92,6 +272,10 @@ export function detectServerType(headers: Headers, models: Record<string, unknow
 		if (ownedBy === "omlx") return "oMLX";
 		if (ownedBy === "vllm") return "vLLM";
 		if (ownedBy === "llamacpp") return "llama.cpp";
+		// A proxy (llama-swap, nginx) removes the engine headers. These two body
+		// values stay: LM Studio and Ollama write them on each `/v1/models` entry.
+		if (ownedBy === "organization_owner") return "LM Studio";
+		if (ownedBy === "library") return "Ollama";
 	}
 	for (const m of models) {
 		// MTPLX /v1/models entries carry a `capability` field (chat/embedding/rerank)
@@ -152,7 +336,7 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 	const enriched = (raw[ENRICH_KEY] ?? {}) as ModelEnrichment;
 
 	// Context window: standard fields, then llama.cpp args/preset, then loaded meta,
-	// then native-endpoint enrichment (llama.cpp /props, oMLX status, Ollama tags)
+	// then native-endpoint enrichment (llama.cpp /props, oMLX status, Ollama /api/ps, LM Studio)
 	let contextWindow =
 		tryNum(raw.context_length) ??
 		tryNum(raw.context_window) ??
@@ -253,7 +437,7 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 	if (hasVision) vision = true;
 	else if (enriched.vision === false || rawModelType?.toLowerCase() === "llm" || input !== null) vision = false;
 
-	// Thinking controls that the server reports (oMLX status, llama.cpp chat template)
+	// Thinking controls that the server reports (oMLX status, Ollama, LM Studio, llama.cpp chat template)
 	let thinking: ServerThinkingReport | null = null;
 	if (enriched.hasThinkingReport || enriched.chatTemplate) {
 		thinking = {};
@@ -278,23 +462,37 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 	if (loaded === undefined && enriched.loaded === true) loaded = true;
 	const source = String(raw.source ?? (status ? "server args" : "api"));
 
-	return { id, name, contextWindow, maxTokens, reasoning, input, source, loaded, vision, modelType, thinking };
+	const config: ModelConfig = { id, name, contextWindow, maxTokens, reasoning, input, source, loaded, vision, modelType, thinking };
+	if (enriched.maxContextWindow !== undefined) config.maxContextWindow = enriched.maxContextWindow;
+	// The origin is true only when the registered value is the native value.
+	if (enriched.contextWindowFrom && contextWindow === enriched.contextWindow) {
+		config.contextWindowFrom = enriched.contextWindowFrom;
+	}
+	return config;
 }
 
 // ---------------------------------------------------------------------------
 // Live probe: OpenAI catalogue + native enrichment
 // ---------------------------------------------------------------------------
 
+export interface ScannedCatalog {
+	models: Record<string, unknown>[];
+	serverType: string;
+	/** The result of the native calls. Not set = the catalogue comes from the cache. */
+	enrichment?: EnrichmentResult;
+}
+
 export async function fetchModels(
 	baseUrl: string,
 	apiKey?: string,
 	signal?: AbortSignal,
-): Promise<{ models: Record<string, unknown>[]; serverType: string }> {
+	options: ScanOptions = {},
+): Promise<ScannedCatalog> {
 	const url = baseUrl.replace(/\/+$/, "") + "/v1/models";
 	const headers: Record<string, string> = { Accept: "application/json" };
 	if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
-	const response = await fetch(url, { headers, signal });
+	const response = await fetch(url, { headers, signal: joinSignals(signal, options.timeoutMs) });
 	if (!response.ok) {
 		const body = await response.text().catch(() => "");
 		throw new Error(`HTTP ${response.status}: ${redactSecret(body.slice(0, 200), apiKey)}`);
@@ -312,46 +510,160 @@ export async function fetchModels(
 		throw new Error("Invalid /v1/models response: every model must have a non-empty string id.");
 	}
 	const serverType = detectServerType(response.headers, models);
-	await enrichModels(baseUrl, apiKey, serverType, models);
-	return { models, serverType };
+	const enrichment = await enrichModels(baseUrl, apiKey, serverType, models, { ...options, signal });
+	// The models are registered before the scan is recorded. Thus the earlier
+	// values go back into the models here, before the registration.
+	if (enrichment === "failed" && options.previous) restoreEnrichment(models, options.previous);
+	return { models, serverType, enrichment };
+}
+
+function enrichmentOf(model: Record<string, unknown>): ModelEnrichment | undefined {
+	const value = model[ENRICH_KEY];
+	return value && typeof value === "object" ? (value as ModelEnrichment) : undefined;
+}
+
+function enrichmentById(models: readonly Record<string, unknown>[] | undefined): Map<string, ModelEnrichment> {
+	const byId = new Map<string, ModelEnrichment>();
+	for (const model of models ?? []) {
+		const enrichment = enrichmentOf(model);
+		if (enrichment) byId.set(String(model.id ?? ""), enrichment);
+	}
+	return byId;
+}
+
+function withoutUndefined<T extends object>(value: T): T {
+	return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined)) as T;
+}
+
+/**
+ * A native call failed. Copy the native data of the earlier scan into each
+ * model with the same id. A value of this scan wins over an earlier value.
+ * The earlier load state is not copied.
+ */
+export function restoreEnrichment(
+	models: Record<string, unknown>[],
+	previous: readonly Record<string, unknown>[] | undefined,
+): void {
+	const earlier = enrichmentById(previous);
+	for (const model of models) {
+		const old = earlier.get(String(model.id ?? ""));
+		if (!old) continue;
+		const { loaded: _loaded, ...kept } = old;
+		if (kept.contextWindowFrom === "loaded") kept.contextWindowFrom = "last-seen";
+		model[ENRICH_KEY] = { ...kept, ...withoutUndefined(enrichmentOf(model) ?? {}) };
+	}
+}
+
+function mergeEnrichment(model: Record<string, unknown>, enrichment: ModelEnrichment): void {
+	const values = withoutUndefined(enrichment);
+	if (Object.keys(values).length > 0) model[ENRICH_KEY] = { ...enrichmentOf(model), ...values };
+}
+
+/**
+ * Set the registered context of each model of an Ollama or LM Studio source.
+ * A loaded model has the context of its load. A model that is not loaded has
+ * the value of its last load (from the cache). A model that was never seen
+ * loaded has the value of another loaded model of the source, but not more
+ * than its own maximum. Only a loaded chat model gives that value: an
+ * embedding, speech or helper model has a context that does not apply. With
+ * none of these, the context stays unknown.
+ */
+function applyLoadedContext(
+	models: Record<string, unknown>[],
+	loadedContext: ReadonlyMap<string, number>,
+	previous: readonly Record<string, unknown>[] | undefined,
+): void {
+	const earlier = enrichmentById(previous);
+	let otherModel: number | undefined;
+	for (const model of models) {
+		const id = String(model.id ?? "");
+		const context = loadedContext.get(id);
+		if (context === undefined) continue;
+		if (detectModelKind(id, undefined, enrichmentOf(model)?.modelType) !== "chat") continue;
+		// The same value for each catalogue order: the lowest loaded chat context.
+		otherModel = otherModel === undefined ? context : Math.min(otherModel, context);
+	}
+	for (const model of models) {
+		const id = String(model.id ?? "");
+		const now = loadedContext.get(id);
+		if (now !== undefined) {
+			mergeEnrichment(model, { contextWindow: now, contextWindowFrom: "loaded" });
+			continue;
+		}
+		const old = earlier.get(id);
+		if (old?.contextWindow !== undefined && (old.contextWindowFrom === "loaded" || old.contextWindowFrom === "last-seen")) {
+			mergeEnrichment(model, { contextWindow: old.contextWindow, contextWindowFrom: "last-seen" });
+		} else if (otherModel !== undefined) {
+			const maximum = enrichmentOf(model)?.maxContextWindow;
+			mergeEnrichment(model, {
+				contextWindow: maximum !== undefined ? Math.min(otherModel, maximum) : otherModel,
+				contextWindowFrom: "other-model",
+			});
+		}
+	}
+}
+
+function positive(value: unknown): number | undefined {
+	const n = tryNum(value);
+	return n !== null && n > 0 ? n : undefined;
+}
+
+type NativeAnswer = { state: "ok"; data: Record<string, unknown> } | { state: "missing" | "failed" };
+
+/** `failed` when a call failed, else `ok` when a call gave data, else `none`. */
+function enrichmentResult(...answers: NativeAnswer[]): EnrichmentResult {
+	if (answers.some((answer) => answer.state === "failed")) return "failed";
+	return answers.some((answer) => answer.state === "ok") ? "ok" : "none";
 }
 
 /**
  * Best-effort enrichment from each server type's *native* (non-OpenAI) endpoints.
- * Merges server-reported context windows, max tokens, load state, and VLM flags
- * into the raw model objects (under ENRICH_KEY) for whatever /v1/models omitted.
- * Never throws: a missing or failing native endpoint leaves the catalogue unchanged.
+ * Merges server-reported context windows, max tokens, load state, model types,
+ * image input and thinking controls into the raw model objects (under ENRICH_KEY)
+ * for whatever /v1/models omitted.
+ * Never throws. The result says if the native calls gave data, failed, or do not exist.
  */
 export async function enrichModels(
 	baseUrl: string,
 	apiKey: string | undefined,
 	serverType: string,
 	models: Record<string, unknown>[],
-): Promise<void> {
+	options: ScanOptions & { signal?: AbortSignal } = {},
+): Promise<EnrichmentResult> {
 	const base = baseUrl.replace(/\/+$/, "");
 	const headers: Record<string, string> = { Accept: "application/json" };
 	if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-	const getJson = async (path: string): Promise<Record<string, unknown> | null> => {
+	// A missing endpoint (an older server, or a different server) is not a failure.
+	const call = async (path: string, body?: Record<string, unknown>): Promise<NativeAnswer> => {
 		try {
-			const res = await fetch(`${base}${path}`, { headers, signal: AbortSignal.timeout(1_000) });
-			if (!res.ok) return null;
+			const res = await fetch(`${base}${path}`, {
+				method: body ? "POST" : "GET",
+				headers: body ? { ...headers, "Content-Type": "application/json" } : headers,
+				body: body ? JSON.stringify(body) : undefined,
+				signal: joinSignals(options.signal, options.nativeTimeoutMs ?? NATIVE_CALL_TIMEOUT_MS),
+			});
+			if (res.status === 404 || res.status === 405 || res.status === 501) return { state: "missing" };
+			if (!res.ok) return { state: "failed" };
 			const data = (await res.json()) as unknown;
-			return data && typeof data === "object" ? (data as Record<string, unknown>) : null;
+			return data && typeof data === "object" ? { state: "ok", data: data as Record<string, unknown> } : { state: "failed" };
 		} catch {
-			return null;
+			return { state: "failed" };
 		}
 	};
-	const list = (v: unknown): Record<string, unknown>[] => (Array.isArray(v) ? (v as Record<string, unknown>[]) : []);
-	const merge = (m: Record<string, unknown>, e: ModelEnrichment): void => {
-		const existing = (m[ENRICH_KEY] ?? {}) as ModelEnrichment;
-		m[ENRICH_KEY] = { ...existing, ...e };
-	};
+	const list = (v: unknown): Record<string, unknown>[] =>
+		Array.isArray(v) ? v.filter((item): item is Record<string, unknown> => !!item && typeof item === "object") : [];
+	const record = (v: unknown): Record<string, unknown> =>
+		v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+	const strings = (v: unknown): string[] | undefined =>
+		Array.isArray(v) ? v.filter((item): item is string => typeof item === "string") : undefined;
 	try {
 		if (serverType === "llama.cpp") {
 			// Native /props: the real runtime context, the VLM flag and the chat template.
 			// The answer is for one model only. A router answer is for no model.
-			const props = await getJson("/props");
-			if (!props || props.role === "router") return;
+			const answer = await call("/props");
+			if (answer.state !== "ok") return enrichmentResult(answer);
+			const props = answer.data;
+			if (props.role === "router") return "none";
 			let target: Record<string, unknown> | undefined;
 			if (models.length === 1) {
 				target = models[0];
@@ -364,7 +676,7 @@ export async function enrichModels(
 				}
 				target = models.find((m) => names.has(String(m.id ?? "")));
 			}
-			if (!target) return;
+			if (!target) return "none";
 			const gen = props.default_generation_settings as Record<string, unknown> | undefined;
 			const nCtx = gen ? tryNum(gen.n_ctx) : null;
 			const visionFlag = (props.modalities as Record<string, unknown> | undefined)?.vision;
@@ -372,16 +684,16 @@ export async function enrichModels(
 			if (nCtx !== null && nCtx > 0) e.contextWindow = nCtx;
 			if (typeof visionFlag === "boolean") e.vision = visionFlag;
 			if (typeof props.chat_template === "string" && props.chat_template) e.chatTemplate = props.chat_template;
-			if (Object.keys(e).length > 0) merge(target, e);
-			return;
+			if (Object.keys(e).length > 0) mergeEnrichment(target, e);
+			return "ok";
 		}
 		if (serverType === "oMLX") {
 			// Extended /v1/models/status: effective context, per-model max tokens,
 			// load state, and the thinking-capable default
-			const status = await getJson("/v1/models/status");
-			if (!status) return;
+			const answer = await call("/v1/models/status");
+			if (answer.state !== "ok") return enrichmentResult(answer);
 			const byId = new Map<string, ModelEnrichment>();
-			for (const entry of list(status.models)) {
+			for (const entry of list(answer.data.models)) {
 				const id = String(entry.id ?? "");
 				if (!id) continue;
 				const e: ModelEnrichment = {
@@ -413,37 +725,145 @@ export async function enrichModels(
 			}
 			for (const m of models) {
 				const e = byId.get(String(m.id ?? ""));
-				if (e) merge(m, e);
+				if (e) mergeEnrichment(m, e);
 			}
-			return;
+			return "ok";
 		}
 		if (serverType === "Ollama") {
-			// Native /api/tags: model cards incl. the default context; /api/ps: loaded models
-			const tags = await getJson("/api/tags");
+			// /api/tags: the model cards (capabilities, maximum context).
+			// /api/ps: the loaded models and the context of each load.
+			// /api/show: only for a model whose card has no capability list (an older Ollama).
+			const [tags, ps] = await Promise.all([call("/api/tags"), call("/api/ps")]);
 			const tagByName = new Map<string, Record<string, unknown>>();
-			for (const t of list(tags?.models)) {
-				const name = String(t.name ?? "");
-				if (name) tagByName.set(name, t);
+			if (tags.state === "ok") {
+				for (const tag of list(tags.data.models)) {
+					for (const name of [tag.name, tag.model]) {
+						if (typeof name === "string" && name && !tagByName.has(name)) tagByName.set(name, tag);
+					}
+				}
 			}
 			const loadedNames = new Set<string>();
-			for (const p of list((await getJson("/api/ps"))?.models)) {
-				const name = String(p.name ?? "");
-				if (name) loadedNames.add(name);
+			const loadedContext = new Map<string, number>();
+			if (ps.state === "ok") {
+				for (const entry of list(ps.data.models)) {
+					const name = String(entry.name ?? entry.model ?? "");
+					if (!name) continue;
+					loadedNames.add(name);
+					const context = positive(entry.context_length);
+					if (context !== undefined) loadedContext.set(name, context);
+				}
 			}
-			for (const m of models) {
-				const name = String(m.id ?? "");
-				const details = (tagByName.get(name)?.details ?? {}) as Record<string, unknown>;
-				const e: ModelEnrichment = {
-					contextWindow: tryNum(details.context_length) ?? undefined,
-					loaded: loadedNames.has(name) ? true : undefined,
-				};
-				if (e.contextWindow !== undefined || e.loaded !== undefined) merge(m, e);
-			}
-			return;
+			const shows: NativeAnswer[] = [];
+			await Promise.all(
+				models.map(async (m) => {
+					const name = String(m.id ?? "");
+					const tag = tagByName.get(name);
+					let show: Record<string, unknown> = {};
+					if (tags.state === "ok" && !Array.isArray(tag?.capabilities)) {
+						const answer = await call("/api/show", { model: name });
+						shows.push(answer);
+						if (answer.state === "ok") show = answer.data;
+					}
+					const capabilities = strings(tag?.capabilities) ?? strings(show.capabilities);
+					const info = record(show.model_info);
+					const architecture = typeof info["general.architecture"] === "string" ? info["general.architecture"] : "";
+					const e: ModelEnrichment = {
+						maxContextWindow:
+							positive(record(tag?.details).context_length) ?? positive(info[`${architecture}.context_length`]),
+						loaded: loadedNames.has(name) ? true : undefined,
+					};
+					if (capabilities) {
+						if (!capabilities.includes("completion")) {
+							e.modelType = capabilities.includes("embedding") ? "embedding" : "other";
+						}
+						e.vision = capabilities.includes("vision");
+						e.hasThinkingReport = true;
+						e.preserveThinkingDefault = null;
+						if (capabilities.includes("thinking")) {
+							// `thinking.values`: booleans = the on/off switch. Names = levels.
+							const thinking = record(tag?.thinking ?? show.thinking);
+							const values = Array.isArray(thinking.values) ? thinking.values : [];
+							const named = values.filter((v): v is string => typeof v === "string");
+							const hasSwitch = values.length === 0 || values.some((v) => typeof v === "boolean");
+							e.thinkingDefault = hasSwitch ? thinking.default !== false : null;
+							e.reasoningEfforts = named.length > 0 ? named : null;
+						} else {
+							e.thinkingDefault = null;
+							e.reasoningEfforts = null;
+						}
+					}
+					mergeEnrichment(m, e);
+				}),
+			);
+			applyLoadedContext(models, loadedContext, options.previous);
+			return enrichmentResult(tags, ps, ...shows);
 		}
-		// vLLM / SGLang / LM Studio / MTPLX / generic: no reliable native metadata
+		if (serverType === "LM Studio") {
+			// /api/v0/models: load state, loaded context, maximum context, type and arch.
+			// /api/v1/models: image input, thinking options, format, and the loaded instances.
+			const [v0, v1] = await Promise.all([call("/api/v0/models"), call("/api/v1/models")]);
+			const byId0 = new Map<string, Record<string, unknown>>();
+			const byKey1 = new Map<string, Record<string, unknown>>();
+			if (v0.state === "ok") for (const entry of list(v0.data.data)) byId0.set(String(entry.id ?? ""), entry);
+			if (v1.state === "ok") for (const entry of list(v1.data.models)) byKey1.set(String(entry.key ?? ""), entry);
+			const loadedContext = new Map<string, number>();
+			for (const m of models) {
+				const id = String(m.id ?? "");
+				const e0 = byId0.get(id);
+				const e1 = byKey1.get(id);
+				const instances = list(e1?.loaded_instances);
+				const e: ModelEnrichment = {
+					maxContextWindow: positive(e0?.max_context_length) ?? positive(e1?.max_context_length),
+				};
+				if (e0 ? e0.state === "loaded" : instances.length > 0) e.loaded = true;
+				const context =
+					positive(e0?.loaded_context_length) ??
+					instances.map((instance) => positive(record(instance.config).context_length)).find((n) => n !== undefined);
+				if (context !== undefined) loadedContext.set(id, context);
+
+				const capabilities = record(e1?.capabilities);
+				const hasCapabilities = !!e1?.capabilities && typeof e1.capabilities === "object" && !Array.isArray(e1.capabilities);
+				if (typeof capabilities.vision === "boolean") e.vision = capabilities.vision;
+				else if (e0?.type === "vlm") e.vision = true;
+				else if (e0?.type === "llm") e.vision = false;
+
+				// Only an /api/v1 entry with a `capabilities` object gives a thinking report.
+				// No "reasoning" key there = no thinking control (Inkling 2 Mini, 2026-11-28).
+				if (v1.state === "ok" && hasCapabilities) {
+					// `allowed_options`: off and on = the switch. Other names = levels.
+					const reasoning = record(capabilities.reasoning);
+					const options = strings(reasoning.allowed_options) ?? [];
+					const named = options.filter((option) => option !== "off" && option !== "on");
+					e.hasThinkingReport = true;
+					e.preserveThinkingDefault = null;
+					e.thinkingDefault = options.includes("off") ? reasoning.default !== "off" : null;
+					e.reasoningEfforts = named.length > 0 ? named : null;
+				}
+
+				const type = String(e1?.type ?? e0?.type ?? "").toLowerCase();
+				const arch = String(e0?.arch ?? e1?.architecture ?? "").toLowerCase();
+				if (type === "embedding" || type === "embeddings") e.modelType = "embedding";
+				else if (arch.includes("tts")) e.modelType = "tts";
+				else if (
+					arch === "eagle3" ||
+					arch === "gemma4-assistant" ||
+					arch === "dflash" ||
+					e1?.format === "torch_safetensors" ||
+					(v1.state === "ok" && !e1)
+				) {
+					// A draft model (eagle3, dflash), an assistant file or a source checkpoint. It is not a model to chat with.
+					e.modelType = "helper";
+				}
+				mergeEnrichment(m, e);
+			}
+			applyLoadedContext(models, loadedContext, options.previous);
+			return enrichmentResult(v0, v1);
+		}
+		// vLLM / SGLang / MTPLX / generic: no reliable native metadata
 		// endpoint today (see docs/providers/ — context stays override-driven)
+		return "none";
 	} catch {
 		/* enrichment is best-effort — never fail the scan */
+		return "failed";
 	}
 }

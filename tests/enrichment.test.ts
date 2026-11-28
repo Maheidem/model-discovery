@@ -353,29 +353,37 @@ test("oMLX: the API key header is forwarded to the native endpoint", async () =>
 
 // ---------------------------------------------------------------------------
 // enrichModels — Ollama /api/tags + /api/ps
+// (tests/engines.test.ts has the tests with the real answers of Ollama and LM Studio)
 // ---------------------------------------------------------------------------
 
-test("Ollama: model cards supply default context; /api/ps marks loaded", async () => {
+test("Ollama: /api/ps gives the registered context; the model card gives only the maximum", async () => {
 	const { url, close } = await jsonServer({
 		"/api/tags": {
 			models: [
-				{ name: "llama3.2:8b", details: { family: "llama", context_length: 131072 } },
-				{ name: "qwen3:8b", details: { family: "qwen3", context_length: 40960 } },
+				{ name: "llama3.2:8b", capabilities: ["completion"], details: { family: "llama", context_length: 131072 } },
+				{ name: "qwen3:8b", capabilities: ["completion"], details: { family: "qwen3", context_length: 40960 } },
 			],
 		},
-		"/api/ps": { models: [{ name: "llama3.2:8b" }] },
+		"/api/ps": { models: [{ name: "llama3.2:8b", context_length: 4096 }] },
 	});
-	const models = [{ id: "llama3.2:8b" }, { id: "qwen3:8b" }];
-	await enrichModels(url, undefined, "Ollama", models);
+	try {
+		const models = [{ id: "llama3.2:8b" }, { id: "qwen3:8b" }];
+		await enrichModels(url, undefined, "Ollama", models);
 
-	const loaded = extractModelConfig(models[0]);
-	assert.equal(loaded.contextWindow, 131072);
-	assert.equal(loaded.loaded, true);
+		const loaded = extractModelConfig(models[0]);
+		assert.equal(loaded.contextWindow, 4096);
+		assert.equal(loaded.maxContextWindow, 131072);
+		assert.equal(loaded.loaded, true);
 
-	const idle = extractModelConfig(models[1]);
-	assert.equal(idle.contextWindow, 40960);
-	assert.notEqual(idle.loaded, true);
-	await close();
+		// Not loaded: the value of the loaded model, never the maximum of the card.
+		const idle = extractModelConfig(models[1]);
+		assert.equal(idle.contextWindow, 4096);
+		assert.equal(idle.contextWindowFrom, "other-model");
+		assert.equal(idle.maxContextWindow, 40960);
+		assert.notEqual(idle.loaded, true);
+	} finally {
+		await close();
+	}
 });
 
 // ---------------------------------------------------------------------------
@@ -404,13 +412,19 @@ test("fetchModels: Ollama-style server gets tags enrichment end-to-end", async (
 			object: "list",
 			data: [{ id: "llama3.2:8b", object: "model", created: 1, owned_by: "library" }],
 		},
-		"/api/tags": { models: [{ name: "llama3.2:8b", details: { context_length: 131072 } }] },
+		"/api/tags": { models: [{ name: "llama3.2:8b", capabilities: ["completion"], details: { context_length: 131072 } }] },
 		"/api/ps": { models: [] },
 	});
-	const { models, serverType } = await fetchModels(url);
-	assert.equal(serverType, "Ollama");
-	assert.equal(extractModelConfig(models[0]).contextWindow, 131072);
-	await close();
+	try {
+		const { models, serverType, enrichment } = await fetchModels(url);
+		assert.equal(serverType, "Ollama");
+		assert.equal(enrichment, "ok");
+		// No model is loaded: the context is unknown. The maximum of the card is not the context.
+		assert.equal(extractModelConfig(models[0]).contextWindow, null);
+		assert.equal(extractModelConfig(models[0]).maxContextWindow, 131072);
+	} finally {
+		await close();
+	}
 });
 
 test("fetchModels: a 404 on the native endpoint never fails the scan", async () => {

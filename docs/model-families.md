@@ -5,9 +5,11 @@ The files are in `families/`. `families/index.json` lists them in match order. T
 
 The order of trust for the thinking controls is:
 
-1. The server report (oMLX `/v1/models/status`).
+1. The server report (oMLX `/v1/models/status`, Ollama `capabilities` of `/api/tags`, LM Studio `capabilities.reasoning` of `/api/v1/models`).
 2. The chat template text (llama.cpp `/props`).
 3. The family file.
+
+Ollama and LM Studio list the capabilities of each model. When that list has no thinking capability, the model has no thinking control, and the family file is not used for thinking. The family sampling still applies.
 
 ## 1. Live server profiles (read 2026-11-27)
 
@@ -43,6 +45,13 @@ Meaning of the fields (from the oMLX source):
 - `/props` gives 404. No chat template is available.
 - Thus the family file is the fallback for each model on this server.
 - Model ids: `embed-gemma2`, `embeddinggemma-2`, `gemma4-12b`, `gemma4-26b`, `gemma4-31b`, `gemma4-e2b`, `gemma4-e4b`, `llamacpp`, `qwen3-asr-1.7b`, `qwen3-tts-1.7b-customvoice`, `qwen3.5-0.8b`, `qwen3.5-2b`, `qwen3.5-4b`, `qwen3.5-9b`, `qwen3.6-35b`, `qwen3.8-27b`, `stt-qwen3-asr`, `vllm-omni-tts`.
+
+### Ollama and LM Studio (`Desktop` at `/upstream/ollama` and `/upstream/lmstudio`, read 2026-11-28)
+
+- The thinking values go out as a top-level `reasoning_effort` (`servers` in `families/index.json`). Ollama 0.40.18 accepts `none` to `high`. LM Studio 2.83.0 accepts `none` to `xhigh`.
+- Gemma 4 and the Qwen models of the test server report a thinking control on both engines.
+- Inkling 2 Mini reports no thinking capability on both engines. Thus it gets no thinking value, and the `inkling2-mini` efforts do not apply there. Its family sampling (`temperature` 1.0) still goes out.
+- `docs/providers/ollama.md` and `docs/providers/lm-studio.md` have the full answers.
 
 ### llama.cpp
 
@@ -213,6 +222,7 @@ Rules:
 - `off` with a toggle sends `enable_thinking: false`.
 - `off` with no toggle sends the lowest effort.
 - A model with a toggle only: `off` sends `enable_thinking: false`. Each other level sends `enable_thinking: true`. pi offers `off` and `high` only.
+- A model with no thinking control (an Ollama or LM Studio report with no thinking capability): no level sends a thinking value. pi offers `off` only.
 - `enable_thinking` is always sent when the template has the toggle.
 - `preserve_thinking: true` is sent only when the template reads it and the family permits it.
 

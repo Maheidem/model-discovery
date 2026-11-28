@@ -21,7 +21,7 @@
  * ROW KEY GRAMMAR (mirrors `tests/fixtures/discover-actions.ts`; `<…>` is
  * substituted at render):
  *   `source:<name>`                       open the source panel
- *   `source:<name>:rescan`              refetch + re-register
+ *   `source:<name>:rescan`              refetch + re-register (arm when it starts a llama-swap engine that does not run)
  *   `cfg:source:<name>:name`            input  → renameSource
  *   `cfg:source:<name>:apiKey`          masked field → setCredential
  *   `cfg:source:<name>:apiKey:clear`    arm    → setCredential(undefined)
@@ -51,6 +51,7 @@
 import { formatAge } from "./home.ts";
 import { KNOWN_REASONING_EFFORTS } from "../profiles.ts";
 import { BACK_KEY, pageRows, padToFrame, type PanelRow, type PanelShortcut, type PanelSnapshot, type PanelValueStyle, type RowPage } from "@maheidem/pi-panel-kit";
+import { upstreamMember } from "../providers.ts";
 
 /** Fixed frame height — source detail. */
 export const ENDPOINT_PANEL_ROWS = 23;
@@ -216,6 +217,10 @@ export interface EndpointPanelSource {
 	lastScanError?: string;
 	defaultContextWindow?: number | null;
 	defaultMaxTokens?: number | null;
+	/** The source is a llama-swap member that does not run. The scan did not run, and that is not an error. */
+	engineNotRunning?: boolean;
+	/** llama-swap did not say which member runs. The scan did not run. */
+	engineStateUnknown?: boolean;
 }
 
 /** One catalogue entry as the source panel shows it. */
@@ -246,12 +251,44 @@ export interface EndpointPanelInput {
 	armed?: readonly string[];
 }
 
+/**
+ * True when the row "Re-scan source" needs two presses in the TUI. That is a
+ * llama-swap member whose engine does not run, or whose state is not known:
+ * the scan starts that engine and stops the engine that runs. The panel uses
+ * the state of its last check (`engineNotRunning`, `engineStateUnknown`) and
+ * sends no request for this decision.
+ */
+export function rescanNeedsConfirm(source: EndpointPanelSource): boolean {
+	if (source.online || upstreamMember(source.baseUrl) === null) return false;
+	return Boolean(source.engineNotRunning || source.engineStateUnknown);
+}
+
+/** The text of the first press on a "Re-scan source" row that needs two presses. */
+export function rescanConfirmMessage(source: EndpointPanelSource): string {
+	const member = upstreamMember(source.baseUrl)?.member ?? source.name;
+	return `Press enter again to start the engine "${member}" of "${source.name}" — the engine that runs now stops.`;
+}
+
 /** Source actions: rescan · rename · API key (masked) · clear key · fallbacks · remove · back. */
 export function endpointActionRows(source: EndpointPanelSource, armed: readonly string[] = []): PanelRow[] {
+	const rescanKey = `source:${source.name}:rescan`;
 	const clearKey = `cfg:source:${source.name}:apiKey:clear`;
 	const removeKey = `source:${source.name}:remove`;
+	// A scan of a llama-swap member starts that engine and stops the engine that runs.
+	const upstream = upstreamMember(source.baseUrl);
+	const rescanCell = !upstream
+		? { value: "↻ refetch + re-register" }
+		: rescanNeedsConfirm(source)
+			? armCell(rescanKey, `start the engine "${upstream.member}" · stops the engine that runs`, armed)
+			: { value: `↻ starts the engine "${upstream.member}" · stops the engine that runs`, style: "warning" as const };
 	return [
-		{ key: `source:${source.name}:rescan`, label: "Re-scan source", value: "↻ refetch + re-register", kind: "action" },
+		{
+			key: rescanKey,
+			label: "Re-scan source",
+			value: rescanCell.value,
+			...("style" in rescanCell ? { valueStyle: rescanCell.style } : {}),
+			kind: "action",
+		},
 		{
 			key: `cfg:source:${source.name}:name`,
 			label: "Rename source",
@@ -300,13 +337,19 @@ export function buildEndpointSnapshot(input: EndpointPanelInput): BuiltPanel {
 	const armed = input.armed ?? [];
 	const s = input.source;
 	const summaryLines = [
-		`Model Discovery v${input.version} · ${s.online ? "online" : "OFFLINE"}`,
+		`Model Discovery v${input.version} · ${s.online ? "online" : s.engineNotRunning ? "engine not running" : s.engineStateUnknown ? "engine state unknown" : "OFFLINE"}`,
 		`${s.baseUrl} · ${s.online ? `${s.modelCount} live model(s)` : `${s.cachedCount} cached model(s)`}`,
 		`authentication: ${s.hasApiKey ? "API key configured (never shown)" : "anonymous"}`,
 	];
 	const detailLines = [
 		`last scan ${formatAge(s.lastScanned)} · presets and the last known-good catalogue stay saved`,
-		s.online ? "catalogue is live" : `⚠ ${s.lastScanError ?? "no live scan succeeded"}`,
+		s.online
+			? "catalogue is live"
+			: s.engineNotRunning
+				? "the engine does not run: no scan was made · Re-scan source starts it"
+				: s.engineStateUnknown
+					? "⚠ llama-swap did not answer /running: no scan was made · Re-scan source starts the engine"
+					: `⚠ ${s.lastScanError ?? "no live scan succeeded"}`,
 	];
 	const actions = endpointActionRows(s, armed);
 	const shortcuts: PanelShortcut[] = [
@@ -362,9 +405,12 @@ export interface ModelPanelThinking {
  * One line for the thinking controls of a model. Examples:
  * `switch + efforts low, medium, xhigh · preserve · from server`,
  * `switch only · from family`, `efforts none…max · from server`, `none`.
+ * A profile with no switch and no effort (the engine reports no thinking
+ * control) gives `none · from server`.
  */
 export function describeThinkingProfile(thinking: ModelPanelThinking | undefined): string {
 	if (!thinking) return "none";
+	if (!thinking.toggle && thinking.efforts.length === 0) return `none · from ${thinking.source}`;
 	const efforts =
 		thinking.efforts.length > 4
 			? `efforts ${thinking.efforts[0]}…${thinking.efforts[thinking.efforts.length - 1]}`
@@ -413,6 +459,8 @@ export interface ModelPanelModel {
 	hidden: boolean;
 	kind: string;
 	reportSource: string;
+	/** One line when the engine loads the model with less context than the model accepts. */
+	contextWarning?: string;
 	presetCount: number;
 	routingSummary: string;
 	overridden: boolean;
@@ -434,6 +482,7 @@ export function describeModelFamily(model: Pick<ModelPanelModel, "familyLabel" |
 /** Each row shows the value in use and where the value comes from. */
 export function modelOverrideRows(model: ModelPanelModel): PanelRow[] {
 	const defaultsLabel = model.familyLabel ?? "server profile";
+	const noControl = model.thinking !== undefined && !model.thinking.toggle && model.thinking.efforts.length === 0;
 	return [
 		{
 			key: `model:${model.id}:contextWindow`,
@@ -471,14 +520,20 @@ export function modelOverrideRows(model: ModelPanelModel): PanelRow[] {
 			? {
 					key: `model:${model.id}:defaults`,
 					label: "Recommended defaults",
-					value: model.defaultsOn ? `on · ${defaultsLabel}` : "off · the base model sends the switch only",
+					value: model.defaultsOn
+						? `on · ${defaultsLabel}`
+						: noControl
+							? "off · the base model sends no sampling"
+							: "off · the base model sends the switch only",
 					rawValue: String(model.defaultsOn),
 					kind: "toggle",
 				}
 			: {
 					key: `model:${model.id}:defaults`,
 					label: "Recommended defaults",
-					value: "not available · this model has no thinking control",
+					value: noControl
+						? "not available · no thinking control on this engine and no family sampling"
+						: "not available · this model has no thinking control",
 					valueStyle: "muted",
 					kind: "info",
 					disabled: true,
@@ -536,6 +591,8 @@ export function buildModelSnapshot(input: ModelPanelInput): BuiltPanel {
 					`server reports: ctx ${num(m.serverContextWindow)} · max ${num(m.serverMaxTokens)} · ${m.reportSource}`,
 					m.hidden
 						? `this model is hidden: pi does not register it${m.overridden ? " · you changed a setting" : ""}`
+						: m.contextWarning
+						? `⚠ ${m.contextWarning}`
 						: `each row shows the value in use and its source${m.overridden ? " · you changed a setting" : ""}`,
 				],
 				idleMessage: `edits save immediately for model "${m.id}"`,

@@ -145,12 +145,21 @@ interface FakeServerOptions {
 	props?: Body;
 	/** Response headers of `/v1/models`, for example `{ server: "llama.cpp" }`. */
 	headers?: Record<string, string>;
+	/**
+	 * More GET routes: the full request path and its JSON answer, or a function that
+	 * gives the answer. A number is an HTTP status. For example the native routes of Ollama.
+	 */
+	routes?: Record<string, unknown>;
+	/** A path prefix of the engine, for example `/upstream/ollama` of a llama-swap server. */
+	prefix?: string;
 }
 
 interface FakeServer {
 	baseUrl: string;
 	/** Each chat request body, in the order of arrival. */
 	chats: Body[];
+	/** Each request path, in the order of arrival. */
+	requests: string[];
 	lastChat(): Body;
 	close(): Promise<void>;
 }
@@ -158,15 +167,32 @@ interface FakeServer {
 /** A fake OpenAI-compatible server. It keeps each chat request body and answers "fake-server-ok". */
 async function startFakeServer(options: FakeServerOptions): Promise<FakeServer> {
 	const chats: Body[] = [];
+	const requests: string[] = [];
+	const prefix = options.prefix ?? "";
 	const json = (response: Parameters<RequestListener>[1], value: unknown, headers: Record<string, string> = {}) => {
 		response.writeHead(200, { "content-type": "application/json", ...headers });
 		response.end(JSON.stringify(value));
 	};
 	const mock = await startServer(async (request, response) => {
-		if (request.url === "/v1/models") return json(response, { data: options.models }, options.headers);
-		if (request.url === "/v1/models/status" && options.status) return json(response, { models: options.status });
-		if (request.url === "/props" && options.props) return json(response, options.props);
-		if (request.url === "/v1/chat/completions") {
+		const path = request.url ?? "";
+		requests.push(path);
+		if (options.routes && path in options.routes) {
+			const route = options.routes[path];
+			const answer = typeof route === "function" ? (route as () => unknown)() : route;
+			// A number is an HTTP status with no JSON body.
+			if (typeof answer === "number") {
+				response.writeHead(answer);
+				response.end("error");
+				return;
+			}
+			return json(response, answer);
+		}
+		// With a prefix, the engine answers only below the prefix.
+		const url = prefix ? (path.startsWith(`${prefix}/`) ? path.slice(prefix.length) : "") : path;
+		if (url === "/v1/models") return json(response, { data: options.models }, options.headers);
+		if (url === "/v1/models/status" && options.status) return json(response, { models: options.status });
+		if (url === "/props" && options.props) return json(response, options.props);
+		if (url === "/v1/chat/completions") {
 			const chunks: Buffer[] = [];
 			for await (const chunk of request) chunks.push(Buffer.from(chunk));
 			const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Body;
@@ -193,6 +219,7 @@ async function startFakeServer(options: FakeServerOptions): Promise<FakeServer> 
 	return {
 		baseUrl: mock.baseUrl,
 		chats,
+		requests,
 		lastChat: () => {
 			const body = chats.at(-1);
 			assert.ok(body, "the fake server got no chat request");
@@ -849,5 +876,358 @@ test("wire log: one JSON line for a request, with the thinking values and no mes
 	} finally {
 		await mock.close();
 		fixture.cleanup();
+	}
+});
+
+// ---------------------------------------------------------------------------
+// Ollama, LM Studio and llama-swap (fake servers with the real answers of 2026-11-27)
+// ---------------------------------------------------------------------------
+
+function engineFixture(name: string): Body {
+	return JSON.parse(readFileSync(new URL(`./fixtures/engines/${name}`, import.meta.url), "utf8")) as Body;
+}
+
+/** A fake Ollama server: `/v1/models`, `/api/tags` and `/api/ps` with the model `qwen3.8-27b` loaded. */
+function ollamaServer(prefix = "", routes: Record<string, unknown> = {}): Promise<FakeServer> {
+	return startFakeServer({
+		models: engineFixture("ollama-v1-models.json").data as Body[],
+		prefix,
+		routes: {
+			[`${prefix}/api/tags`]: engineFixture("ollama-api-tags.json"),
+			[`${prefix}/api/ps`]: engineFixture("ollama-api-ps-after-qwen.json"),
+			...routes,
+		},
+	});
+}
+
+/** The model rows of `--list-models`: the model id and the context column of each row. */
+function listedModels(stdout: string, provider: string): Array<{ id: string; context: string }> {
+	const header = stdout.split("\n").find((line) => /\bcontext\b/.test(line));
+	assert.ok(header, `no header in:\n${stdout}`);
+	return stdout
+		.split("\n")
+		.filter((line) => line.startsWith(`${provider} `) || line.startsWith(`${provider}\t`))
+		.map((line) => ({
+			id: line.trim().split(/\s+/)[1],
+			context: line.slice(header.indexOf("context")).trim().split(/\s+/)[0],
+		}));
+}
+
+test("Ollama: the loaded context is registered, and the request has a top-level reasoning_effort and OpenAI sampling only", { concurrency: false }, async () => {
+	const mock = await ollamaServer();
+	const fixture = makeHome([{ name: "ollama", baseUrl: mock.baseUrl }]);
+	const id = "qwen3.8-27b:latest";
+	try {
+		const rows = listedModels((await runPi(fixture.home, "ollama")).stdout, "ollama");
+		assert.equal(rows.length, 11);
+		// The context of the load (32768), not the maximum of the model (262144).
+		assert.equal(rows.find((row) => row.id === id)?.context, "32.8K");
+		const saved = readConfig(fixture.configPath)[0];
+		assert.equal(saved.serverType, "Ollama");
+		assert.equal(saved.lastScanError, undefined);
+		// Each card has a capability list: no /api/show call.
+		assert.deepEqual([...new Set(mock.requests)].sort(), ["/api/ps", "/api/tags", "/v1/models"]);
+
+		const off = { temperature: 0.7, top_p: 0.8, presence_penalty: 1.5, reasoning_effort: "none" };
+		const on = { temperature: 1, top_p: 0.95, presence_penalty: 0, reasoning_effort: "medium" };
+		// The server reports a switch only. pi uses the level high for low, medium and max.
+		const expected: Record<Level, Body> = offAndOn(off, on);
+		for (const level of LEVELS) {
+			await runInference(fixture.home, "ollama", id, level);
+			assert.equal(mock.lastChat().model, id);
+			assert.deepEqual(controlled(mock.lastChat()), expected[level], `Ollama request at ${level}`);
+		}
+
+		const doctor = await runDiscover(fixture.home, "doctor");
+		assert.match(doctor, /qwen3\.8-27b:latest: engine context 32,768 \(loaded\) of 262,144 maximum · raise it: OLLAMA_CONTEXT_LENGTH/);
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("LM Studio: helper files are hidden, and the request has a top-level reasoning_effort", { concurrency: false }, async () => {
+	const mock = await startFakeServer({
+		models: engineFixture("lmstudio-v1-models.json").data as Body[],
+		// The headers that a proxy gave on 2026-11-27. They do not name the engine.
+		headers: { "x-powered-by": "Express" },
+		routes: {
+			"/api/v0/models": engineFixture("lmstudio-api-v0-models-after-qwen.json"),
+			"/api/v1/models": engineFixture("lmstudio-api-v1-models.json"),
+		},
+	});
+	const fixture = makeHome([{ name: "lmstudio", baseUrl: mock.baseUrl }]);
+	const id = "qwen3.8-27b";
+	try {
+		const rows = listedModels((await runPi(fixture.home, "lmstudio")).stdout, "lmstudio");
+		// 38 ids in the catalogue: 19 chat models and the `mtp` draft file stay visible.
+		assert.equal(rows.length, 20);
+		assert.ok(rows.some((row) => row.id === "mtp"));
+		assert.ok(!rows.some((row) => /embedding|tts|eagle3|asr|@\?|speech_tokenizer|compressed/.test(row.id)));
+		// The context of the load (8192), not the maximum of the model (262144).
+		assert.equal(rows.find((row) => row.id === id)?.context, "8.2K");
+		const saved = readConfig(fixture.configPath)[0];
+		assert.equal(saved.serverType, "LM Studio");
+		assert.equal((saved.cachedModels as unknown[]).length, 38);
+
+		const expected: Record<Level, Body> = offAndOn(
+			{ ...QWEN38_OFF, reasoning_effort: "none" },
+			{ ...QWEN38_ON, reasoning_effort: "medium" },
+		);
+		for (const level of LEVELS) {
+			await runInference(fixture.home, "lmstudio", id, level);
+			assert.deepEqual(controlled(mock.lastChat()), expected[level], `LM Studio request at ${level}`);
+		}
+		assert.match(await runDiscover(fixture.home, "doctor"), /qwen3\.8-27b: engine context 8,192 \(loaded\) of 262,144 maximum/);
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("LM Studio: a rescan while the engine lists only its embedding model keeps the cached models", { concurrency: false }, async () => {
+	// LM Studio behind llama-swap says "ready" about 2 s before its model index is complete.
+	// In that gap /v1/models and /api/v0/models list only the bundled embedding model (2026-11-28).
+	const embeddingId = "text-embedding-nomic-embed-text-v1.5";
+	const full = engineFixture("lmstudio-v1-models.json").data as Body[];
+	const v0 = engineFixture("lmstudio-api-v0-models-after-qwen.json");
+	const v1 = engineFixture("lmstudio-api-v1-models.json");
+	let loading = false;
+	const onlyEmbedding = (entries: unknown, key: string) =>
+		(entries as Body[]).filter((entry) => entry[key] === embeddingId);
+	const mock = await startFakeServer({
+		models: full,
+		headers: { "x-powered-by": "Express" },
+		routes: {
+			"/v1/models": () => ({ object: "list", data: loading ? onlyEmbedding(full, "id") : full }),
+			"/api/v0/models": () => (loading ? { ...v0, data: onlyEmbedding(v0.data, "id") } : v0),
+			// Not seen in the gap. This fake lists only the embedding model there too.
+			"/api/v1/models": () => (loading ? { ...v1, models: onlyEmbedding(v1.models, "key") } : v1),
+		},
+	});
+	const fixture = makeHome([{ name: "lmstudio", baseUrl: mock.baseUrl }]);
+	const kept = /lmstudio: the engine listed 1 id\(s\) and no visible chat model\. It can still be loading\. The cached models stay registered\. Rescan in a few seconds\./;
+	try {
+		// 0. A good scan earlier: the cache has 38 ids, 20 of them visible.
+		assert.equal(listedModels((await runPi(fixture.home, "lmstudio")).stdout, "lmstudio").length, 20);
+		let saved = readConfig(fixture.configPath)[0];
+		const goodCache = saved.cachedModels;
+		const goodScan = saved.lastScanned as number;
+		assert.equal((goodCache as unknown[]).length, 38);
+
+		// 1. The engine starts again. The start of pi is in the gap: /v1/models lists the embedding model only.
+		loading = true;
+		mock.requests.length = 0;
+		const listed = await runPi(fixture.home, "lmstudio");
+		assert.equal(mock.requests[0], "/v1/models");
+		assert.equal(listedModels(listed.stdout, "lmstudio").length, 20);
+		assert.match(listed.stderr, kept);
+		saved = readConfig(fixture.configPath)[0];
+		assert.deepEqual(saved.cachedModels, goodCache);
+		assert.equal(saved.lastScanned, goodScan);
+		assert.match(String(saved.lastScanError), kept);
+
+		// 2. A rescan in the gap keeps the cached models, and doctor shows the state.
+		const gap = await runDiscover(fixture.home, "source rescan lmstudio");
+		assert.match(gap, kept);
+		assert.match(gap, /"lmstudio" re-registered from its cached catalogue/);
+		saved = readConfig(fixture.configPath)[0];
+		assert.deepEqual(saved.cachedModels, goodCache);
+		assert.equal(saved.lastScanned, goodScan);
+		assert.match(await runDiscover(fixture.home, "doctor"), new RegExp(`lmstudio: degraded[^\\n]*\\n(?:.*\\n)*?\\s+latest error: ${kept.source}`));
+
+		// 3. The engine has its full index: a later rescan gets the full list.
+		loading = false;
+		const later = await runDiscover(fixture.home, "source rescan lmstudio");
+		assert.match(later, /Re-scanned "lmstudio" \(LM Studio\): 38 model\(s\) live\./);
+		assert.doesNotMatch(later, kept);
+		saved = readConfig(fixture.configPath)[0];
+		assert.equal((saved.cachedModels as unknown[]).length, 38);
+		assert.equal(saved.lastScanError, undefined);
+		assert.ok((saved.lastScanned as number) > goodScan);
+		assert.equal(listedModels((await runPi(fixture.home, "lmstudio")).stdout, "lmstudio").length, 20);
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("llama-swap: the start of pi sends no request to a member that does not run", { concurrency: false }, async () => {
+	const prefix = "/upstream/ollama";
+	// The member that runs on the fake llama-swap server. An empty name = `/running` answers HTTP 500.
+	let runningMember = "llamacpp";
+	const mock = await ollamaServer(prefix, {
+		"/running": () => (runningMember ? { running: [{ model: runningMember, state: "ready" }] } : 500),
+	});
+	const cached = { id: "cached-model:latest", owned_by: "library" };
+	const fixture = makeHome([
+		{ name: "desk-ollama", baseUrl: `${mock.baseUrl}${prefix}`, serverType: "Ollama", cachedModels: [cached], lastScanned: 12345 },
+	]);
+	try {
+		// 1. The member does not run: pi starts with the cached catalogue.
+		const listed = await runPi(fixture.home, "desk-ollama");
+		assert.deepEqual(listedModels(listed.stdout, "desk-ollama").map((row) => row.id), [cached.id]);
+		assert.deepEqual(mock.requests, ["/running"]);
+		assert.doesNotMatch(listed.stderr, /desk-ollama/);
+		let saved = readConfig(fixture.configPath)[0];
+		assert.equal(saved.lastScanSkipped, "engine-not-running");
+		assert.equal(saved.lastScanError, undefined);
+		assert.equal(saved.lastScanned, 12345);
+		assert.deepEqual(saved.cachedModels, [cached]);
+
+		// 2. Status, doctor and rescan-all send no request to the member.
+		assert.match(await runDiscover(fixture.home, "status"), /desk-ollama: engine not running/);
+		assert.match(await runDiscover(fixture.home, "rescan-all"), /1 not scanned \(engine not running/);
+		assert.deepEqual([...new Set(mock.requests)], ["/running"]);
+
+		// 3. A rescan of the one source is an explicit action. It scans the member.
+		const rescan = await runDiscover(fixture.home, "source rescan desk-ollama");
+		assert.match(rescan, /This scan starts the llama-swap engine "ollama" and stops the engine that runs now\./);
+		assert.match(rescan, /Re-scanned "desk-ollama" \(Ollama\): 11 model\(s\) live\./);
+		assert.ok(mock.requests.includes(`${prefix}/v1/models`));
+		saved = readConfig(fixture.configPath)[0];
+		assert.equal(saved.lastScanSkipped, undefined);
+		assert.equal((saved.cachedModels as unknown[]).length, 11);
+
+		// 3b. llama-swap answers /running with HTTP 500: the state is not known, and the member gets no request.
+		runningMember = "";
+		mock.requests.length = 0;
+		const unknown = await runPi(fixture.home, "desk-ollama");
+		assert.equal(listedModels(unknown.stdout, "desk-ollama").length, 11);
+		assert.deepEqual(mock.requests, ["/running"]);
+		assert.doesNotMatch(unknown.stderr, /desk-ollama/);
+		assert.equal(readConfig(fixture.configPath)[0].lastScanSkipped, "engine-state-unknown");
+		assert.match(await runDiscover(fixture.home, "rescan-all"), /1 not scanned \(engine state unknown/);
+		assert.match(await runDiscover(fixture.home, "source defaults desk-ollama ctx 65536"), /Fallback defaults saved/);
+		assert.deepEqual([...new Set(mock.requests)], ["/running"]);
+
+		// 4. The member runs now: the start of pi scans it.
+		runningMember = "ollama";
+		mock.requests.length = 0;
+		assert.equal(listedModels((await runPi(fixture.home, "desk-ollama")).stdout, "desk-ollama").length, 11);
+		assert.deepEqual([...new Set(mock.requests)].sort(), ["/running", `${prefix}/api/ps`, `${prefix}/api/tags`, `${prefix}/v1/models`]);
+		// The chat request goes to the member path.
+		await runInference(fixture.home, "desk-ollama", "qwen3.8-27b:latest", "off");
+		assert.equal(mock.requests.at(-1), `${prefix}/v1/chat/completions`);
+		assert.equal(mock.lastChat().reasoning_effort, "none");
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+// ---------------------------------------------------------------------------
+// No thinking control: Inkling 2 Mini on Ollama and LM Studio (probes of 2026-11-28)
+// ---------------------------------------------------------------------------
+
+const ALL_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/** The pi columns of one model row of `--list-models`: provider, model, context, max-out, thinking, images. */
+function listedColumns(stdout: string, provider: string, id: string): string[] | undefined {
+	return stdout
+		.split("\n")
+		.map((line) => line.trim().split(/\s+/))
+		.find((columns) => columns[0] === provider && columns[1] === id);
+}
+
+/** One request at a pi level. The result is the request body and the wire-log line. */
+async function requestAt(home: string, mock: FakeServer, provider: string, modelId: string, level: string, logPath: string) {
+	writeFileSync(logPath, "");
+	await runPrint(home, ["--provider", provider, "--model", modelId, "--thinking", level, "--print", "Reply briefly."], {
+		PI_MODEL_DISCOVERY_WIRE_LOG: logPath,
+	});
+	const lines = readFileSync(logPath, "utf8").trim().split("\n");
+	assert.equal(lines.length, 1, `${modelId} at ${level}: one wire line`);
+	return { body: mock.lastChat(), wire: JSON.parse(lines[0]) as { piModel: string; thinkingLevel: string } };
+}
+
+/**
+ * The checks of one engine. The engine reports no thinking control. Thus pi offers "off" only and
+ * clamps each other level to "off". No request has a thinking field. Each request has the family
+ * sampling (temperature 1) and the real model id.
+ */
+async function assertNoThinkingField(source: string, id: string, mock: FakeServer): Promise<void> {
+	// An older stored preset with thinking values. The engine refuses them (Ollama: HTTP 400 "does not support thinking").
+	const stale = { slug: "stale", chatTemplateKwargs: { reasoning_effort: "high", preserve_thinking: true }, sampling: { temperature: 0.9 }, exposeAsModel: true };
+	const fixture = makeHome([{ name: source, baseUrl: mock.baseUrl, modelProfiles: { [id]: [stale] } }]);
+	const logPath = join(fixture.home, "wire.jsonl");
+	const noThinking = (body: Body, what: string) => {
+		assert.equal(body.reasoning_effort, undefined, `${what}: reasoning_effort`);
+		assert.equal(body.chat_template_kwargs, undefined, `${what}: chat_template_kwargs`);
+	};
+	try {
+		const listed = await runPi(fixture.home, source);
+		assert.deepEqual(listedModels(listed.stdout, source).map((row) => row.id), [id, `${id}@stale`]);
+		// pi: no thinking, image input yes.
+		assert.deepEqual(listedColumns(listed.stdout, source, id)?.slice(4, 6), ["no", "yes"]);
+
+		// 1. The base model: pi clamps each level to "off". The wire log shows the clamped level.
+		for (const level of ALL_LEVELS) {
+			const { body, wire } = await requestAt(fixture.home, mock, source, id, level, logPath);
+			assert.equal(body.model, id);
+			assert.equal(wire.thinkingLevel, "off", `base model at ${level}: the wire level`);
+			noThinking(body, `base model at ${level}`);
+			assert.equal(body.temperature, 1, `base model at ${level}: temperature`);
+		}
+
+		// 2. The fixed alias of the stale preset: its sampling, and no thinking value.
+		const fixedAlias = await requestAt(fixture.home, mock, source, `${id}@stale`, "high", logPath);
+		assert.equal(fixedAlias.body.model, id);
+		noThinking(fixedAlias.body, "fixed alias");
+		assert.equal(fixedAlias.body.temperature, 0.9);
+
+		// 3. The recommended presets: one preset "default", and the adaptive alias.
+		assert.match(await runDiscover(fixture.home, `preset defaults ${source} ${id}`), /Copied 1 recommended preset\(s\) of Inkling 2 Mini/);
+		for (const level of ["off", "high", "max"]) {
+			const { body, wire } = await requestAt(fixture.home, mock, source, `${id}@adaptive`, level, logPath);
+			assert.equal(body.model, id);
+			assert.equal(wire.thinkingLevel, "off", `adaptive alias at ${level}: the wire level`);
+			noThinking(body, `adaptive alias at ${level}`);
+			assert.equal(body.temperature, 1);
+		}
+
+		// 4. The user sets Reasoning on: pi offers the levels, and still no thinking field goes out.
+		assert.match(await runDiscover(fixture.home, `model ${id} reasoning on --source ${source}`), /Reasoning/);
+		for (const model of [id, `${id}@adaptive`]) {
+			const { body, wire } = await requestAt(fixture.home, mock, source, model, "high", logPath);
+			assert.equal(wire.thinkingLevel, "high", `${model} with Reasoning on`);
+			noThinking(body, `${model} with Reasoning on`);
+			assert.equal(body.temperature, 1);
+		}
+	} finally {
+		fixture.cleanup();
+	}
+}
+
+test("Ollama Inkling: no thinking capability, thus no request sends a thinking field at any level", { concurrency: false }, async () => {
+	const id = "inkling-2-mini:latest";
+	// The /api/tags entry is built from the reported values of 2026-11-28, not captured (see its `_note`).
+	const mock = await startFakeServer({
+		models: [{ id, object: "model", created: 1795850880, owned_by: "library" }],
+		routes: {
+			"/api/tags": engineFixture("ollama-api-tags-inkling-reported.json"),
+			"/api/ps": { models: [{ name: id, model: id, context_length: 65536 }] },
+		},
+	});
+	try {
+		await assertNoThinkingField("ollama", id, mock);
+	} finally {
+		await mock.close();
+	}
+});
+
+test("LM Studio Inkling: the dflash drafters are hidden, and the id with a slash gets no thinking field", { concurrency: false }, async () => {
+	const mock = await startFakeServer({
+		models: engineFixture("lmstudio-v1-models-inkling.json").data as Body[],
+		headers: { "x-powered-by": "Express" },
+		routes: {
+			"/api/v0/models": engineFixture("lmstudio-api-v0-models-inkling.json"),
+			"/api/v1/models": engineFixture("lmstudio-api-v1-models-inkling.json"),
+		},
+	});
+	try {
+		await assertNoThinkingField("lmstudio", "ggml-org/inkling-2-mini", mock);
+	} finally {
+		await mock.close();
 	}
 });

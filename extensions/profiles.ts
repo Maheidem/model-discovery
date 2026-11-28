@@ -10,7 +10,8 @@ export interface ChatTemplateKwargs {
 /**
  * The thinking controls that one model accepts. `ThinkingProfile` of
  * `families.ts` has this shape. An empty `efforts` list means that the model
- * does not read `reasoning_effort`.
+ * does not read `reasoning_effort`. `toggle` false with an empty `efforts`
+ * list means that the model accepts no thinking value.
  */
 export interface ThinkingControls {
 	toggle: boolean;
@@ -20,6 +21,34 @@ export interface ThinkingControls {
 
 /** Where a server takes the thinking controls: in `chat_template_kwargs`, or as a top-level `reasoning_effort`. */
 export type ThinkingTransport = "chat-template" | "top-level";
+
+/**
+ * The top-level `reasoning_effort` values that each engine accepts on its
+ * OpenAI endpoint, from the lowest to the highest (tested 2026-11-27).
+ * Ollama answers HTTP 500 for `xhigh` and `max`. LM Studio answers HTTP 400 for `max`.
+ * An engine that is not in this table gets the value with no change.
+ */
+export const TOP_LEVEL_EFFORTS: Readonly<Record<string, readonly string[]>> = {
+	Ollama: ["none", "minimal", "low", "medium", "high"],
+	"LM Studio": ["none", "minimal", "low", "medium", "high", "xhigh"],
+};
+/** The top-level value for "thinking on" when the preset names no effort. */
+export const TOP_LEVEL_THINKING_ON = "medium";
+/** The top-level value for "thinking off". */
+export const TOP_LEVEL_THINKING_OFF = "none";
+
+/**
+ * The top-level `reasoning_effort` to send to an engine. A value in the
+ * accepted set goes out with no change. A higher value becomes the highest
+ * accepted value. Any other value is not sent.
+ */
+export function topLevelEffort(effort: string, serverType?: string): string | undefined {
+	const accepted = serverType !== undefined ? TOP_LEVEL_EFFORTS[serverType] : undefined;
+	if (!accepted || accepted.includes(effort)) return effort;
+	const scale: readonly string[] = KNOWN_REASONING_EFFORTS;
+	const highest = accepted[accepted.length - 1];
+	return scale.indexOf(effort) > scale.indexOf(highest) ? highest : undefined;
+}
 
 /** Backend-neutral sampling values stored in a named profile. */
 export interface ProfileSampling {
@@ -104,6 +133,8 @@ export interface ProfileCapableModel {
 export interface ProfileExpansionOptions {
 	repetitionPenaltyKey?: RepetitionPenaltyWireKey;
 	thinkingTransport?: ThinkingTransport;
+	/** The engine. It selects the accepted effort values and the sampling fields. */
+	serverType?: string;
 	/** Thinking plan of each base model, keyed by the base model id. */
 	plans?: ReadonlyMap<string, ModelThinkingPlan>;
 }
@@ -253,24 +284,34 @@ export function repetitionPenaltyKeyForServer(serverType: string): RepetitionPen
 		case "Ollama":
 		case "OpenAI-compatible":
 		default:
-			// Ollama's OpenAI endpoint does not currently expose a dedicated
-			// repetition control. Use the ecosystem's common extension key as a
+			// Ollama gets no repetition field at all (see OPENAI_SAMPLING_ONLY).
+			// Use the ecosystem's common extension key as a
 			// best-effort fallback for unknown/OpenAI-compatible servers.
 			return "repetition_penalty";
 	}
 }
 
+/**
+ * Engines whose OpenAI endpoint maps only `temperature`, `top_p`,
+ * `presence_penalty` and `frequency_penalty`. They do not get `top_k`, `min_p`
+ * or a repetition penalty. Ollama answered HTTP 200 for a request with those
+ * fields (2026-11-27). That shows that it accepts them, not that it uses them.
+ */
+const OPENAI_SAMPLING_ONLY: ReadonlySet<string> = new Set(["Ollama"]);
+
 export function buildProfileSamplingParams(
 	sampling: ProfileSampling | undefined,
 	repetitionPenaltyKey: RepetitionPenaltyWireKey = "repetition_penalty",
+	serverType?: string,
 ): Record<string, unknown> {
 	if (!sampling) return {};
+	const extended = serverType === undefined || !OPENAI_SAMPLING_ONLY.has(serverType);
 	const params: Record<string, unknown> = {};
 	if (sampling.temperature !== undefined) params.temperature = sampling.temperature;
 	if (sampling.topP !== undefined) params.top_p = sampling.topP;
-	if (sampling.topK !== undefined) params.top_k = sampling.topK;
-	if (sampling.minP !== undefined) params.min_p = sampling.minP;
-	if (sampling.repetitionPenalty !== undefined) params[repetitionPenaltyKey] = sampling.repetitionPenalty;
+	if (extended && sampling.topK !== undefined) params.top_k = sampling.topK;
+	if (extended && sampling.minP !== undefined) params.min_p = sampling.minP;
+	if (extended && sampling.repetitionPenalty !== undefined) params[repetitionPenaltyKey] = sampling.repetitionPenalty;
 	if (sampling.presencePenalty !== undefined) params.presence_penalty = sampling.presencePenalty;
 	if (sampling.frequencyPenalty !== undefined) params.frequency_penalty = sampling.frequencyPenalty;
 	return params;
@@ -427,7 +468,8 @@ export function migrateLegacyProfileRouting(
 /**
  * Keep only the thinking values that the model accepts. A template gives an
  * error for an effort name that it does not know, so that value is not sent.
- * With no `controls`, the values go out as they are.
+ * A model with no thinking control gets no thinking value, also no
+ * `preserve_thinking`. With no `controls`, the values go out as they are.
  */
 export function filterChatTemplateKwargs(
 	kwargs: ChatTemplateKwargs | undefined,
@@ -435,6 +477,7 @@ export function filterChatTemplateKwargs(
 ): ChatTemplateKwargs {
 	const next: ChatTemplateKwargs = { ...kwargs };
 	if (!controls) return next;
+	if (!controls.toggle && controls.efforts.length === 0) return {};
 	if (!controls.toggle) delete next.enable_thinking;
 	if (next.reasoning_effort !== undefined && !controls.efforts.includes(next.reasoning_effort)) {
 		delete next.reasoning_effort;
@@ -445,6 +488,8 @@ export function filterChatTemplateKwargs(
 export interface LevelParamOptions {
 	repetitionPenaltyKey?: RepetitionPenaltyWireKey;
 	thinkingTransport?: ThinkingTransport;
+	/** The engine. It selects the accepted effort values and the sampling fields. */
+	serverType?: string;
 }
 
 /**
@@ -457,10 +502,18 @@ export function buildLevelParams(
 	controls: ThinkingControls | undefined,
 	options: LevelParamOptions = {},
 ): Record<string, unknown> {
-	const params = buildProfileSamplingParams(profile.sampling, options.repetitionPenaltyKey ?? "repetition_penalty");
+	const params = buildProfileSamplingParams(
+		profile.sampling,
+		options.repetitionPenaltyKey ?? "repetition_penalty",
+		options.serverType,
+	);
 	const kwargs = filterChatTemplateKwargs(profile.chatTemplateKwargs, controls);
 	if (options.thinkingTransport === "top-level") {
-		const effort = kwargs.reasoning_effort ?? (kwargs.enable_thinking === false ? "none" : undefined);
+		// One field carries the switch and the effort. "Off" wins over an effort.
+		let effort: string | undefined;
+		if (kwargs.enable_thinking === false) effort = TOP_LEVEL_THINKING_OFF;
+		else if (kwargs.reasoning_effort !== undefined) effort = topLevelEffort(kwargs.reasoning_effort, options.serverType);
+		else if (kwargs.enable_thinking === true) effort = TOP_LEVEL_THINKING_ON;
 		if (effort !== undefined) params.reasoning_effort = effort;
 	} else if (Object.keys(kwargs).length > 0) {
 		params.chat_template_kwargs = kwargs;
@@ -484,8 +537,9 @@ export function describeChatTemplateKwargs(kwargs: ChatTemplateKwargs | undefine
 export function describeProfileSampling(
 	sampling: ProfileSampling | undefined,
 	repetitionPenaltyKey: RepetitionPenaltyWireKey = "repetition_penalty",
+	serverType?: string,
 ): string {
-	return Object.entries(buildProfileSamplingParams(sampling, repetitionPenaltyKey))
+	return Object.entries(buildProfileSamplingParams(sampling, repetitionPenaltyKey, serverType))
 		.map(([key, value]) => `${key} ${value}`)
 		.join(" · ");
 }
@@ -527,6 +581,7 @@ export function expandModelProfiles<T extends ProfileCapableModel>(
 	const levelOptions: LevelParamOptions = {
 		repetitionPenaltyKey: options.repetitionPenaltyKey ?? "repetition_penalty",
 		thinkingTransport: options.thinkingTransport,
+		serverType: options.serverType,
 	};
 	let profileCount = 0;
 
@@ -623,6 +678,7 @@ export function expandAdaptiveProfileRouters<T extends ProfileCapableModel>(
 	const levelOptions: LevelParamOptions = {
 		repetitionPenaltyKey: options.repetitionPenaltyKey ?? "repetition_penalty",
 		thinkingTransport: options.thinkingTransport,
+		serverType: options.serverType,
 	};
 	let routerCount = 0;
 
@@ -643,12 +699,14 @@ export function expandAdaptiveProfileRouters<T extends ProfileCapableModel>(
 		}
 		const plan = options.plans?.get(base.id);
 		const routes = analysis.routes;
+		// A model with no thinking control keeps the reasoning flag of the base model and offers "off" only.
+		const noControl = plan !== undefined && !plan.controls.toggle && plan.controls.efforts.length === 0;
 		models.push({
 			...base,
 			id: aliasId,
 			name: `${base.name} (${analysis.routing.aliasSlug}; adaptive)`,
-			reasoning: true,
-			thinkingLevelMap: { ...(plan?.thinkingLevelMap ?? LEGACY_THINKING_LEVEL_MAP) },
+			reasoning: noControl ? base.reasoning : true,
+			thinkingLevelMap: noControl ? undefined : { ...(plan?.thinkingLevelMap ?? LEGACY_THINKING_LEVEL_MAP) },
 			compat: extensionThinkingCompat(base.compat),
 			samplingParams: { ...base.samplingParams, model: base.id },
 			samplingParamsByThinkingLevel: Object.fromEntries(

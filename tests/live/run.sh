@@ -13,6 +13,12 @@
 # When a row ends, one line shows a ✓ or a ✗ for each case. One more line shows each check that did not pass.
 # To see the live pi session (read-only): tmux attach -r -t md-live
 #
+# Row order: first the rows of the sources with no llama-swap member. Then the rows of each member (the rule
+# swapMember of a source), one member after the other, thus each engine starts one time. A request to
+# <origin>/upstream/<member> starts that engine and stops llama.cpp on the desktop. At the end, and also in the
+# cleanup after a failure or Ctrl-C, one plain chat to the swapBack source loads llama.cpp again.
+# The preflight reads only <origin>/running. It starts no engine.
+#
 # pi runs with a temporary agent folder (<run>/agent) that holds a copy of the config.
 # The script never writes ~/.pi/agent. Only the extension of this repo is loaded.
 # Output: .live-matrix/<date-time>/ (evidence.html, result.json, run.log, ev/).
@@ -40,15 +46,25 @@ while (( $# )); do
 done
 
 mq() { jq -r "$@" $MATRIX; }                 # read the matrix
+rule() { mq --arg s "$1" --arg r "$2" '.sources[$s][$r] // empty'; }   # one rule of a source
+SB_SRC=$(mq '.swapBack.source // empty'); SB_MEMBER=$(mq '.swapBack.member // empty'); SB_MODEL=$(mq '.swapBack.model // empty')
+# The engine members: the default member of swapBack and each swapMember of the sources. llama-swap can run other
+# members too (an embedding model, a speech model). They are not part of this test and they can start or stop
+# during a run. Each /running check looks only at the engine members.
+ENGINE_MEMBERS=$(mq -c '[.swapBack.member // empty] + [.sources[] | .swapMember // empty] | unique')
+# engine_ready: stdin = a /running answer of engine.mjs. Output = the engine members that are ready, sorted, with commas.
+engine_ready() { jq -r --argjson e "$ENGINE_MEMBERS" '[.[] | select(.state == "ready" and (.member as $m | $e | index($m))) | .member] | sort | join(",")'; }
+# others_of: stdin = a /running answer. Output = the members that the checks ignore.
+others_of() { jq -r --argjson e "$ENGINE_MEMBERS" '[.[] | select(.member as $m | $e | index($m) | not) | .member] | join(", ")'; }
 sha() { if [ -f "$1" ]; then shasum -a 256 "$1" | cut -d' ' -f1; else echo absent; fi; }
 
 # ---------------------------------------------------------------- preflight
 PRE_FAIL=0
 pre() { if [ "$1" = ok ]; then echo "  ok    $2"; else echo "  FAIL  $2"; PRE_FAIL=$((PRE_FAIL+1)); fi; }
 preflight() {
-  local tool src tag
+  local tool src tag mem run
   echo "Preflight:"
-  for tool in tmux jq node python3 timeout shasum git awk; do
+  for tool in tmux jq node python3 timeout shasum git awk ssh; do
     command -v $tool >/dev/null 2>&1 && pre ok "$tool" || pre fail "$tool is not in PATH"
   done
   python3 -c 'import rich' 2>/dev/null && pre ok "python3 module rich" || pre fail "python3 module rich is absent (pip install rich)"
@@ -59,9 +75,24 @@ preflight() {
     && pre ok "fixtures" || pre fail "fixtures/word.png or fixtures/notes.txt is wrong"
   if [ -f $REAL_CFG ] && jq -e 'type=="array"' $REAL_CFG >/dev/null 2>&1; then
     pre ok "config: $REAL_CFG"
-    for src in ${(f)"$(mq '.sources|keys[]')"}; do
-      jq -e --arg s "$src" 'any(.[]; .name==$s)' $REAL_CFG >/dev/null && pre ok "source $src is in the config" || pre fail "source $src is not in the config"
+    for src in ${(f)"$(mq '.sources|keys_unsorted[]')"}; do
+      if ! jq -e --arg s "$src" 'any(.[]; .name==$s)' $REAL_CFG >/dev/null; then
+        pre fail "source $src of matrix.json is not in the config $REAL_CFG. Add the source to the real config first (the add scan starts its engine: get the OK of the owner). Then start the run again."; continue
+      fi
+      pre ok "source $src is in the config"
+      mem=$(rule $src swapMember); [ -n "$mem" ] || continue
+      jq -e --arg s "$src" --arg m "/upstream/$mem" 'any(.[]; .name==$s and (.baseUrl | sub("/+$"; "") | endswith($m)))' $REAL_CFG >/dev/null \
+        && pre ok "source $src is the llama-swap member $mem" || pre fail "source $src: the base URL in the config does not end with /upstream/$mem"
     done
+    # The llama-swap members. This check reads only /running, which starts no engine.
+    if [ -n "$(mq '[.sources[] | .swapMember // empty] | .[0] // empty')" ]; then
+      if [ -z "$SB_SRC" ] || [ -z "$SB_MEMBER" ] || [ -z "$SB_MODEL" ]; then pre fail "matrix.json: a source has swapMember, but swapBack (source, member, model) is not complete"
+      elif ! jq -e --arg s "$SB_SRC" 'any(.[]; .name==$s)' $REAL_CFG >/dev/null; then pre fail "the swapBack source $SB_SRC is not in the config"
+      elif ! run=$(timeout 20 node $LIVE/engine.mjs $REAL_CFG $SB_SRC running 2>&1); then pre fail "llama-swap /running gives no answer: $run"
+      elif [ "$(engine_ready <<< "$run")" = "$SB_MEMBER" ] && [ "$(jq -r --argjson e "$ENGINE_MEMBERS" '[.[] | select(.member as $m | $e | index($m))] | length' <<< "$run")" = 1 ]; then
+        pre ok "llama-swap /running: of the engine members $(jq -r 'join(", ")' <<< "$ENGINE_MEMBERS"), only $SB_MEMBER is ready. $(jq -r 'length' <<< "$run") member(s) run. Not part of the check: $(others_of <<< "$run" | sed 's/^$/none/')"
+      else pre fail "llama-swap /running: of the engine members $(jq -r 'join(", ")' <<< "$ENGINE_MEMBERS"), only $SB_MEMBER must be ready. It shows: $run. Another engine test can be active, or $SB_MEMBER is not loaded. Do not start a run now."; fi
+    fi
   else
     pre fail "config $REAL_CFG is absent or is not a JSON array"
   fi
@@ -80,8 +111,9 @@ selected() { [ -z "$ONLY" ] || [[ ",$ONLY," == *",$1,"* ]]; }
 echo "Rows of $MATRIX:"
 for tag in ${(f)"$(mq '.rows[].tag')"}; do
   selected $tag && mark="run " || mark="skip"
-  echo "  $mark  $(mq --arg t "$tag" '.rows[]|select(.tag==$t)|"\(.tag)  \(.source)/\(.model)  \(.imageFlags // "")"')"
+  echo "  $mark  $(mq --arg t "$tag" '. as $m | .rows[]|select(.tag==$t)|"\(.tag)  \(.source)/\(.model)  \(.imageFlags // "")\(if .image then "  image: " + .image else "" end)\($m.sources[.source].swapMember // "" | if . != "" then "  llama-swap member: " + . else "" end)"')"
 done
+echo "Run order: the rows with no llama-swap member, then the rows of each member: $(mq '[.sources[] | .swapMember // empty] | reduce .[] as $x ([]; if index($x) then . else . + [$x] end) | join(", ")'). Swap back at the end: $SB_SRC/$SB_MODEL ($SB_MEMBER)."
 echo "Source rules: $(mq -c '.sources')"
 preflight
 if (( PRE_FAIL )); then echo "Preflight: $PRE_FAIL problem(s). Nothing ran."; exit 1; fi
@@ -101,6 +133,8 @@ source $LIVE/lib.sh
 
 typeset -A ORIG_LOADED ORIG_SET REACH
 CLEANED=""; RESTORE_FAIL=""; CHILD=""
+# SWAP_STATE: "" = this run started no engine, dirty = an engine start was sent, done = llama.cpp is loaded again
+SWAP_STATE=""
 
 # ---------------------------------------------------------------- progress
 TTY=""; [ -t 1 ] && TTY=1
@@ -160,13 +194,36 @@ restore_sources() {
   done
 }
 
-# cleanup: stop the tmux sessions of this run, load the recorded models again, delete the agent folder (it holds API keys)
+# engine: read or change a llama-swap member (engine.mjs). running_now reads only /running.
+engine() { timeout 330 node $LIVE/engine.mjs $AGENT/model-discovery.json "$@"; }
+running_now() { [ -n "$SB_SRC" ] && engine $SB_SRC running 2>> $RUN/run.log; }
+# swap_needed: true when an engine start was sent, or when the default member is not the only engine member in /running
+swap_needed() {
+  [ -n "$SB_SRC" ] && [ -f $AGENT/model-discovery.json ] || return 1
+  [ "$SWAP_STATE" = done ] && return 1; [ "$SWAP_STATE" = dirty ] && return 0
+  local cur; cur=$(running_now) || return 1
+  [ "$(engine_ready <<< "$cur")" != "$SB_MEMBER" ]
+}
+# swap_back: one plain chat to the swapBack source loads the default member (llama.cpp) again.
+# Then /running must show that member as ready. The evidence is ev/other/swap-back.txt (the raw /running answers).
+swap_back() {
+  log "swap back: one plain chat to $SB_SRC/$SB_MODEL loads $SB_MEMBER again"
+  if engine $SB_SRC swapback "$SB_MODEL" $SB_MEMBER > $RUN/ev/other/swap-back.txt 2>> $RUN/run.log; then
+    SWAP_STATE=done; log "swap back: $(tail -1 $RUN/ev/other/swap-back.txt)"
+  else
+    log "WARNING: the swap back failed. Load $SB_MEMBER by hand: send one chat to the source $SB_SRC."; RESTORE_FAIL=1; return 1
+  fi
+}
+
+# cleanup: stop the tmux sessions of this run, load llama.cpp again, load the recorded models again,
+# delete the agent folder (it holds API keys)
 cleanup() {
   [ -n "$CLEANED" ] && return; CLEANED=1
   local name
   [ -n "$CHILD" ] && { kill $CHILD 2>/dev/null; wait $CHILD 2>/dev/null; }
   status_clear
   for name in ${(f)"$(sort -u $RUN/tmux-sessions.txt 2>/dev/null)"}; do tmux kill-session -t "$name" 2>/dev/null; done
+  swap_needed && swap_back
   restore_sources
   rm -rf $AGENT
   rm -f $LOCK $RUN/live-target
@@ -190,12 +247,12 @@ cp $LIVE/fixtures/word.png $LIVE/fixtures/notes.txt $RUN/work/
 jq -n --slurpfile m $MATRIX --slurpfile c $AGENT/model-discovery.json --arg v "$(jq -r .version $REPO/package.json)" --arg only "$ONLY" '
   $m[0] as $m | ($only | split(",") | map(select(. != ""))) as $o
   | { version: $v, rows: ($m.rows | map(select(($o | length) == 0 or (.tag as $t | $o | index($t))))),
-      hiddenModel: $m.hiddenModel, notRun: {},
+      hiddenModel: $m.hiddenModel, swapBack: $m.swapBack, notRun: {},
+      engineMembers: ([$m.swapBack.member // empty] + [$m.sources[] | .swapMember // empty] | unique),
       sources: ($m.sources | with_entries(.key as $k | ($c[0][] | select(.name == $k)) as $s
         | .value += { host: ($s.baseUrl | sub("^[a-z]+://"; "") | sub("/.*$"; "")), serverType: $s.serverType })) }' > $RUN/run.json
 not_run() { log "row $1: NOT RUN. $2"; jq --arg t "$1" --arg r "$2" '.notRun[$t] = $r' $RUN/run.json > $RUN/run.json.tmp && mv $RUN/run.json.tmp $RUN/run.json
   row_result $1 "[row $ROW_I/$ROW_N] $1" "not run"; }
-rule() { mq --arg s "$1" --arg r "$2" '.sources[$s][$r] // empty'; }
 
 pi_plain() { PI_CODING_AGENT_DIR=$AGENT PI_MODEL_DISCOVERY_NO_FAMILY_UPDATE=1 timeout 120 $PI_BIN --no-context-files --no-extensions -e $REPO/extensions/index.ts "$@"; }
 
@@ -212,19 +269,34 @@ tmux set-option -t md-live status off
 log "To see the live pi session (read-only): tmux attach -r -t md-live"
 
 # ---------------------------------------------------------------- reach check and model lists
-: > $RUN/ev/other/list-models.txt
-for src in ${(f)"$(mq '.sources|keys[]')"}; do
+# The no-swap window starts here. It ends before the first engine start. In this window pi starts many times with
+# all sources, and llama.cpp runs. No request may go to /upstream/<member>, and the engine members of /running
+# must not change. Other members of llama-swap can change; the check ignores them.
+SWAP_SRCS=(${(f)"$(mq '.sources | to_entries[] | select(.value.swapMember != null) | .key')"})
+SWAP_MEMBERS=(${(f)"$(mq '[.sources[] | .swapMember // empty] | reduce .[] as $x ([]; if index($x) then . else . + [$x] end) | .[]')"})
+NOSWAP_A=$(date '+%F %T'); NOSWAP_OPEN=""
+if (( $#SWAP_SRCS )); then NOSWAP_OPEN=1; running_now > $RUN/ev/other/noswap-before.json; log "llama-swap /running at the start: $(cat $RUN/ev/other/noswap-before.json)"; fi
+for src in ${(f)"$(mq '.sources|keys_unsorted[]')"}; do
   pi_plain --list-models $src > $RUN/ev/other/list-$src.txt 2>> $RUN/run.log
-  cat $RUN/ev/other/list-$src.txt >> $RUN/ev/other/list-models.txt
   log "$src: $(awk -v s="$src" '$1==s' $RUN/ev/other/list-$src.txt | wc -l | tr -d ' ') model(s) in the list"
+  # The member of this source does not run now. Thus this list must come from the cache of the source.
+  [ -n "$(rule $src swapMember)" ] && cp $RUN/ev/other/list-$src.txt $RUN/ev/other/noswap-list-$src.txt
 done
+# reach <tag>...: a row is reachable when the model list of its source has its model
+reach() {
+  local tag src model
+  for tag in "$@"; do
+    src=$(mq --arg t "$tag" '.rows[]|select(.tag==$t)|.source'); model=$(mq --arg t "$tag" '.rows[]|select(.tag==$t)|.model')
+    unset "REACH[$tag]"
+    awk -v s="$src" -v m="$model" '$1==s && $2==m {f=1} END{exit !f}' $RUN/ev/other/list-$src.txt && REACH[$tag]=1
+  done
+}
+reach ${(f)"$(mq '.rows[].tag')"}
+# The anchor is the model of the sessions of the other cases. It is a row of a source with no llama-swap member.
 ANCHOR_SRC=""; ANCHOR_MODEL=""
-for tag in ${(f)"$(mq '.rows[].tag')"}; do
-  src=$(mq --arg t "$tag" '.rows[]|select(.tag==$t)|.source'); model=$(mq --arg t "$tag" '.rows[]|select(.tag==$t)|.model')
-  if awk -v s="$src" -v m="$model" '$1==s && $2==m {f=1} END{exit !f}' $RUN/ev/other/list-$src.txt; then
-    REACH[$tag]=1
-    [ -z "$ANCHOR_SRC" ] && { ANCHOR_SRC=$src; ANCHOR_MODEL=$model; }
-  fi
+for tag in ${(f)"$(mq '. as $m | .rows[] | select($m.sources[.source].swapMember == null) | .tag')"}; do
+  [ -n "${REACH[$tag]:-}" ] || continue
+  ANCHOR_SRC=$(mq --arg t "$tag" '.rows[]|select(.tag==$t)|.source'); ANCHOR_MODEL=$(mq --arg t "$tag" '.rows[]|select(.tag==$t)|.model'); break
 done
 restore_cfg
 
@@ -244,37 +316,62 @@ prepare_source() {
   fi
 }
 
-for tag in ${(f)"$(jq -r '.rows[].tag' $RUN/run.json)"}; do
+# context_probe <tag> <source> <model>: the context case of a swap row. The model is loaded now (the row used it).
+# Read the loaded context window from the engine. Then read the window that pi registers (pi --list-models scans the
+# source again, because its member runs). Then compute the same value with the code of the extension.
+context_probe() {
+  local o=$RUN/ev/other/context-$1
+  engine $2 context "$3" > $o.engine.json 2>> $RUN/run.log
+  pi_plain --list-models $2 > $o.list.txt 2>> $RUN/run.log
+  node --experimental-strip-types $LIVE/expected.mjs $AGENT/model-discovery.json $2 "$3" $o.expected.json >> $RUN/run.log 2>&1
+  log "row $1: context. Engine: $(cat $o.engine.json). pi list: $(awk -v s="$2" -v m="$3" '$1==s && $2==m {print $3}' $o.list.txt)"
+}
+
+# run_row <tag>: one row of the matrix. SKIP_WHY holds the reason when the engine of the row did not start.
+run_row() {
+  local tag=$1 kind mem
   ROW_I=$((ROW_I+1))
   src=$(mq --arg t "$tag" '.rows[]|select(.tag==$t)|.source'); model=$(mq --arg t "$tag" '.rows[]|select(.tag==$t)|.model')
   flags=$(mq --arg t "$tag" '.rows[]|select(.tag==$t)|.imageFlags // ""')
-  if [ -n "$(rule $src listOnly)" ]; then not_run $tag "The source $src has the rule listOnly."; continue; fi
-  if [ -z "${REACH[$tag]:-}" ]; then not_run $tag "The model list of $src does not have $model."; continue; fi
+  # The matrix fact "thinkingControl": false. The engine reports no thinking control for the model.
+  nocontrol=$(mq --arg t "$tag" '.rows[]|select(.tag==$t)|if .thinkingControl == false then "1" else "" end')
+  kind=$(rule $src log); mem=$(rule $src swapMember)
+  if [ -n "$(rule $src listOnly)" ]; then not_run $tag "The source $src has the rule listOnly."; return; fi
+  if [ -n "$SKIP_WHY" ]; then not_run $tag "$SKIP_WHY"; return; fi
+  if [ -z "${REACH[$tag]:-}" ]; then not_run $tag "The model list of $src does not have $model."; return; fi
   if [ -n "$(rule $src oneModelAtATime)" ]; then
-    prepare_source $src "$model" || { not_run $tag "$src: $WHY"; continue; }
+    prepare_source $src "$model" || { not_run $tag "$src: $WHY"; return; }
   fi
   if ! node --experimental-strip-types $LIVE/expected.mjs $AGENT/model-discovery.json $src "$model" $RUN/ev/$tag.expected.json >> $RUN/run.log 2>&1; then
-    not_run $tag "expected.mjs did not write the expected values. See run.log."; continue
+    not_run $tag "expected.mjs did not write the expected values. See run.log."; return
   fi
   log "row $tag: start ($src/$model)"
   label="[row $ROW_I/$ROW_N] $tag $src/$model"; T0=$SECONDS
-  IMGFLAGS=$flags $LIVE/run_model.sh $tag $src "$model" > $RUN/ev/$tag.log 2>&1 &
+  IMGFLAGS=$flags NOCONTROL=$nocontrol $LIVE/run_model.sh $tag $src "$model" > $RUN/ev/$tag.log 2>&1 &
   CHILD=$!
   watch_row $tag "$label"
   wait $CHILD 2>/dev/null; CHILD=""
   restore_cfg
+  [ -n "$mem" ] && context_probe $tag $src "$model"
   # The server log: the local file, or SSH to the host of the source.
   host=$(rule $src sshHost); [ -n "$host" ] || host=$(jq -r --arg s "$src" '.sources[$s].host | sub(":[0-9]+$"; "")' $RUN/run.json)
   case $host in 127.0.0.1|localhost|"[::1]") host="" ;; esac
-  if [ "$(jq -r --arg s "$src" '.sources[$s].serverType' $RUN/run.json)" = "oMLX" ]; then
-    lines=$(server_lines $tag $host 2>> $RUN/run.log) && log "row $tag: end. $lines server line(s)" || log "row $tag: end. The server lines were not collected."
+  [ -n "$kind" ] || { [ "$(jq -r --arg s "$src" '.sources[$s].serverType' $RUN/run.json)" = "oMLX" ] && kind=omlx; }
+  if [ -n "$kind" ]; then
+    lines=$(server_lines $tag "$host" $kind $mem 2>> $RUN/run.log) && log "row $tag: end. $lines server line(s) ($kind log)" || log "row $tag: end. The server lines were not collected."
   else
     log "row $tag: end. No server log reader for this server type."
   fi
   row_result $tag "[row $ROW_I/$ROW_N] $tag" "$(mmss $((SECONDS-T0)))"
+}
+
+# First the rows of the sources with no llama-swap member. llama.cpp stays loaded.
+SKIP_WHY=""
+for tag in ${(f)"$(jq -r --slurpfile m $MATRIX '.rows[] | select($m[0].sources[.source].swapMember == null) | .tag' $RUN/run.json)"}; do
+  run_row $tag
 done
 
-# ---------------------------------------------------------------- other cases
+# ---------------------------------------------------------------- other cases that need no engine
 # Hidden model row: open the source panel with the checked helpers, save the row and the model panel.
 HID_SRC=$(mq '.hiddenModel.source // empty'); HID_MODEL=$(mq '.hiddenModel.model // empty')
 if [ -n "$HID_MODEL" ] && [ -n "$ANCHOR_SRC" ]; then
@@ -306,6 +403,60 @@ if [ -n "$ANCHOR_SRC" ]; then
   families_compare > $RUN/ev/other/families-update.txt 2>> $RUN/run.log
   rm -f $AGENT/model-discovery-families.json
 fi
+
+
+# ---------------------------------------------------------------- no swap at start: the end of the window
+if [ -n "$NOSWAP_OPEN" ]; then
+  NOSWAP_B=$(date '+%F %T')
+  running_now > $RUN/ev/other/noswap-after.json
+  host=$(rule $SWAP_SRCS[1] sshHost)
+  remote_log nginx "$host" "$NOSWAP_A" "$NOSWAP_B" " /upstream/(${(j:|:)SWAP_MEMBERS})/" > $RUN/ev/other/noswap-nginx.log 2>> $RUN/run.log || rm -f $RUN/ev/other/noswap-nginx.log
+  {
+    echo "window: $NOSWAP_A to $NOSWAP_B"
+    echo "members: ${(j:, :)SWAP_MEMBERS}"
+    echo "pi starts in the window: $(( $(mq '.sources|length') + $(/usr/bin/grep -vc '^md-live$' $RUN/tmux-sessions.txt) ))"
+  } > $RUN/ev/other/noswap.txt
+  log "no swap at start: $(tr '\n' ' ' < $RUN/ev/other/noswap.txt) /running: $(cat $RUN/ev/other/noswap-after.json). nginx /upstream lines: $([ -f $RUN/ev/other/noswap-nginx.log ] && wc -l < $RUN/ev/other/noswap-nginx.log || echo 'not read')"
+fi
+
+# ---------------------------------------------------------------- rows of the llama-swap members
+# One member after the other. The first request to a member starts its engine and stops llama.cpp.
+for mem in $SWAP_MEMBERS; do
+  tags=(${(f)"$(jq -r --slurpfile m $MATRIX --arg mem "$mem" '.rows[] | select($m[0].sources[.source].swapMember == $mem) | .tag' $RUN/run.json)"})
+  (( $#tags )) || continue
+  SKIP_WHY=""
+  for src in ${(f)"$(jq -r --slurpfile m $MATRIX --arg mem "$mem" '[.rows[] | select($m[0].sources[.source].swapMember == $mem) | .source] | unique | .[]' $RUN/run.json)"}; do
+    SWAP_STATE=dirty
+    log "engine $mem: start through $src. llama.cpp stops now."
+    # The start waits until the engine model list has each row model of the source. llama-swap shows "ready" when
+    # its health check answers 200; LM Studio then can list only part of its store for some seconds (2026-11-28).
+    want=(${(f)"$(jq -r --arg s "$src" '.rows[] | select(.source == $s) | .model' $RUN/run.json)"})
+    if engine $src start $want >> $RUN/run.log 2>&1; then
+      log "engine $mem: $(tail -1 $RUN/run.log)"
+      # The member runs now. Thus pi scans the source, and the list is the live list.
+      pi_plain --list-models $src > $RUN/ev/other/list-$src.txt 2>> $RUN/run.log
+      engine $src ids > $RUN/ev/other/engine-ids-$src.json 2>> $RUN/run.log || rm -f $RUN/ev/other/engine-ids-$src.json
+      log "$src: $(awk -v s="$src" '$1==s' $RUN/ev/other/list-$src.txt | wc -l | tr -d ' ') model(s) in the live list"
+    else
+      SKIP_WHY="The engine $mem did not start, or its model list stayed empty. See run.log."; log "engine $mem: the start failed: $(tail -1 $RUN/run.log)"
+    fi
+  done
+  reach $tags
+  for tag in $tags; do run_row $tag; done
+done
+SKIP_WHY=""
+
+# ---------------------------------------------------------------- swap back to llama.cpp
+if [ -n "$SB_SRC" ]; then
+  if swap_needed; then swap_back
+  else { echo "no engine start in this run; no chat was sent"; echo "after: $(running_now)"; } > $RUN/ev/other/swap-back.txt; fi
+fi
+# The model list of all sources, for the page
+: > $RUN/ev/other/list-models.txt
+for src in ${(f)"$(mq '.sources|keys_unsorted[]')"}; do
+  # pi filters the list with a fuzzy match, thus the list of one source can have lines of an other source.
+  awk -v s="$src" 'NR==1 || $1==s' $RUN/ev/other/list-$src.txt >> $RUN/ev/other/list-models.txt 2>/dev/null
+done
 
 # ---------------------------------------------------------------- end: models, real config proof, page
 restore_sources

@@ -1,0 +1,24 @@
+{
+ "template_source": "gguf_chat_template",
+ "details": {
+  "parent_model": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
+  "format": "gguf",
+  "family": "qwen35",
+  "families": [
+   "qwen35"
+  ],
+  "parameter_size": "27.3B",
+  "quantization_level": "Q4_K_M",
+  "runner": "llamacpp"
+ },
+ "model_info": {
+  "general.architecture": "qwen35",
+  "qwen35.context_length": 262144
+ },
+ "capabilities": [
+  "tools",
+  "thinking",
+  "completion"
+ ],
+ "modified_at": "2026-11-27T15:28:38.740460101-03:00"
+}

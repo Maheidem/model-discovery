@@ -456,14 +456,31 @@ function profileFromFacts(
 	return { toggle: facts.toggle, efforts, preserveThinking: facts.readsPreserve && send, defaultOn, source };
 }
 
+/** The profile reads at least one thinking value: the switch or an effort. */
+export function hasThinkingControl(profile: Pick<ThinkingProfile, "toggle" | "efforts">): boolean {
+	return profile.toggle || profile.efforts.length > 0;
+}
+
+export interface ThinkingProfileOptions {
+	/**
+	 * The engine lists the capabilities of each model (Ollama, LM Studio). A
+	 * report with no switch and no effort then means "no thinking control", and
+	 * the result is the profile with no control. The family is not used.
+	 * Without this option, such a report gives `undefined` (oMLX, 2026-11-28).
+	 */
+	engineListsCapabilities?: boolean;
+}
+
 /**
  * Make the thinking profile of a model. The server report wins, then the chat
- * template text, then the family. The result is `undefined` when the model has
- * no thinking control.
+ * template text, then the family. The result is `undefined` when nothing gives
+ * a thinking control. With `engineListsCapabilities`, a server report with no
+ * control gives the profile `{ toggle: false, efforts: [] }` (see `hasThinkingControl`).
  */
 export function resolveThinkingProfile(
 	report: ServerThinkingReport | undefined,
 	family: ModelFamily | undefined,
+	options: ThinkingProfileOptions = {},
 ): ThinkingProfile | undefined {
 	const hasStatus =
 		report !== undefined &&
@@ -473,17 +490,20 @@ export function resolveThinkingProfile(
 	if (report && hasStatus) {
 		// A list with only unknown names gives the same result as an empty list.
 		const efforts = Array.isArray(report.reasoningEfforts) ? inScaleOrder(report.reasoningEfforts) : null;
-		return profileFromFacts(
+		const defaultOn = report.thinkingDefault ?? family?.thinking?.defaultOn ?? true;
+		const profile = profileFromFacts(
 			{
 				toggle: typeof report.thinkingDefault === "boolean",
 				efforts,
 				readsPreserve: typeof report.preserveThinkingDefault === "boolean",
 				sendWhenNoFamily: report.preserveThinkingDefault === true,
 			},
-			report.thinkingDefault ?? family?.thinking?.defaultOn ?? true,
+			defaultOn,
 			family,
 			"server",
 		);
+		if (profile || !options.engineListsCapabilities) return profile;
+		return { toggle: false, efforts: [], preserveThinking: false, defaultOn, source: "server" };
 	}
 	if (report?.chatTemplate) {
 		const parsed = parseTemplateThinking(report.chatTemplate);
@@ -553,6 +573,12 @@ export function mapLevels(profile: ThinkingProfile): LevelMap {
 	const thinkingLevelMap: Partial<Record<ThinkingLevel, string | null>> = {};
 	const efforts = inScaleOrder(profile.efforts);
 
+	if (!hasThinkingControl(profile)) {
+		// No thinking control: no level sends a thinking value, and pi offers "off" only.
+		for (const level of THINKING_LEVELS) controls[level] = {};
+		return { controls, thinkingLevelMap, offered: ["off"] };
+	}
+
 	if (efforts.length > 0) {
 		for (const level of THINKING_LEVELS) {
 			if (level === "off") {
@@ -594,6 +620,8 @@ export function levelKwargs(control: LevelControl, profile: ThinkingProfile): Re
 export function controlSlug(control: LevelControl): string {
 	if (control.enableThinking === false) return "instruct";
 	if (control.effort !== undefined) return `thinking-${control.effort}`;
+	// A control with no value: the model has no thinking control.
+	if (control.enableThinking === undefined) return "default";
 	return "thinking";
 }
 
@@ -609,6 +637,10 @@ function makePreset(slug: string, kwargs: Record<string, unknown>, sampling: Pro
  * Make the bundled presets and the adaptive routing of a model. There is one
  * preset for each different control of the level map, then one preset for each
  * extra preset of the family.
+ *
+ * A model with no thinking control gets one preset `default` with the family
+ * sampling of its default state, and each extra preset with its sampling only.
+ * A preset with no value is not made. Thus the list can be empty.
  */
 export function buildFamilyPresets(
 	family: ModelFamily | undefined,
@@ -619,6 +651,17 @@ export function buildFamilyPresets(
 	const { controls } = mapLevels(profile);
 	const sampling = family ? familySampling(family, id, name) : {};
 	const levelSlugs = {} as Record<ThinkingLevel, string>;
+	if (!hasThinkingControl(profile)) {
+		for (const level of THINKING_LEVELS) levelSlugs[level] = controlSlug(controls[level]);
+		const presets: ModelProfile[] = [];
+		const own = profile.defaultOn ? sampling.on : sampling.off;
+		if (own) presets.push(makePreset(levelSlugs.off, {}, own));
+		for (const extra of family?.extraPresets ?? []) {
+			if (extra.slug === levelSlugs.off || Object.keys(extra.sampling ?? {}).length === 0) continue;
+			presets.push(makePreset(extra.slug, {}, extra.sampling));
+		}
+		return { presets, routing: { enabled: true, aliasSlug: "adaptive", levels: levelSlugs }, levelSlugs };
+	}
 	const bySlug = new Map<string, LevelControl>();
 	for (const level of THINKING_LEVELS) {
 		const slug = controlSlug(controls[level]);

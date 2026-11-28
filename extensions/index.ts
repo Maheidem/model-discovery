@@ -54,10 +54,17 @@ import {
 	validateProfileSlug,
 } from "./profiles.ts";
 import {
+	backgroundScanBlock,
+	EXPLICIT_SCAN_TIMEOUT_MS,
 	extractModelConfig,
 	fetchModels,
+	normalizeEndpointUrl,
 	redactSecret,
+	upstreamMember,
+	type EnrichmentResult,
 	type ModelConfig,
+	type ScanBlock,
+	type ScannedCatalog,
 } from "./providers.ts";
 import {
 	describeToolSchemaRepair,
@@ -67,13 +74,15 @@ import {
 } from "./schema-repair.ts";
 import { createDiscoveryApplication, modelSettingPatch, patchModelOverride, type ModelSettingField } from "./application.ts";
 import { describeFamilyRegistry, loadFamilyRegistry, refreshFamilies } from "./family-store.ts";
-import { resolveModel, thinkingTransportForServer, type ModelPlanSource, type ResolvedModel } from "./model-plan.ts";
+import { hasThinkingControl } from "./families.ts";
+import { judgeScan, resolveModel, thinkingTransportForServer, type ModelPlanSource, type ResolvedModel } from "./model-plan.ts";
 import { CONFIG_PATH } from "./config.ts";
 import { COMMAND_NAME } from "./metadata.ts";
 import { completeDiscoverArgs, DISCOVER_USAGE, parseDiscoverArgs } from "./commands.ts";
 import {
 	errorMessage,
 	getStorageDiagnostic,
+	recordSkippedScan,
 	recordFailedScan,
 	recordSuccessfulScan,
 	STORAGE_PATH_DISPLAY,
@@ -81,6 +90,7 @@ import {
 	type ModelOverride,
 } from "./storage.ts";
 import {
+	availabilityLabel,
 	buildDiagnosticsLines,
 	buildHomeItems,
 	buildHomeSummary,
@@ -100,6 +110,8 @@ import {
 	presetFieldKey,
 	presetKey,
 	PRESET_FIELD_ORDER,
+	rescanConfirmMessage,
+	rescanNeedsConfirm,
 	type PresetField,
 	type PresetsPanelDefaults,
 } from "./ui/endpoint-panel.ts";
@@ -136,24 +148,12 @@ import { modelDiscoveryVersion } from "./version.ts";
 // Types
 // ---------------------------------------------------------------------------
 
-function normalizeEndpointUrl(rawUrl: string): string {
-	let url = rawUrl.trim();
-	if (!url) throw new Error("Endpoint URL cannot be blank.");
-	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !/^https?:\/\//i.test(url)) {
-		throw new Error("Endpoint URL must use HTTP or HTTPS.");
-	}
-	if (!/^https?:\/\//i.test(url)) url = `http://${url}`;
-	const parsed = new URL(url);
-	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-		throw new Error("Endpoint URL must use HTTP or HTTPS.");
-	}
-	return url.replace(/\/+$/, "");
-}
-
+/** `local-<host>[-<port>][-<llama-swap member>]`, for example `local-10-0-0-3-ollama`. */
 function generateProviderName(url: string): string {
 	try {
 		const u = new URL(url);
-		return `local-${u.hostname.replace(/\./g, "-")}${u.port ? `-${u.port}` : ""}`;
+		const member = upstreamMember(url)?.member.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
+		return `local-${u.hostname.replace(/\./g, "-")}${u.port ? `-${u.port}` : ""}${member ? `-${member}` : ""}`;
 	} catch {
 		return `local-${Date.now()}`;
 	}
@@ -171,6 +171,28 @@ function fmt(n: number | null | undefined): string {
 
 export default async function (pi: ExtensionAPI) {
 	const app = createDiscoveryApplication();
+
+	/**
+	 * The generated name of a new source. A name that another source uses gets
+	 * a number (`-2`, `-3`, ...), so an add with no name never replaces or
+	 * merges into a source of a different URL. With `sameUrl` true, a source
+	 * with the same URL keeps its name (the add then rescans that source).
+	 */
+	function newSourceName(url: string, sameUrl: boolean): string {
+		const base = generateProviderName(url);
+		const urlOf = (value: string): string => {
+			try {
+				return normalizeEndpointUrl(value);
+			} catch {
+				return value;
+			}
+		};
+		for (let n = 1; ; n++) {
+			const name = n === 1 ? base : `${base}-${n}`;
+			const existing = app.findSource(name);
+			if (!existing || (sameUrl && urlOf(existing.baseUrl) === url)) return name;
+		}
+	}
 
 	type RuntimeThinkingRoutes = {
 		routes: ThinkingProfileRoutes;
@@ -201,6 +223,82 @@ export default async function (pi: ExtensionAPI) {
 		return resolveModel(source, config, familyRegistry, type, {
 			repetitionPenaltyKey: repetitionPenaltyKeyForServer(type),
 		});
+	}
+
+	/**
+	 * A scan that the user starts for one source: add, rescan of that source, or
+	 * an API-key check. It can start the engine of a llama-swap member, so it
+	 * waits 30 s for each answer.
+	 */
+	function explicitScan(
+		source: { baseUrl: string; apiKey?: string; cachedModels?: Record<string, unknown>[] },
+		signal?: AbortSignal,
+	): Promise<ScannedCatalog> {
+		return fetchModels(source.baseUrl, source.apiKey, signal, {
+			timeoutMs: EXPLICIT_SCAN_TIMEOUT_MS,
+			nativeTimeoutMs: EXPLICIT_SCAN_TIMEOUT_MS,
+			previous: source.cachedModels,
+		});
+	}
+
+	/**
+	 * A background scan of a llama-swap member (`/upstream/<member>`) did not
+	 * run. The scan would start the member and stop the engine that runs.
+	 * `registerProvider` throws this error. The caller registers the cached catalogue.
+	 */
+	class SkippedScanError extends Error {
+		readonly reason: ScanBlock;
+		constructor(reason: ScanBlock, name: string) {
+			super(
+				reason === "engine-not-running"
+					? `No scan was made: the llama-swap engine of "${name}" does not run. /discover source rescan ${name} starts it.`
+					: `No scan was made: llama-swap did not say which engine runs. /discover source rescan ${name} starts the engine of "${name}".`,
+			);
+			this.reason = reason;
+		}
+	}
+
+	/**
+	 * A scan gave ids but no visible model, and the cached catalogue has a
+	 * visible model (`judgeScan` = `keep-cache`). The scan is not recorded as a
+	 * successful scan. The caller keeps the cache and registers it.
+	 */
+	class IncompleteScanError extends Error {
+		constructor(name: string, idCount: number) {
+			super(
+				`${name}: the engine listed ${idCount} id(s) and no visible chat model. It can still be loading. The cached models stay registered. Rescan in a few seconds.`,
+			);
+		}
+	}
+
+	/** The text for a scan with ids but no visible model and no cache to keep (`judgeScan` = `no-visible-model`). */
+	function noVisibleModelMessage(name: string, idCount: number): string {
+		return `${name}: the engine listed ${idCount} id(s) and no visible chat model. It can still be loading. No model is registered. Rescan in a few seconds.`;
+	}
+
+	/** Record the state of an `IncompleteScanError` and register the cached catalogue. The cache does not change. */
+	async function keepCachedCatalog(provider: DiscoveredProvider, error: IncompleteScanError, persist = true): Promise<void> {
+		recordFailedScan(provider, error, persist);
+		const catalog = cachedCatalog(provider);
+		if (catalog) await registerProvider(provider, catalog);
+	}
+
+	/**
+	 * The reason why a background scan of this source must not run, or `null`.
+	 * A background scan is each scan that the user did not start for this one
+	 * source: the start of pi, rescan-all, the open of a source panel, and a
+	 * registration with no catalogue.
+	 */
+	function scanBlockOf(provider: DiscoveredProvider, signal?: AbortSignal): Promise<ScanBlock | null> {
+		return backgroundScanBlock(provider.baseUrl, { apiKey: provider.apiKey, signal });
+	}
+
+	/** The text that tells the user that a scan of this URL starts an engine. Empty for a usual URL. */
+	function engineStartNote(baseUrl: string): string {
+		const upstream = upstreamMember(baseUrl);
+		return upstream
+			? `This scan starts the llama-swap engine "${upstream.member}" and stops the engine that runs now.`
+			: "";
 	}
 
 	/**
@@ -247,17 +345,35 @@ export default async function (pi: ExtensionAPI) {
 
 	async function registerProvider(
 		provider: DiscoveredProvider,
-		prefetched?: { models: Record<string, unknown>[]; serverType: string },
-		signal: AbortSignal = AbortSignal.timeout(2_000),
+		prefetched?: ScannedCatalog,
+		scan: { signal?: AbortSignal; explicit?: boolean } = {},
 	): Promise<{
 		/** The models that are registered. Hidden models are not in this list. */
 		models: ModelConfig[];
 		rawModels: Record<string, unknown>[];
 		serverType: string;
 		profileCount: number;
+		/** The result of the native calls. Not set = the catalogue was given, not scanned. */
+		enrichment?: EnrichmentResult;
 	}> {
-		const { models, serverType } = prefetched ?? (await fetchModels(provider.baseUrl, provider.apiKey, signal));
+		// The member check is here, so no caller can start an engine with a background scan.
+		if (!prefetched && !scan.explicit) {
+			const block = await scanBlockOf(provider, scan.signal);
+			if (block) throw new SkippedScanError(block, provider.name);
+		}
+		const { models, serverType, enrichment } =
+			prefetched ??
+			(scan.explicit
+				? await explicitScan(provider, scan.signal)
+				: await fetchModels(provider.baseUrl, provider.apiKey, scan.signal, {
+						// A background scan with no caller signal has 2 s for the catalogue.
+						timeoutMs: scan.signal ? undefined : 2_000,
+						previous: provider.cachedModels,
+					}));
 		if (models.length === 0) throw new Error("No models found at this endpoint.");
+		// A catalogue with no visible model must not replace a cache with a visible model.
+		const verdict = judgeScan(provider, models);
+		if (verdict.kind === "keep-cache") throw new IncompleteScanError(provider.name, verdict.idCount);
 
 		const routePrefix = `${provider.name}/`;
 		for (const labels of [thinkingRoutes, fixedProfileLabels, baseDefaultLabels]) {
@@ -312,6 +428,7 @@ export default async function (pi: ExtensionAPI) {
 		const expansionOptions = {
 			repetitionPenaltyKey,
 			thinkingTransport: thinkingTransportForServer(familyRegistry, serverType),
+			serverType,
 			plans,
 		};
 		const expandedProfiles = expandModelProfiles(baseModels, provider.modelProfiles, expansionOptions);
@@ -364,6 +481,7 @@ export default async function (pi: ExtensionAPI) {
 			rawModels: models,
 			serverType,
 			profileCount: expandedProfiles.profileCount + expandedRouters.routerCount,
+			enrichment,
 		};
 	}
 
@@ -378,17 +496,33 @@ export default async function (pi: ExtensionAPI) {
 		rawModels: Record<string, unknown>[];
 		serverType: string;
 		profileCount: number;
+		/** One line when the catalogue has ids but no visible model. */
+		warning?: string;
 	}> {
 		const url = normalizeEndpointUrl(options.url);
-		const providerName = options.providerName?.trim() || generateProviderName(url);
-		const live = await fetchModels(url, options.apiKey, options.signal);
-		if (live.models.length === 0) throw new Error("Endpoint is online but reports no models.");
+		const providerName = options.providerName?.trim() || newSourceName(url, true);
 		const existing = app.findSource(providerName);
+		const live = await explicitScan(
+			{ baseUrl: url, apiKey: options.apiKey ?? existing?.apiKey, cachedModels: existing?.cachedModels },
+			options.signal,
+		);
+		if (live.models.length === 0) throw new Error("Endpoint is online but reports no models.");
 		const provider: DiscoveredProvider = existing
 			? { ...existing, baseUrl: url, apiKey: options.apiKey ?? existing.apiKey }
 			: { name: providerName, baseUrl: url, apiKey: options.apiKey };
-		const registered = await registerProvider(provider, live);
-		recordSuccessfulScan(provider, live.models, live.serverType, false);
+		const verdict = judgeScan(provider, live.models);
+		let registered: Awaited<ReturnType<typeof registerProvider>>;
+		try {
+			registered = await registerProvider(provider, live);
+		} catch (error) {
+			// The source exists and its cache has a visible model: keep the cache.
+			if (error instanceof IncompleteScanError && existing) {
+				await keepCachedCatalog(existing, error, false);
+				app.saveSource(existing);
+			}
+			throw error;
+		}
+		recordSuccessfulScan(provider, live.models, live.serverType, false, live.enrichment);
 		app.saveSource(provider);
 		return {
 			provider,
@@ -396,6 +530,7 @@ export default async function (pi: ExtensionAPI) {
 			rawModels: live.models,
 			serverType: live.serverType,
 			profileCount: registered.profileCount,
+			warning: verdict.kind === "no-visible-model" ? noVisibleModelMessage(provider.name, verdict.idCount) : undefined,
 		};
 	}
 
@@ -406,8 +541,28 @@ export default async function (pi: ExtensionAPI) {
 			providers.map(async (provider) => {
 				try {
 					const registered = await registerProvider(provider);
-					recordSuccessfulScan(provider, registered.rawModels, registered.serverType);
+					recordSuccessfulScan(provider, registered.rawModels, registered.serverType, true, registered.enrichment);
 				} catch (error) {
+					// A llama-swap member that does not run (or whose state is not known) is
+					// not scanned: the scan would stop the engine that runs. The source uses
+					// its cached catalogue. This is a state, not an error.
+					if (error instanceof SkippedScanError) {
+						recordSkippedScan(provider, error.reason);
+						if (provider.cachedModels?.length) {
+							await registerProvider(provider, {
+								models: provider.cachedModels,
+								serverType: provider.serverType ?? "OpenAI-compatible",
+							});
+						} else {
+							console.error(`[model-discovery] ${provider.name}: ${error.message} There is no cached catalogue.`);
+						}
+						return provider.name;
+					}
+					if (error instanceof IncompleteScanError) {
+						await keepCachedCatalog(provider, error);
+						console.error(`[model-discovery] ${error.message}`);
+						return provider.name;
+					}
 					recordFailedScan(provider, error);
 					if (!provider.cachedModels?.length) throw error;
 					try {
@@ -541,6 +696,16 @@ export default async function (pi: ExtensionAPI) {
 		work: (signal: AbortSignal) => Promise<T>,
 		onError?: (error: unknown) => void,
 	): Promise<T | null> {
+		// Outside the TUI there is no loader to show. The work runs directly.
+		if (ctx.mode !== "tui") {
+			try {
+				return await work(new AbortController().signal);
+			} catch (err) {
+				onError?.(err);
+				emitText(ctx, errorMessage(err), err instanceof IncompleteScanError ? "warning" : "error");
+				return null;
+			}
+		}
 		return await ctx.ui.custom<T | null>(
 			(tui, theme, _keybindings, done) => {
 				const loader = new BorderedLoader(tui, theme, message);
@@ -556,7 +721,7 @@ export default async function (pi: ExtensionAPI) {
 					.catch((err) => {
 						if (settled) return;
 						onError?.(err);
-						ctx.ui.notify(errorMessage(err), "error");
+						ctx.ui.notify(errorMessage(err), err instanceof IncompleteScanError ? "warning" : "error");
 						done(null);
 					});
 				return loader;
@@ -599,7 +764,11 @@ export default async function (pi: ExtensionAPI) {
 		};
 	}
 
-	/** The thinking controls of one model. `undefined` = the model has no thinking profile. */
+	/**
+	 * The thinking controls of one model. `undefined` = the model has no thinking
+	 * profile: each known value is allowed. `toggle` false with no effort = the
+	 * engine reports no thinking control: no thinking value is allowed.
+	 */
 	function thinkingControlsOf(provider: DiscoveredProvider, config: ModelConfig): ThinkingControls | undefined {
 		return resolveFor(provider, config, provider.serverType).thinking;
 	}
@@ -632,7 +801,8 @@ export default async function (pi: ExtensionAPI) {
 			routedLevels.length > 0 ? `routed: ${routedLevels.join(",")}` : "preset",
 			profile.exposeAsModel === false ? "fixed alias hidden" : "fixed alias visible",
 			describeChatTemplateKwargs(profile.chatTemplateKwargs),
-			describeProfileSampling(profile.sampling, repetitionPenaltyKey),
+			// The same server filter as the request: the list shows only the fields that go out.
+			describeProfileSampling(profile.sampling, repetitionPenaltyKey, serverType),
 		]
 			.filter(Boolean)
 			.join(" · ");
@@ -854,49 +1024,72 @@ export default async function (pi: ExtensionAPI) {
 		};
 	}
 
-	/** Re-scan every source with cache fallback (shared by the home panel and the legacy tree). */
+	/**
+	 * Re-scan every source with cache fallback. A llama-swap member that does
+	 * not run is not scanned: it keeps its cached catalogue.
+	 */
 	async function runRescanAll(ctx: ExtensionCommandContext): Promise<void> {
-  const results = await runLoader(ctx, "Re-scanning all sources...", async (signal) => {
-  					let live = 0;
-  					let cached = 0;
-  					let failed = 0;
-  					for (const provider of app.listSources()) {
-  						if (signal.aborted) break;
-  						try {
-  							const registered = await registerProvider(provider, undefined, signal);
-  							recordSuccessfulScan(provider, registered.rawModels, registered.serverType, false);
-  							app.saveSource(provider);
-  							live++;
-  						} catch (error) {
-  							if (signal.aborted) break;
-  							recordFailedScan(provider, error, false);
-  							if (provider.cachedModels?.length) {
-  								try {
-  									await registerProvider(provider, {
-  										models: provider.cachedModels,
-  										serverType: provider.serverType ?? "OpenAI-compatible",
-  									});
-  									app.saveSource(provider);
-  									cached++;
-  									continue;
-  								} catch {
-  									/* report below without removing the previously registered provider */
-  								}
-  							}
-  							app.saveSource(provider);
-  							failed++;
-  						}
-  					}
-  					return { live, cached, failed };
-  				});
-  				if (results) {
-  					const level = results.failed === 0 && results.cached === 0 ? "info" : "warning";
-  					ctx.ui.notify(
-  						`Re-scan complete: ${results.live} live${results.cached ? `, ${results.cached} kept on cached catalogues` : ""}${results.failed ? `, ${results.failed} unavailable without cache` : ""}.`,
-  						level,
-  					);
-  				}
-  	}
+		const results = await runLoader(ctx, "Re-scanning all sources...", async (signal) => {
+			let live = 0;
+			let cached = 0;
+			let failed = 0;
+			let standby = 0;
+			let unknown = 0;
+			const notes: string[] = [];
+			for (const provider of app.listSources()) {
+				if (signal.aborted) break;
+				try {
+					const registered = await registerProvider(provider, undefined, { signal });
+					recordSuccessfulScan(provider, registered.rawModels, registered.serverType, false, registered.enrichment);
+					app.saveSource(provider);
+					live++;
+				} catch (error) {
+					if (signal.aborted) break;
+					if (error instanceof SkippedScanError) {
+						recordSkippedScan(provider, error.reason, false);
+						if (provider.cachedModels?.length) {
+							try {
+								await registerProvider(provider, cachedCatalog(provider));
+							} catch {
+								/* the source keeps its registered catalogue */
+							}
+						}
+						app.saveSource(provider);
+						if (error.reason === "engine-not-running") standby++;
+						else unknown++;
+						continue;
+					}
+					recordFailedScan(provider, error, false);
+					if (error instanceof IncompleteScanError) notes.push(error.message);
+					if (provider.cachedModels?.length) {
+						try {
+							await registerProvider(provider, {
+								models: provider.cachedModels,
+								serverType: provider.serverType ?? "OpenAI-compatible",
+							});
+							app.saveSource(provider);
+							cached++;
+							continue;
+						} catch {
+							/* report below without removing the previously registered provider */
+						}
+					}
+					app.saveSource(provider);
+					failed++;
+				}
+			}
+			return { live, cached, failed, standby, unknown, notes };
+		});
+		if (results) {
+			for (const note of results.notes) emitText(ctx, note, "warning");
+			const level = results.failed === 0 && results.cached === 0 ? "info" : "warning";
+			emitText(
+				ctx,
+				`Re-scan complete: ${results.live} live${results.cached ? `, ${results.cached} kept on cached catalogues` : ""}${results.failed ? `, ${results.failed} unavailable without cache` : ""}${results.standby ? `, ${results.standby} not scanned (engine not running; /discover source rescan <name> starts it)` : ""}${results.unknown ? `, ${results.unknown} not scanned (engine state unknown: llama-swap did not answer /running)` : ""}.`,
+				level,
+			);
+		}
+	}
 
 	/**
 	 * Pre-alignment browse tree (TRANSITIONAL, slice 1a): deeper home actions
@@ -965,16 +1158,21 @@ export default async function (pi: ExtensionAPI) {
 		const checked = await runLoader(
 			ctx,
 			`Validating ${provider.name} authentication...`,
-			(signal) => fetchModels(provider.baseUrl, provider.apiKey, signal),
+			(signal) => explicitScan(provider, signal),
 			(error) => recordFailedScan(provider, error),
 		);
 		if (checked?.models.length) {
 			try {
 				await registerProvider(provider, checked);
-				recordSuccessfulScan(provider, checked.models, checked.serverType, false);
+				recordSuccessfulScan(provider, checked.models, checked.serverType, false, checked.enrichment);
 				app.saveSource(provider);
 				emitText(ctx, `Authentication saved and validated for ${provider.name} (${checked.models.length} models).`);
 			} catch (error) {
+				if (error instanceof IncompleteScanError) {
+					await keepCachedCatalog(provider, error).catch(() => {});
+					emitText(ctx, `Authentication saved. ${error.message}`, "warning");
+					return;
+				}
 				recordFailedScan(provider, error);
 				emitText(ctx, `Authentication saved, but registration failed: ${errorMessage(error)}`, "warning");
 			}
@@ -1111,7 +1309,7 @@ export default async function (pi: ExtensionAPI) {
 
 	function endpointPanelInput(
 		provider: DiscoveredProvider,
-		live: { models: Record<string, unknown>[]; serverType: string } | null,
+		live: ScannedCatalog | null,
 		page: number,
 		armed: readonly string[],
 	) {
@@ -1131,6 +1329,8 @@ export default async function (pi: ExtensionAPI) {
 				defaultMaxTokens: provider.defaultMaxTokens ?? null,
 				lastScanned: provider.lastScanned,
 				lastScanError: provider.lastScanError ? redactSecret(provider.lastScanError, provider.apiKey) : undefined,
+				engineNotRunning: live === null && provider.lastScanSkipped === "engine-not-running",
+				engineStateUnknown: live === null && provider.lastScanSkipped === "engine-state-unknown",
 			},
 			models: configs.map((config) => modelRow(provider, config, serverType)),
 			page,
@@ -1148,19 +1348,37 @@ export default async function (pi: ExtensionAPI) {
 
 	/** Host for `ui/endpoint-panel.ts`: scan header, model window, source mutations. */
 	async function endpointPanel(ctx: ExtensionCommandContext, provider: DiscoveredProvider): Promise<void> {
-		let live = await runLoader(
-			ctx,
-			`Scanning ${provider.baseUrl}...`,
-			(signal) => fetchModels(provider.baseUrl, provider.apiKey, signal),
-			(error) => recordFailedScan(provider, error),
-		);
-		if (live && live.models.length === 0) {
-			const error = new Error("Endpoint reported no models; retaining the last known-good catalogue.");
-			recordFailedScan(provider, error);
-			ctx.ui.notify(error.message, "warning");
-			live = null;
-		} else if (live) {
-			recordSuccessfulScan(provider, live.models, live.serverType);
+		// The open of the panel is not a request to start an engine. A llama-swap
+		// member that does not run, or whose state is not known, shows its cached
+		// catalogue. The row "Re-scan source" starts it.
+		let live: ScannedCatalog | null = null;
+		const block = await scanBlockOf(provider);
+		if (block) {
+			recordSkippedScan(provider, block);
+		} else {
+			live = await runLoader(
+				ctx,
+				`Scanning ${provider.baseUrl}...`,
+				(signal) => fetchModels(provider.baseUrl, provider.apiKey, signal, { previous: provider.cachedModels }),
+				(error) => recordFailedScan(provider, error),
+			);
+			if (live && live.models.length === 0) {
+				const error = new Error("Endpoint reported no models; retaining the last known-good catalogue.");
+				recordFailedScan(provider, error);
+				ctx.ui.notify(error.message, "warning");
+				live = null;
+			} else if (live) {
+				const verdict = judgeScan(provider, live.models);
+				if (verdict.kind === "keep-cache") {
+					// The open of the panel registers nothing. The registered cache stays.
+					const error = new IncompleteScanError(provider.name, verdict.idCount);
+					recordFailedScan(provider, error);
+					ctx.ui.notify(error.message, "warning");
+					live = null;
+				} else {
+					recordSuccessfulScan(provider, live.models, live.serverType, true, live.enrichment);
+				}
+			}
 		}
 
 		let page = 0;
@@ -1189,7 +1407,10 @@ export default async function (pi: ExtensionAPI) {
 							const renamed = app.renameSource(provider, newName);
 							if (!renamed.ok) return `Cannot rename — "${newName}" already exists.`;
 							try {
-								void registerProvider(provider, live ?? cachedCatalog(provider));
+								// With no catalogue this is a background scan. A blocked scan registers nothing.
+								void registerProvider(provider, live ?? cachedCatalog(provider)).catch((error) =>
+									ctx.ui.notify(`"${newName}" is not registered: ${errorMessage(error)}`, "warning"),
+								);
 								pi.unregisterProvider(renamed.oldName);
 								app.saveSource(provider);
 								ctx.ui.notify(`Renamed to "${newName}"${live ? "" : " using the cached catalogue"}.`, "info");
@@ -1233,7 +1454,16 @@ export default async function (pi: ExtensionAPI) {
 							ctx.ui.notify(`Removed "${provider.name}".`, "info");
 							return { kind: "close", action: "home" };
 						}
-						if (key === `source:${provider.name}:rescan`) return { kind: "close", action: "rescan" };
+						if (key === `source:${provider.name}:rescan`) {
+							// A scan that starts a llama-swap engine stops the engine that runs. It needs a second press.
+							const source = endpointPanelInput(provider, live, page, [...armed]).source;
+							if (rescanNeedsConfirm(source) && !armed.has(key)) {
+								armed.add(key);
+								return { kind: "updated", message: rescanConfirmMessage(source) };
+							}
+							armed.delete(key);
+							return { kind: "close", action: "rescan" };
+						}
 						if (key === BACK_KEY) return { kind: "close", action: "home" };
 						if (key === PAGE_PREV_KEY) {
 							page = Math.max(0, page - 1);
@@ -1255,17 +1485,23 @@ export default async function (pi: ExtensionAPI) {
 			if (action === "rescan") {
 				const next = await runLoader(
 					ctx,
-					`Scanning ${provider.baseUrl}...`,
-					(signal) => fetchModels(provider.baseUrl, provider.apiKey, signal),
+					`Scanning ${provider.baseUrl}... ${engineStartNote(provider.baseUrl)}`.trim(),
+					(signal) => explicitScan(provider, signal),
 					(error) => recordFailedScan(provider, error),
 				);
+				const verdict = next ? judgeScan(provider, next.models) : undefined;
 				if (next && next.models.length === 0) {
 					const error = new Error("Endpoint reported no models; retaining the last known-good catalogue.");
 					recordFailedScan(provider, error);
 					ctx.ui.notify(error.message, "warning");
 					live = null;
+				} else if (next && verdict?.kind === "keep-cache") {
+					const error = new IncompleteScanError(provider.name, verdict.idCount);
+					recordFailedScan(provider, error);
+					ctx.ui.notify(error.message, "warning");
+					live = null;
 				} else if (next) {
-					recordSuccessfulScan(provider, next.models, next.serverType);
+					recordSuccessfulScan(provider, next.models, next.serverType, true, next.enrichment);
 					live = next;
 					ctx.ui.notify(`Re-scan complete: ${next.serverType} · ${next.models.length} model(s).`, "info");
 				} else {
@@ -1274,7 +1510,8 @@ export default async function (pi: ExtensionAPI) {
 				continue;
 			}
 			if (action === "apikey") {
-				const entered = await askSecretPanel(ctx, `API key for ${provider.name} — never displayed`);
+				const startNote = upstreamMember(provider.baseUrl) ? " · the check starts the engine" : "";
+				const entered = await askSecretPanel(ctx, `API key for ${provider.name} — never displayed${startNote}`);
 				if (entered === undefined) continue;
 				const nextApiKey = entered.trim();
 				if (!nextApiKey) {
@@ -1285,17 +1522,23 @@ export default async function (pi: ExtensionAPI) {
 				const checked = await runLoader(
 					ctx,
 					`Validating ${provider.name} authentication...`,
-					(signal) => fetchModels(provider.baseUrl, provider.apiKey, signal),
+					(signal) => explicitScan(provider, signal),
 					(error) => recordFailedScan(provider, error),
 				);
 				if (checked?.models.length) {
 					try {
 						await registerProvider(provider, checked);
-						recordSuccessfulScan(provider, checked.models, checked.serverType, false);
+						recordSuccessfulScan(provider, checked.models, checked.serverType, false, checked.enrichment);
 						app.saveSource(provider);
 						live = checked;
 						ctx.ui.notify(`Authentication saved and validated for ${provider.name}.`, "info");
 					} catch (error) {
+						if (error instanceof IncompleteScanError) {
+							await keepCachedCatalog(provider, error).catch(() => {});
+							live = null;
+							ctx.ui.notify(`Authentication saved. ${error.message}`, "warning");
+							continue;
+						}
 						recordFailedScan(provider, error);
 						live = null;
 						ctx.ui.notify(`Authentication saved, but registration failed: ${errorMessage(error)}`, "warning");
@@ -1334,9 +1577,14 @@ export default async function (pi: ExtensionAPI) {
 	): Promise<void> {
 		try {
 			await registerProvider(provider, catalog);
-			ctx.ui.notify(`${feedback}.`, "info");
+			emitText(ctx, `${feedback}.`);
 		} catch (error) {
-			ctx.ui.notify(`${feedback}; provider remains on its last registered catalogue: ${errorMessage(error)}`, "warning");
+			// The change is saved. The source has no catalogue yet, and no engine was started.
+			if (error instanceof SkippedScanError) {
+				emitText(ctx, `${feedback}. ${error.message}`);
+				return;
+			}
+			emitText(ctx, `${feedback}; provider remains on its last registered catalogue: ${errorMessage(error)}`, "warning");
 		}
 	}
 
@@ -1456,6 +1704,7 @@ export default async function (pi: ExtensionAPI) {
 					hidden: resolved.hidden,
 					kind: resolved.kind,
 					reportSource: config.source,
+					contextWarning: resolved.contextWarning,
 					presetCount: app.profiles(provider, config.id).length,
 					routingSummary: routingSummaryOf(provider, config.id),
 					overridden: Object.keys(ov).length > 0,
@@ -1676,7 +1925,12 @@ export default async function (pi: ExtensionAPI) {
 	): Promise<void> {
 		const found = presetDefaultsOf(provider, config, prefetched.serverType);
 		if (!found) {
-			emitText(ctx, `Model "${config.id}" has no recommended presets (it has no thinking control).`, "error");
+			const thinking = resolveFor(provider, config, prefetched.serverType).thinking;
+			const reason =
+				thinking && !hasThinkingControl(thinking)
+					? "no thinking control on this engine and no family sampling"
+					: "it has no thinking control";
+			emitText(ctx, `Model "${config.id}" has no recommended presets (${reason}).`, "error");
 			return;
 		}
 		app.applyFamilyDefaults(provider, config.id, found.defaults);
@@ -2065,7 +2319,7 @@ export default async function (pi: ExtensionAPI) {
 					baseUrl: p.baseUrl,
 					serverType: p.serverType ?? "unknown server",
 					modelCount: p.cachedModels?.length ?? 0,
-					availability: sourceAvailability(p),
+					availability: availabilityLabel(sourceAvailability(p)),
 					presetCount: Object.values(p.modelProfiles ?? {}).reduce((n, list) => n + list.length, 0),
 				})),
 			});
@@ -2128,7 +2382,7 @@ export default async function (pi: ExtensionAPI) {
 			defaultContextWindow: null as number | null,
 			defaultMaxTokens: null as number | null,
 		};
-		let live: { models: Record<string, unknown>[]; serverType: string } | null = null;
+		let live: ScannedCatalog | null = null;
 		let urlError: string | undefined;
 		let page = 0;
 
@@ -2269,8 +2523,10 @@ export default async function (pi: ExtensionAPI) {
 					urlError = "Enter a URL first.";
 					continue;
 				}
-				const probed = await runLoader(ctx, `Probing ${draft.url}${draft.apiKey ? " with API key" : ""}...`, (signal) =>
-					fetchModels(draft.url, draft.apiKey, signal),
+				const probed = await runLoader(
+					ctx,
+					`Probing ${draft.url}${draft.apiKey ? " with API key" : ""}... ${engineStartNote(draft.url)}`.trim(),
+					(signal) => explicitScan({ baseUrl: draft.url, apiKey: draft.apiKey }, signal),
 				);
 				if (!probed) {
 					ctx.ui.notify("Probe failed — check the URL, the server, or the API key, then try again.", "warning");
@@ -2347,10 +2603,12 @@ export default async function (pi: ExtensionAPI) {
 					...(perModel.size ? { modelOverrides: Object.fromEntries(perModel) } : {}),
 				};
 				try {
+					const verdict = judgeScan(provider, live.models);
 					await registerProvider(provider, live);
-					recordSuccessfulScan(provider, live.models, live.serverType, false);
+					recordSuccessfulScan(provider, live.models, live.serverType, false, live.enrichment);
 					app.saveSource(provider);
-					ctx.ui.notify(`Registered ${configs.length} model(s) from ${live.serverType} as "${name}". Use /model to select.`, "info");
+					if (verdict.kind === "no-visible-model") ctx.ui.notify(noVisibleModelMessage(name, verdict.idCount), "warning");
+					else ctx.ui.notify(`Registered ${configs.length} model(s) from ${live.serverType} as "${name}". Use /model to select.`, "info");
 					return;
 				} catch (err) {
 					ctx.ui.notify(`Failed to register: ${err instanceof Error ? err.message : String(err)}`, "error");
@@ -2360,7 +2618,7 @@ export default async function (pi: ExtensionAPI) {
 		}
 
 		function suggested(): string {
-			return draft.name || (draft.url ? generateProviderName(draft.url) : "?");
+			return draft.name || (draft.url ? newSourceName(draft.url, false) : "?");
 		}
 	}
 
@@ -2497,12 +2755,19 @@ export default async function (pi: ExtensionAPI) {
 		providerName?: string,
 	): Promise<void> {
 		try {
+			const startNote = engineStartNote(normalizeEndpointUrl(url));
+			if (startNote) emitText(ctx, startNote);
 			const result = await discoverAndRegisterSource({ url, providerName });
 			emitText(
 				ctx,
 				`Registered source "${result.provider.name}" (${result.serverType}): ${result.models.length} base model(s)${result.profileCount ? ` + ${result.profileCount} preset model(s)` : ""}.`,
 			);
+			if (result.warning) emitText(ctx, result.warning, "warning");
 		} catch (error) {
+			if (error instanceof IncompleteScanError) {
+				emitText(ctx, error.message, "warning");
+				return;
+			}
 			emitText(ctx, `Could not add source: ${errorMessage(error)}`, "error");
 		}
 	}
@@ -2603,7 +2868,12 @@ export default async function (pi: ExtensionAPI) {
 						return;
 					}
 					try {
-						await registerProvider(provider, cachedCatalog(provider));
+						try {
+							await registerProvider(provider, cachedCatalog(provider));
+						} catch (error) {
+							// No catalogue and no scan: the rename is saved and no engine was started.
+							if (!(error instanceof SkippedScanError)) throw error;
+						}
 						try {
 							pi.unregisterProvider(renamed.oldName);
 						} catch {
@@ -2664,14 +2934,16 @@ export default async function (pi: ExtensionAPI) {
 						emitText(ctx, `Unknown source: ${intent.name}`, "error");
 						return;
 					}
+					const startNote = engineStartNote(provider.baseUrl);
+					if (startNote && ctx.mode !== "tui") emitText(ctx, startNote);
 					const registered = await runLoader(
 						ctx,
-						`Re-scanning ${provider.name}...`,
-						(signal) => registerProvider(provider, undefined, signal),
+						`Re-scanning ${provider.name}... ${startNote}`.trim(),
+						(signal) => registerProvider(provider, undefined, { signal, explicit: true }),
 						(error) => recordFailedScan(provider, error),
 					);
 					if (registered) {
-						recordSuccessfulScan(provider, registered.rawModels, registered.serverType, false);
+						recordSuccessfulScan(provider, registered.rawModels, registered.serverType, false, registered.enrichment);
 						app.saveSource(provider);
 						emitText(ctx, `Re-scanned "${provider.name}" (${registered.serverType}): ${registered.rawModels.length} model(s) live.`);
 						return;
@@ -2966,21 +3238,48 @@ export default async function (pi: ExtensionAPI) {
 		name: "discover_models",
 		label: "Discover Models",
 		description:
-			"Discover and register models from an OpenAI-compatible endpoint (llama.cpp, oMLX, Ollama, vLLM). Reads actual server config. Use when the user asks to add a local model server.",
+			"Discover and register models from an OpenAI-compatible endpoint (llama.cpp, oMLX, Ollama, LM Studio, vLLM). Reads actual server config. Use when the user asks to add a local model server. For a llama-swap member URL (/upstream/<engine>), it scans only when that engine runs now.",
 		parameters: discoverModelsParameters,
 		promptSnippet: "Scan an OpenAI-compatible endpoint and register its models as a provider",
 		promptGuidelines: [
 			"Use discover_models when the user wants to scan a local or remote OpenAI-compatible endpoint (llama.cpp, oMLX, Ollama, vLLM) and register its models as a provider.",
-			"discover_models only reads the endpoint. It registers the models for /model. It does not change the default model, the presets or the routing.",
+			"discover_models registers the models for /model. It does not change the default model, the presets or the routing.",
+			"discover_models never starts a llama-swap engine. For a URL with /upstream/<engine> whose engine does not run, it makes no scan and tells the user the /discover command to run.",
 			"After discover_models, tell the user to use the /discover command to change presets, routing or a model setting. Do not call discover_models again for that.",
 		],
 		async execute(_toolCallId, params) {
+			// A request to a llama-swap member that does not run starts it and stops
+			// the engine that runs. The model must not do that with no user action.
+			let memberUrl: string | undefined;
+			try {
+				const url = normalizeEndpointUrl(params.url);
+				if (upstreamMember(url)) memberUrl = url;
+			} catch {
+				// discoverAndRegisterSource gives the error for a bad URL.
+			}
+			if (memberUrl) {
+				const existing = params.providerName?.trim() ? app.findSource(params.providerName.trim()) : undefined;
+				const block = await backgroundScanBlock(memberUrl, { apiKey: params.apiKey ?? existing?.apiKey });
+				if (block) {
+					const member = upstreamMember(memberUrl)?.member ?? "";
+					const state = block === "engine-not-running" ? `the llama-swap engine "${member}" does not run` : `llama-swap did not report if the engine "${member}" runs`;
+					return {
+						content: [
+							{
+								type: "text",
+								text: `No scan was made: ${state}. A scan starts that engine and stops the engine that runs now. Tell the user to run /discover source add ${memberUrl} (or /discover source rescan <name> for a saved source) if the engine swap is acceptable.`,
+							},
+						],
+						details: {},
+					};
+				}
+			}
 			let result: Awaited<ReturnType<typeof discoverAndRegisterSource>>;
 			try {
 				result = await discoverAndRegisterSource(params);
 			} catch (error) {
 				const message = errorMessage(error);
-				if (message === "Endpoint is online but reports no models.") {
+				if (message === "Endpoint is online but reports no models." || error instanceof IncompleteScanError) {
 					return { content: [{ type: "text", text: message }], details: {} };
 				}
 				return {
@@ -2991,6 +3290,8 @@ export default async function (pi: ExtensionAPI) {
 			}
 
 			const { provider, models: configs, serverType, profileCount } = result;
+			// The source is saved, but pi has no model of it.
+			if (result.warning) return { content: [{ type: "text", text: result.warning }], details: {} };
 			try {
 				const resolved = configs.map((config) => resolveFor(provider, config, serverType));
 				const lines = resolved.map((model) => `- ${model.config.id}${modelFlags(model)}: ${modelDescription(model, provider)}`);

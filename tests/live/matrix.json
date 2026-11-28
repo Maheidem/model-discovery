@@ -2,8 +2,20 @@
   "sources": {
     "local-mac": {},
     "mac-m3": { "oneModelAtATime": true },
-    "Desktop": { "listOnly": true }
+    "Desktop": { "listOnly": true },
+    "desktop-ollama": {
+      "swapMember": "ollama", "log": "nginx", "sshHost": "desktop",
+      "effortValues": ["none", "minimal", "low", "medium", "high"],
+      "absentFields": ["chat_template_kwargs", "top_k", "min_p", "repeat_penalty", "repetition_penalty"]
+    },
+    "desktop-lmstudio": {
+      "swapMember": "lmstudio", "log": "lmstudio", "sshHost": "desktop",
+      "effortValues": ["none", "minimal", "low", "medium", "high", "xhigh"],
+      "absentFields": ["chat_template_kwargs"],
+      "notChatIds": "embed|asr|tts|speech_tokenizer|eagle3|dflash|^unsloth/inkling-2-mini$|^compressed$|@\\?$"
+    }
   },
+  "swapBack": { "source": "Desktop", "member": "llamacpp", "model": "qwen3.8-27b" },
   "hiddenModel": { "source": "local-mac", "model": "Qwen3-ASR" },
   "rows": [
     { "tag": "gemma-local", "source": "local-mac", "model": "gemma-4-e4b" },
@@ -12,6 +24,16 @@
     { "tag": "qwen36-local", "source": "local-mac", "model": "Qwen3.6-35B-A3B-oQ4e-mtp" },
     { "tag": "qwen35-local", "source": "local-mac", "model": "Qwen3.5-9B-MLX-4bit" },
     { "tag": "flash-m3", "source": "mac-m3", "model": "qwen3.8-flash" },
-    { "tag": "gemma-m3", "source": "mac-m3", "model": "gemma-4-e4b", "imageFlags": "--no-tools" }
+    { "tag": "gemma-m3", "source": "mac-m3", "model": "gemma-4-e4b", "imageFlags": "--no-tools" },
+    { "tag": "gemma-ollama", "source": "desktop-ollama", "model": "gemma4-e4b:latest", "imageFlags": "--no-tools" },
+    { "tag": "qwen35-ollama", "source": "desktop-ollama", "model": "qwen3.5-9b:latest", "imageFlags": "--no-tools" },
+    { "tag": "inkling-ollama", "source": "desktop-ollama", "model": "inkling-2-mini:latest", "thinkingControl": false, "imageFlags": "--no-tools" },
+    { "tag": "qwen38-ollama", "source": "desktop-ollama", "model": "qwen3.8-27b:latest", "imageFlags": "--no-tools" },
+    { "tag": "qwen36-ollama", "source": "desktop-ollama", "model": "qwen3.6-35b:latest", "imageFlags": "--no-tools" },
+    { "tag": "gemma-lmstudio", "source": "desktop-lmstudio", "model": "gemma-4-e4b-it@q4_k_xl", "imageFlags": "--no-tools" },
+    { "tag": "qwen35-lmstudio", "source": "desktop-lmstudio", "model": "qwen3.5-9b-mtp@q6_k", "imageFlags": "--no-tools" },
+    { "tag": "inkling-lmstudio", "source": "desktop-lmstudio", "model": "ggml-org/inkling-2-mini", "thinkingControl": false, "imageFlags": "--no-tools" },
+    { "tag": "qwen38-lmstudio", "source": "desktop-lmstudio", "model": "qwen3.8-27b", "imageFlags": "--no-tools" },
+    { "tag": "qwen36-lmstudio", "source": "desktop-lmstudio", "model": "qwen3.6-35b-a3b-mtp", "imageFlags": "--no-tools" }
   ]
 }

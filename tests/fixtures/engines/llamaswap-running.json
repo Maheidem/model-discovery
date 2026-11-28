@@ -1,0 +1,9 @@
+{
+ "running": [
+  {
+   "model": "llamacpp",
+   "state": "ready",
+   "name": "llama.cpp router (all presets.ini models)"
+  }
+ ]
+}

@@ -76,6 +76,20 @@ test("health is stated in words, not only colour", () => {
 		]),
 	);
 	assert.match(snap.idleMessage ?? "", /1 ready · 1 cached · 1 unavailable · 1 not scanned/);
+	assert.doesNotMatch(snap.idleMessage ?? "", /engine not running/);
+});
+
+test("a source whose engine does not run has its own words", () => {
+	const sources = [source("a"), source("desk", { availability: "standby" })];
+	const snap = buildHomeSnapshot(input(sources));
+	assert.equal(homePanelRowCount(input(sources)), HOME_PANEL_ROWS);
+	assert.match(snap.idleMessage ?? "", /1 ready · 0 cached · 0 unavailable · 0 not scanned · 1 engine not running/);
+	const row = snap.sections.flatMap((section) => section.rows).find((item) => item.key === "source:desk");
+	assert.match(row?.value ?? "", /^◌ engine not running · /);
+
+	const unknown = buildHomeSnapshot(input([source("desk", { availability: "unknown" })]));
+	assert.match(unknown.idleMessage ?? "", /0 not scanned · 1 engine state unknown/);
+	assert.match(unknown.sections.flatMap((section) => section.rows).find((item) => item.key === "source:desk")?.value ?? "", /^\? engine state unknown · /);
 });
 
 test("every home action key is unique and HOME actions match the inventory keys", () => {

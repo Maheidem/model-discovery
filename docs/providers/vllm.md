@@ -14,7 +14,7 @@
 ### `GET /v1/models`
 
 Standard OpenAI shape — `id` (served model name), `object`, `created`, `owned_by`.
-**No context window, no modality info.** The plugin falls back to the 128000 default.
+**No context window, no modality info.** The extension then uses the source default, then the family file, then 128000.
 
 - Context is a **server-startup** value (`--max-model-len`), not per-model metadata.
 - Some builds expose a non-OpenAI `/get_model_info` endpoint (legacy; reports

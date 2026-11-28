@@ -20,9 +20,12 @@ import {
 	buildPresetsSnapshot,
 	buildRoutingSnapshot,
 	describeThinkingProfile,
+	ENDPOINT_PANEL_ROWS,
 	MODEL_PANEL_ROWS,
 	PRESET_FIELD_ORDER,
 	PRESETS_PANEL_ROWS,
+	rescanConfirmMessage,
+	rescanNeedsConfirm,
 	type ModelPanelModel,
 } from "../extensions/ui/endpoint-panel.ts";
 
@@ -61,6 +64,8 @@ test("home model progressively discloses health and actions", () => {
 		degradedCount: 1,
 		unavailableCount: 1,
 		unscannedCount: 0,
+		standbyCount: 0,
+		unknownCount: 0,
 	});
 	assert.match(buildHomeSummary(providers).join("\n"), /1 ready · 1 cached · 1 unavailable/);
 	const items = buildHomeItems(providers);
@@ -125,6 +130,7 @@ function panelModel(raw: Record<string, unknown>, serverType: string, override: 
 		hidden: resolved.hidden,
 		kind: resolved.kind,
 		reportSource: config.source,
+		contextWarning: resolved.contextWarning,
 		presetCount: 0,
 		routingSummary: "not configured",
 		overridden: Object.keys(override).length > 0,
@@ -200,6 +206,23 @@ test("the model panel shows a model with no family and a hidden model", () => {
 		describeThinkingProfile({ toggle: false, efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], preserveThinking: false, source: "server" }),
 		"efforts none…max · from server",
 	);
+});
+
+test("the model panel of a model with no thinking control on the engine", () => {
+	const report = { hasThinkingReport: true, thinkingDefault: null, preserveThinkingDefault: null, reasoningEfforts: null, vision: true };
+	const id = "ggml-org/inkling-2-mini";
+	const { rows, lines } = modelPanelText(panelModel({ id, [ENRICH_KEY]: report }, "LM Studio"));
+	assert.match(lines, /thinking: none · from server/);
+	assert.equal(rows[`model:${id}:reasoning`].value, "off (server)");
+	assert.equal(rows[`model:${id}:defaults`].value, "on · Inkling 2 Mini");
+	const off = modelPanelText(panelModel({ id, [ENRICH_KEY]: report }, "LM Studio", { familyDefaults: false }));
+	assert.equal(off.rows[`model:${id}:defaults`].value, "off · the base model sends no sampling");
+	// No family: no sampling, thus no recommended defaults.
+	const plain = modelPanelText(panelModel({ id: "plain-chat:latest", [ENRICH_KEY]: report }, "Ollama"));
+	assert.equal(plain.rows["model:plain-chat:latest:defaults"].value, "not available · no thinking control on this engine and no family sampling");
+	// The same report on oMLX gives no profile: the text stays "none".
+	assert.match(modelPanelText(panelModel({ id, [ENRICH_KEY]: report }, "oMLX")).lines, /thinking: none(\n|$)/);
+	assert.equal(describeThinkingProfile({ toggle: false, efforts: [], preserveThinking: false, source: "server" }), "none · from server");
 });
 
 test("the source panel lists hidden models after the other models, with the kind", () => {
@@ -281,4 +304,119 @@ test("the doctor report has the family data lines", () => {
 	assert.match(text, /Model family data\n  Family data layer: bundled\n  Revision: \d+\n  Updated: \d{4}-\d{2}-\d{2}/);
 	assert.match(text, /Families: 9/);
 	assert.match(buildDiagnosticsLines([], ["Rejected qwen3.8.json: bad"]).join("\n"), /Rejected qwen3\.8\.json: bad/);
+});
+
+// ---------------------------------------------------------------------------
+// Engine state and context limit (Ollama, LM Studio, llama-swap)
+// ---------------------------------------------------------------------------
+
+/** A llama-swap member whose engine does not run. The start of pi did not scan it. */
+const standbySource: DiscoveredProvider = {
+	name: "desk-ollama",
+	baseUrl: "http://192.0.2.10/upstream/ollama",
+	serverType: "Ollama",
+	lastScanned: 1,
+	lastScanSkipped: "engine-not-running",
+	cachedModels: [
+		{ id: "qwen3.8-27b:latest", [ENRICH_KEY]: { contextWindow: 32768, contextWindowFrom: "last-seen", maxContextWindow: 262144 } },
+		{ id: "gemma4-e4b:latest", [ENRICH_KEY]: { contextWindow: 32768, contextWindowFrom: "other-model", maxContextWindow: 131072 } },
+		{ id: "full:latest", [ENRICH_KEY]: { contextWindow: 8192, contextWindowFrom: "loaded", maxContextWindow: 8192 } },
+	],
+};
+
+test("a source whose engine does not run is a state, not an error", () => {
+	assert.equal(sourceAvailability(standbySource), "standby");
+	assert.equal(summarizeSources([standbySource]).standbyCount, 1);
+	assert.equal(summarizeSources([standbySource]).degradedCount, 0);
+	assert.match(buildHomeSummary([standbySource]).join("\n"), /1 engine not running/);
+	const status = formatDiscoveryStatus([standbySource], { storagePath: "/tmp/config", home: "/tmp/home" });
+	assert.match(status, /desk-ollama: engine not running · Ollama · 3 models/);
+	assert.match(status, /0 not scanned, 1 engine not running/);
+	assert.equal(buildHomeItems([standbySource])[0].description?.startsWith("engine not running"), true);
+	// A scan result removes the state.
+	assert.equal(sourceAvailability({ ...standbySource, lastScanSkipped: undefined }), "ready");
+
+	// llama-swap did not say which engine runs: a different state with its own words.
+	const unknownSource: DiscoveredProvider = { ...standbySource, lastScanSkipped: "engine-state-unknown" };
+	assert.equal(sourceAvailability(unknownSource), "unknown");
+	assert.equal(summarizeSources([unknownSource]).unknownCount, 1);
+	assert.match(buildHomeSummary([unknownSource]).join("\n"), /1 engine state unknown/);
+	const unknownStatus = formatDiscoveryStatus([unknownSource], { storagePath: "/tmp/config", home: "/tmp/home" });
+	assert.match(unknownStatus, /desk-ollama: engine state unknown · Ollama/);
+	assert.match(unknownStatus, /0 not scanned, 1 engine state unknown/);
+	assert.match(buildDiagnosticsLines([unknownSource]).join("\n"), /engine state unknown: llama-swap did not answer \/running, so no scan was made/);
+	const panel = buildEndpointSnapshot({
+		version: "0.0.0",
+		source: { name: "desk-ollama", baseUrl: unknownSource.baseUrl, serverType: "Ollama", online: false, modelCount: 3, cachedCount: 3, hasApiKey: false, engineStateUnknown: true },
+		models: [],
+	});
+	const panelText = [...(panel.snapshot.summaryLines ?? []), ...(panel.snapshot.detailLines ?? [])].join("\n");
+	assert.match(panelText, /engine state unknown/);
+	assert.match(panelText, /llama-swap did not answer \/running: no scan was made · Re-scan source starts the engine/);
+	assert.doesNotMatch(panelText, /OFFLINE/);
+});
+
+test("the doctor report has one context line for each measured model, and the engine state", () => {
+	const text = buildDiagnosticsLines([standbySource]).join("\n");
+	assert.match(text, /engine not running: the cached catalogue is in use · `\/discover source rescan desk-ollama` starts the engine/);
+	assert.match(
+		text,
+		/  qwen3\.8-27b:latest: engine context 32,768 \(last load\) of 262,144 maximum · raise it: OLLAMA_CONTEXT_LENGTH or Modelfile PARAMETER num_ctx/,
+	);
+	// The value of another model is an estimate, and a model at its maximum needs no line.
+	assert.doesNotMatch(text, /gemma4-e4b:latest:|full:latest:/);
+	assert.doesNotMatch(text, /latest error/);
+});
+
+test("the model panel shows the context line in the fixed frame", () => {
+	const limited = panelModel(standbySource.cachedModels![0], "Ollama");
+	const { built, lines, rows } = modelPanelText(limited);
+	assert.equal(frameHeight(built.snapshot), MODEL_PANEL_ROWS);
+	assert.match(lines, /⚠ engine context 32,768 \(last load\) of 262,144 maximum · raise it: OLLAMA_CONTEXT_LENGTH/);
+	assert.equal(rows["model:qwen3.8-27b:latest:contextWindow"].value, "32,768 (server) · server 32,768");
+	// A model with no limit keeps the usual line.
+	const full = modelPanelText(panelModel(standbySource.cachedModels![2], "Ollama"));
+	assert.equal(frameHeight(full.built.snapshot), MODEL_PANEL_ROWS);
+	assert.doesNotMatch(full.lines, /engine context/);
+});
+
+test("the source panel says that a re-scan starts the engine of a llama-swap member", () => {
+	const source = {
+		name: "desk-ollama",
+		baseUrl: standbySource.baseUrl,
+		serverType: "Ollama",
+		online: false,
+		modelCount: 3,
+		cachedCount: 3,
+		hasApiKey: false,
+		engineNotRunning: true,
+	};
+	const built = buildEndpointSnapshot({ version: "0.0.0", source, models: [] });
+	const text = [...(built.snapshot.summaryLines ?? []), ...(built.snapshot.detailLines ?? [])].join("\n");
+	assert.match(text, /engine not running/);
+	assert.match(text, /the engine does not run: no scan was made · Re-scan source starts it/);
+	assert.doesNotMatch(text, /OFFLINE|⚠/);
+	const rescanOf = (snapshot: typeof built.snapshot) => snapshot.sections.flatMap((section) => section.rows).find((row) => row.key === "source:desk-ollama:rescan");
+	// The engine does not run: the row needs two presses, like a destructive row.
+	assert.equal(rescanNeedsConfirm(source), true);
+	assert.equal(rescanOf(built.snapshot)?.value, 'arm… · start the engine "ollama" · stops the engine that runs');
+	assert.equal(rescanOf(built.snapshot)?.valueStyle, "warning");
+	const armedBuilt = buildEndpointSnapshot({ version: "0.0.0", source, models: [], armed: ["source:desk-ollama:rescan"] });
+	assert.equal(rescanOf(armedBuilt.snapshot)?.value, '⚠ press again · start the engine "ollama" · stops the engine that runs');
+	assert.equal(rescanOf(armedBuilt.snapshot)?.valueStyle, "error");
+	assert.equal(frameHeight(armedBuilt.snapshot), ENDPOINT_PANEL_ROWS);
+	assert.equal(rescanConfirmMessage(source), 'Press enter again to start the engine "ollama" of "desk-ollama" — the engine that runs now stops.');
+	// The engine state is not known: also two presses.
+	assert.equal(rescanNeedsConfirm({ ...source, engineNotRunning: false, engineStateUnknown: true }), true);
+	// The engine runs: one press, and the text says what the scan does.
+	const running = { ...source, online: true, engineNotRunning: false };
+	assert.equal(rescanNeedsConfirm(running), false);
+	assert.equal(rescanOf(buildEndpointSnapshot({ version: "0.0.0", source: running, models: [] }).snapshot)?.value, '↻ starts the engine "ollama" · stops the engine that runs');
+	// A usual source never needs two presses, also when it is offline.
+	assert.equal(rescanNeedsConfirm({ ...source, baseUrl: "http://host:8080" }), false);
+	assert.equal(frameHeight(built.snapshot), frameHeight(buildEndpointSnapshot({ version: "0.0.0", source: { ...source, baseUrl: "http://host:8080", engineNotRunning: false }, models: [] }).snapshot));
+	// A usual source keeps the usual text.
+	const usual = buildEndpointSnapshot({ version: "0.0.0", source: { ...source, baseUrl: "http://host:8080", engineNotRunning: false }, models: [] });
+	const usualRescan = usual.snapshot.sections.flatMap((section) => section.rows).find((row) => row.key === "source:desk-ollama:rescan");
+	assert.equal(usualRescan?.value, "↻ refetch + re-register");
 });

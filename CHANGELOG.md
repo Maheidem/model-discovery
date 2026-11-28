@@ -1,5 +1,73 @@
 # Changelog
 
+## [0.12.0] - 2026-11-28
+
+### Added
+
+- Ollama and LM Studio behind a llama-swap proxy. A source URL can be `<origin>/upstream/<member>`, for example `http://host/upstream/ollama`. `normalizeEndpointUrl`, `upstreamMember`, `fetchRunningMembers` and `backgroundScanBlock` are in `providers.ts`.
+- Server type detection through a proxy. A proxy removes the engine headers. The `/v1/models` body value `owned_by: "organization_owner"` gives LM Studio, and `owned_by: "library"` gives Ollama.
+- LM Studio enrichment from `GET /api/v0/models` and `GET /api/v1/models`: the load state, the loaded context, the maximum context, the model type, image input and the thinking options (`capabilities.reasoning.allowed_options`).
+- Ollama enrichment from `capabilities` of `GET /api/tags` (model type, image input, thinking control) and from `GET /api/ps` (the context of each load). `POST /api/show` runs only for a model card with no `capabilities` list.
+- The no-swap rule. A background scan sends no request to a llama-swap member that does not run. For a source URL with `/upstream/<member>`, the start of pi, `rescan-all`, the open of a source panel and a registration with no catalogue first read `GET <origin>/running`, which starts no engine. A source with another URL gets no `/running` request. The scan runs only when `/running` lists the member as ready. The rule fails closed: a timeout, a network error, HTTP 404, another status or a body that is not a llama-swap answer gives no scan. The source then uses its cached catalogue.
+- The `discover_models` tool never starts a llama-swap engine. For a member URL it reads `/running` first. When the member does not run, or its state is unknown, the tool makes no scan and tells the user to run `/discover source add` or `/discover source rescan <name>`.
+- Two source states: `engine not running` and `engine state unknown`. They show on the home panel, in `/discover status` and in `/discover doctor`. They are states, not errors. The new optional field `lastScanSkipped` of a source stores the state.
+- Two presses for the row "Re-scan source" of a member whose engine does not run, or whose state is not known. The first press sends no request and says which engine starts and that the running engine stops. The typed verb `/discover source rescan <name>` needs no `--yes`.
+- Text that tells the user that a scan starts an engine: the add panel, the source panel, the API-key field, `source add` and `source rescan`. The `/discover` usage text has the rule.
+- A 30 s timeout for a scan that the user starts for one source (`EXPLICIT_SCAN_TIMEOUT_MS`): add, rescan of that source and an API-key check. It applies to every server type, to `/v1/models` and to each native call of that scan. In 0.11.0 a native call had 1 s and `/v1/models` had no timeout. An engine start can take many seconds.
+- The loaded context as the registered window for Ollama and LM Studio. The maximum context of the model is stored as `maxContextWindow` and is never the registered window. A model that is not loaded keeps the value of its last load. A model that was never seen loaded gets the lowest loaded context of the other loaded chat models of the source, but not more than its own maximum. A loaded embedding, speech or helper model does not give this value. A source default context of the user wins over this estimate.
+- A context warning. When the loaded context is lower than the maximum, the model panel and `/discover doctor` show one line with the two values and where to raise the loaded value (`contextLimitWarning` in `model-plan.ts`).
+- No thinking control. When Ollama or LM Studio lists the capabilities of a model and the list has no thinking capability (Ollama: no `thinking`; LM Studio: no `reasoning` key), the model gets the profile with no control (`hasThinkingControl` false). The family file is not used for thinking. No request sends `reasoning_effort`, `chat_template_kwargs` or `preserve_thinking`, also from a stored preset and from the adaptive alias. pi offers the level `off` only. The bundled presets are one preset `default` with the family sampling, and the adaptive alias maps each level to it. The model panel shows `thinking: none · from server`.
+- The accepted top-level `reasoning_effort` values of each engine (`TOP_LEVEL_EFFORTS` in `profiles.ts`): Ollama `none` to `high`, LM Studio `none` to `xhigh`. A higher effort becomes the highest accepted value. Thinking on with no effort sends `medium`.
+- A live harness for the engines. `tests/live/matrix.json` has 17 rows: 7 oMLX rows, 5 Ollama rows and 5 LM Studio rows. `tests/live/engine.mjs` reads `/running`, starts an engine, reads the loaded context and swaps back to llama.cpp. The harness checks that the start of pi starts no engine, that no helper id is registered, and that llama.cpp is the only ready engine member at the end. A run of the 10 engine rows on 2026-11-28 passed 79 of 79 cases.
+- Tests: `tests/engines.test.ts` and the fixtures in `tests/fixtures/engines/` (trimmed answers of Ollama, LM Studio and llama-swap of 2026-11-27 and 2026-11-28), and new offline e2e tests that run a real `pi` against fake engines.
+
+### Changed
+
+- LM Studio hides each model that is not a chat model: an embedding model, a model whose `arch` contains `tts`, a helper file (`arch` `eagle3`, `gemma4-assistant` or `dflash`, `format` `torch_safetensors`), and an id that `/api/v1/models` does not list. The `dflash` rule also works when `/api/v1/models` does not answer.
+- Ollama hides a model whose `capabilities` list has no `completion`.
+- The Ollama sampling filter. For an Ollama source the extension sends only `temperature`, `top_p`, `presence_penalty` and `frequency_penalty`. It does not send `top_k`, `min_p` or a repetition penalty. The preset list of the source panel shows only the fields that go out.
+- A scan with ids but no visible chat model does not replace a cached catalogue that has a visible model (`judgeScan` in `model-plan.ts`). The cached models stay registered, and the source shows `degraded` with the reason. A first add with no visible model saves the source, registers no model and tells the user to rescan.
+- When a native call of a scan fails, each model with the same id keeps the native values of the earlier scan (`restoreEnrichment`). A missing native endpoint (HTTP 404, 405 or 501) is not a failure. `enrichModels` now returns `ok`, `failed` or `none`.
+- A `/v1/models` reasoning flag wins over an engine report with no thinking control.
+- `normalizeEndpointUrl` also removes a trailing `/v1` from the source URL. The scan adds `/v1/models`.
+- Outside the TUI, `runLoader` runs the work directly. Thus `/discover source rescan` and `/discover rescan-all` print their result in print mode.
+- `source add` with no `--name` (command, add panel and `discover_models`) puts the llama-swap member in the generated name, for example `local-10-0-0-3-ollama`. A generated name that a source of another URL uses gets a number (`-2`, `-3`). In 0.11.0 the add merged into, or replaced, that source with its presets, routing, overrides and API key. An add of the same URL again with no name rescans its source, as before.
+- `engines.node` in `package.json` is `>=22.19.0`, the same as pi 1.6.1. The scan code uses `AbortSignal.any`, which Node 18 does not have.
+- Changes of the stored format are additive. The new field `lastScanSkipped` and the new `__md` fields `maxContextWindow` and `contextWindowFrom` are optional.
+
+### Fixed
+
+- Ollama: 0.11.0 registered the maximum context of the model card (`details.context_length`) as the context window. The window is now the context of the load (`/api/ps` `context_length`).
+- A failed native call removed the server values (context, image input, thinking report) from the cached catalogue. The values of the earlier scan now stay. This applies to every server type: oMLX `/v1/models/status`, llama.cpp `/props`, Ollama and LM Studio. It is the one intended change for oMLX and llama.cpp sources. Example: when oMLX `/v1/models/status` answers HTTP 500, 0.11.0 registered the family values, and 0.12.0 registers the server values of the last good scan.
+- `upstreamMember` threw `URIError` for a malformed percent escape in the path (for example `/upstream/%zz`). The add panel then failed to render. It now uses the raw path part.
+- LM Studio lists only its bundled embedding model for 1 to 5 s after its start behind llama-swap. A scan in that time unregistered the source. The cached models now stay registered.
+- Ollama answered HTTP 500 and LM Studio answered HTTP 400 for an effort that the engine does not accept. The extension now sends only an accepted value.
+
+### Known limits
+
+- Inkling 2 Mini has no thinking control on Ollama 0.40.18. Each `reasoning_effort` value other than `none` gives HTTP 400 `does not support thinking`, and `none` has no effect (2026-11-28). The extension offers no thinking level for it there.
+- Inkling 2 Mini has no thinking control on LM Studio 2.83.0. Each value from `none` to `xhigh` gets HTTP 200 with no effect, and `max` gets HTTP 400 (2026-11-28). The extension offers no thinking level for it there.
+- The LM Studio draft file `mtp` stays visible until the user hides it (`/discover model mtp hidden on`). LM Studio reports it as a usual `llm` with the architecture of its main model (2026-11-28).
+- LM Studio lists only its bundled embedding model for 1 to 5 s after a start (seen two times on 2026-11-28). A scan in that time keeps the cached models. A first add in that time registers no model.
+- An Ollama model needs a vision projector (the mmproj file) in its import for image input. Without it, `/api/tags` lists no `vision`, and the extension registers no image input (2026-11-28).
+- The Ollama OpenAI endpoint gets only `temperature`, `top_p`, `presence_penalty` and `frequency_penalty`. The native `/api/chat` is not used.
+- Tested on pi 1.6.1 only.
+- The headless `/discover source rescan <name>` of a member that does not run needs no `--yes`. The user types the verb for that one source, and the usage text and the command text say that the scan starts the engine. The TUI row needs two presses because one key press is easy to do by mistake.
+- The live preflight (`tests/live/run.sh`) checks each source of the matrix and the desktop `/running`, also for a run of the oMLX rows only. An oMLX-only run thus needs the desktop sources in the config and llama.cpp as the only ready engine member.
+- If a server really has no chat model any more, each rescan keeps the cache. To accept the new list, hide each cached chat model and rescan.
+- Open points of the peer reviews of 2026-11-28 that are still true in the code:
+  - `source add` with the name of an existing source and a new URL compares the scan with the cache of the old URL. If the new URL lists no visible model, the add is refused and the new URL is not saved. The warning does not say that the URL did not change.
+  - The open of a source panel and the panel rescan show no warning for a scan with no visible model and no visible model in the cache. The add paths show the warning.
+  - The headless `source rescan` prints two warnings for a kept cache: the reason, and `Scan failed; "<name>" re-registered from its cached catalogue.`
+  - An LM Studio model with `allowed_options: ["on"]` only, and an Ollama model whose `capabilities` list has no `thinking`, get no thinking control. No probe covers an always-on model.
+  - When the `/v1/models` reasoning flag and an engine report with no control disagree, the flag wins, and the model panel does not show the conflict.
+  - An Ollama scan whose `/api/tags` call fails, with no cached catalogue, has no thinking report. The family profile then applies. For Inkling 2 Mini a level other than `off` then sends an effort that Ollama refuses with HTTP 400.
+  - The Ollama Inkling fixture `tests/fixtures/engines/ollama-api-tags-inkling-reported.json` is built from the reported values, not from a raw capture.
+  - No test covers the API-key check of the source panel with a kept cache. The headless path has the same logic and has a test.
+  - The headless test of the kept cache runs the scan paths in one sequence. Thus `lastScanError` is already set before steps 2 to 6, and that check does not prove that each path set it.
+  - The fake LM Studio of the e2e test lists only the embedding model also on `/api/v1/models` in the gap. Nobody saw the real `/api/v1/models` answer in that gap.
+  - The comment of `judgeScan` in `model-plan.ts` says "about 2 s". The measured gap is 1 to 5 s.
+
 ## [0.11.0]
 
 ### Added

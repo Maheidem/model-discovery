@@ -1,0 +1,488 @@
+{
+ "data": [
+  {
+   "id": "text-embedding-nomic-embed-text-v1.5",
+   "object": "model",
+   "type": "embeddings",
+   "publisher": "nomic-ai",
+   "arch": "nomic-bert",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_K_M",
+   "state": "not-loaded",
+   "max_context_length": 2048
+  },
+  {
+   "id": "qwen3-asr-1.7b@q8_0",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "ggml-org",
+   "arch": "qwen3vl",
+   "compatibility_type": "gguf",
+   "quantization": "Q8_0",
+   "state": "not-loaded",
+   "max_context_length": 65536
+  },
+  {
+   "id": "qwen3-asr-1.7b@bf16",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "ggml-org",
+   "arch": "qwen3vl",
+   "compatibility_type": "gguf",
+   "quantization": "BF16",
+   "state": "not-loaded",
+   "max_context_length": 65536
+  },
+  {
+   "id": "text-embedding-58faf90940886df2d62be555c8765d00dac362c5",
+   "object": "model",
+   "type": "embeddings",
+   "publisher": "snapshots",
+   "arch": "gemma-embedding2",
+   "compatibility_type": "gguf",
+   "quantization": "BF16",
+   "state": "not-loaded",
+   "max_context_length": 262144
+  },
+  {
+   "id": "qwen3-tts-12hz-1.7b-customvoice",
+   "object": "model",
+   "type": "llm",
+   "publisher": "Qwen",
+   "arch": "qwen3_tts",
+   "compatibility_type": "gguf",
+   "state": "not-loaded",
+   "max_context_length": 4096
+  },
+  {
+   "id": "speech_tokenizer",
+   "object": "model",
+   "type": "llm",
+   "publisher": "Qwen3-TTS-12Hz-1.7B-CustomVoice",
+   "arch": "qwen3_tts_tokenizer_12hz",
+   "compatibility_type": "gguf",
+   "state": "not-loaded",
+   "max_context_length": 4096
+  },
+  {
+   "id": "qwen3.8-27b",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_K_XL",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "mtp",
+   "object": "model",
+   "type": "llm",
+   "publisher": "Qwen3.8-27B-GGUF",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_0",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "gemma-4-12b-it@q4_k_xl",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "gemma4",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_K_XL",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "gemma-4-12b-it@?",
+   "object": "model",
+   "type": "llm",
+   "publisher": "unsloth",
+   "arch": "gemma4-assistant",
+   "compatibility_type": "gguf",
+   "state": "not-loaded",
+   "max_context_length": 262144
+  },
+  {
+   "id": "gemma-4-e2b-it@q4_k_xl",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "gemma4",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_K_XL",
+   "state": "not-loaded",
+   "max_context_length": 131072,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "gemma-4-e2b-it@?",
+   "object": "model",
+   "type": "llm",
+   "publisher": "unsloth",
+   "arch": "gemma4-assistant",
+   "compatibility_type": "gguf",
+   "state": "not-loaded",
+   "max_context_length": 131072
+  },
+  {
+   "id": "gemma-4-e4b-it@q4_k_xl",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "gemma4",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_K_XL",
+   "state": "not-loaded",
+   "max_context_length": 131072,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "gemma-4-e4b-it@?",
+   "object": "model",
+   "type": "llm",
+   "publisher": "unsloth",
+   "arch": "gemma4-assistant",
+   "compatibility_type": "gguf",
+   "state": "not-loaded",
+   "max_context_length": 131072
+  },
+  {
+   "id": "gemma-4-31b-it@q4_k_xl",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "gemma4",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_K_XL",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "gemma-4-31b-it@?",
+   "object": "model",
+   "type": "llm",
+   "publisher": "unsloth",
+   "arch": "gemma4-assistant",
+   "compatibility_type": "gguf",
+   "state": "not-loaded",
+   "max_context_length": 131072
+  },
+  {
+   "id": "gemma-4-26b-a4b-it@q4_k_xl",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "gemma4",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_K_XL",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "gemma-4-26b-a4b-it@?",
+   "object": "model",
+   "type": "llm",
+   "publisher": "unsloth",
+   "arch": "gemma4-assistant",
+   "compatibility_type": "gguf",
+   "state": "not-loaded",
+   "max_context_length": 131072
+  },
+  {
+   "id": "qwen3.5-9b-mtp@q6_k",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q6_K",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.5-9b-mtp@q8_0",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q8_0",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.5-9b-mtp@q4_k_xl",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_K_XL",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.5-4b-mtp@q6_k",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q6_K",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.5-4b-mtp@q8_0",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q8_0",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.5-4b-mtp@q4_k_xl",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_K_XL",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.5-2b-mtp@q6_k",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q6_K",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.5-2b-mtp@q8_0",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q8_0",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.5-2b-mtp@q4_k_xl",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_K_XL",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.5-0.8b-mtp@q6_k",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q6_K",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.5-0.8b-mtp@q8_0",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q8_0",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.5-0.8b-mtp@q4_k_xl",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_K_XL",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.6-35b-a3b-mtp",
+   "object": "model",
+   "type": "vlm",
+   "publisher": "unsloth",
+   "arch": "qwen35moe",
+   "compatibility_type": "gguf",
+   "quantization": "Q4_K_XL",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "text-embedding-f4602530db1d980e16da9d7d3a70294cf5c190be",
+   "object": "model",
+   "type": "embeddings",
+   "publisher": "snapshots",
+   "arch": "qwen3",
+   "compatibility_type": "gguf",
+   "quantization": "Q8_0",
+   "state": "not-loaded",
+   "max_context_length": 40960,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "text-embedding-370f27d7550e0def9b39c1f16d3fbaa13aa67728",
+   "object": "model",
+   "type": "embeddings",
+   "publisher": "snapshots",
+   "arch": "qwen3",
+   "compatibility_type": "gguf",
+   "quantization": "Q8_0",
+   "state": "not-loaded",
+   "max_context_length": 32768,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "zenith1232-qwen36-eagle3-drafter-v4",
+   "object": "model",
+   "type": "llm",
+   "publisher": "eagle3-src",
+   "arch": "llama",
+   "compatibility_type": "gguf",
+   "quantization": "bf16",
+   "state": "not-loaded",
+   "max_context_length": 4096
+  },
+  {
+   "id": "qwen3.5-9b-eagle3-sharegpt",
+   "object": "model",
+   "type": "llm",
+   "publisher": "eagle3-gguf",
+   "arch": "eagle3",
+   "compatibility_type": "gguf",
+   "quantization": "BF16",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "qwen3.6-27b-prism-eagle3",
+   "object": "model",
+   "type": "llm",
+   "publisher": "eagle3-gguf",
+   "arch": "eagle3",
+   "compatibility_type": "gguf",
+   "quantization": "BF16",
+   "state": "not-loaded",
+   "max_context_length": 262144,
+   "capabilities": [
+    "tool_use"
+   ]
+  },
+  {
+   "id": "compressed",
+   "object": "model",
+   "type": "llm",
+   "publisher": "Ex0bit-Qwen3.6-27B-PRISM-EAGLE3",
+   "arch": "llama",
+   "compatibility_type": "gguf",
+   "quantization": "bf16",
+   "state": "not-loaded",
+   "max_context_length": 262144
+  },
+  {
+   "id": "blr2-qwen3.5-9b-eagle3-sharegpt",
+   "object": "model",
+   "type": "llm",
+   "publisher": "eagle3-src",
+   "arch": "llama",
+   "compatibility_type": "gguf",
+   "quantization": "bf16",
+   "state": "not-loaded",
+   "max_context_length": 262144
+  }
+ ],
+ "object": "list"
+}

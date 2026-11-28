@@ -9,6 +9,9 @@ import {
 	getModelProfiles,
 	getStorageDiagnostic,
 	loadProviders,
+	recordSkippedScan,
+	recordFailedScan,
+	recordSuccessfulScan,
 	saveModelProfile,
 	saveProviders,
 	type DiscoveredProvider,
@@ -65,4 +68,62 @@ test("a save keeps a stored preset that fails validation, and the doctor data li
 	assert.equal(invalid[0].slug, "future");
 	deleteModelProfile(provider, "m", "good");
 	assert.deepEqual(provider.modelProfiles?.m.map((profile) => profile.slug), ["future", "new"]);
+});
+
+test("a scan whose native calls failed keeps the earlier server values of each model", { concurrency: false }, () => {
+	const provider: DiscoveredProvider = {
+		name: "ollama",
+		baseUrl: "http://localhost:11434",
+		serverType: "Ollama",
+		cachedModels: [
+			{ id: "kept:latest", __md: { contextWindow: 32768, contextWindowFrom: "loaded", maxContextWindow: 262144, loaded: true, vision: false } },
+			{ id: "gone:latest", __md: { maxContextWindow: 8192 } },
+		],
+	};
+	saveProviders([provider]);
+	recordSuccessfulScan(provider, [{ id: "kept:latest" }, { id: "new:latest" }], "Ollama", true, "failed");
+	const expected = [
+		// The earlier load state is not copied. The context is now the value of the last load.
+		{ id: "kept:latest", __md: { contextWindow: 32768, contextWindowFrom: "last-seen", maxContextWindow: 262144, vision: false } },
+		{ id: "new:latest" },
+	];
+	assert.deepEqual(provider.cachedModels, expected);
+	assert.deepEqual(loadProviders()[0]?.cachedModels, expected);
+
+	// With the result "ok" or "none" the new catalogue replaces the cache as it is.
+	recordSuccessfulScan(provider, [{ id: "kept:latest" }], "Ollama", false, "ok");
+	assert.deepEqual(provider.cachedModels, [{ id: "kept:latest" }]);
+	recordSuccessfulScan(provider, [{ id: "kept:latest", __md: { maxContextWindow: 1 } }], "Ollama", false);
+	recordSuccessfulScan(provider, [{ id: "kept:latest" }], "Ollama", false, "none");
+	assert.deepEqual(provider.cachedModels, [{ id: "kept:latest" }]);
+	saveProviders([]);
+});
+
+test("engine not running is a stored state that a scan result removes", { concurrency: false }, () => {
+	const provider: DiscoveredProvider = {
+		name: "member",
+		baseUrl: "http://localhost:8080/upstream/ollama",
+		cachedModels: [{ id: "m" }],
+		lastScanned: 5,
+		lastScanAttempt: 6,
+		lastScanError: "old error",
+	};
+	saveProviders([provider]);
+	recordSkippedScan(provider, "engine-not-running");
+	const stored = loadProviders()[0];
+	assert.equal(stored?.lastScanSkipped, "engine-not-running");
+	// It is not an error, and the cache and the scan times do not change.
+	assert.equal(stored?.lastScanError, undefined);
+	assert.deepEqual([stored?.lastScanned, stored?.lastScanAttempt, stored?.cachedModels], [5, 6, [{ id: "m" }]]);
+
+	recordFailedScan(provider, new Error("refused"));
+	assert.equal(loadProviders()[0]?.lastScanSkipped, undefined);
+	recordSkippedScan(provider, "engine-not-running");
+	recordSuccessfulScan(provider, [{ id: "m" }], "Ollama");
+	assert.equal(loadProviders()[0]?.lastScanSkipped, undefined);
+	// llama-swap did not say which member runs: a different state, also not an error.
+	recordSkippedScan(provider, "engine-state-unknown");
+	assert.equal(loadProviders()[0]?.lastScanSkipped, "engine-state-unknown");
+	assert.equal(loadProviders()[0]?.lastScanError, undefined);
+	saveProviders([]);
 });

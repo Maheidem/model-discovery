@@ -5,8 +5,11 @@ exposes its API, what metadata it reports, and where the plugin's current detect
 has gaps. Researched 2026-08-28 from official docs, upstream READMEs, and (for oMLX /
 mlx-lm / MTPLX) the server source code.
 
-> **Not for the npm tarball** — this directory is excluded via `.npmignore`. It lives in the
-> git repo so future plugin-tuning sessions have the reference co-located with the code.
+> **Not in the npm package.** `package.json` `files` does not list this directory. It is in
+> the git repo, next to the code.
+>
+> The Ollama and LM Studio pages were written again on 2026-11-27 from the answers of live
+> servers. The other pages have the research of 2026-08-28.
 
 ## Providers covered
 
@@ -14,8 +17,8 @@ mlx-lm / MTPLX) the server source code.
 | --- | --- | --- | --- |
 | llama.cpp (`llama-server`) | 8080 | [llama-cpp.md](llama-cpp.md) | ✅ detected + `/props` enrichment |
 | vLLM | 8000 | [vllm.md](vllm.md) | ✅ detected, metadata gap |
-| Ollama | 11434 | [ollama.md](ollama.md) | ✅ detected + `/api/tags` enrichment, sampling gap |
-| LM Studio | 1234 | [lm-studio.md](lm-studio.md) | ✅ detected, metadata gap |
+| Ollama | 11434 | [ollama.md](ollama.md) | ✅ detected (also through a proxy) + `/api/tags`, `/api/ps`, `/api/show` enrichment; OpenAI sampling fields only |
+| LM Studio | 1234 | [lm-studio.md](lm-studio.md) | ✅ detected (also through a proxy) + `/api/v0/models`, `/api/v1/models` enrichment |
 | oMLX | 8000 | [omlx.md](omlx.md) | ✅ best-supported (own server + status enrichment) |
 | MTPLX | 8000 | [mtplx.md](mtplx.md) | ✅ detected via `capability` field (0.7.0) |
 | SGLang | 30000 | [sglang.md](sglang.md) | ✅ detected, thinking gap |
@@ -29,20 +32,28 @@ mlx-lm / MTPLX) the server source code.
 2. **Detect server type** (`detectServerType`):
    - `Server` header containing `llama-cpp`/`llama.cpp`, `ollama`, `vllm`, `sglang`,
      `lm-studio`/`lmstudio`, `omlx`; `X-Powered-By: omlx`
-   - `owned_by` fallbacks: `omlx`, `vllm`, `llamacpp`
+   - `owned_by` fallbacks: `omlx`, `vllm`, `llamacpp`, `organization_owner` (LM Studio), `library` (Ollama)
    - **`capability` field on `/v1/models` entries → MTPLX** (0.7.0)
    - model ids containing `:` → Ollama
    - else `OpenAI-compatible`
-3. **Native-endpoint enrichment** (`enrichModels`, 0.7.0) — one best-effort pass, fills
-   only what `/v1/models` omitted, never fails the scan (1s timeout per endpoint):
+3. **Native-endpoint enrichment** (`enrichModels`) — one best-effort pass, fills
+   only what `/v1/models` omitted, never fails the scan (1 s timeout for each call; 30 s for a
+   scan that the user starts for one source). The result is `ok`, `failed` or `none`. After
+   `failed`, each model with the same id keeps the native values of the earlier scan:
    - llama.cpp `GET /props` → runtime `n_ctx` + `modalities.vision`
    - oMLX `GET /v1/models/status` → effective `max_context_window`, `max_tokens`,
      `loaded`, `thinking_default` (matched by physical id *and* user alias)
-   - Ollama `GET /api/tags` + `GET /api/ps` → default `context_length`, loaded set
+   - Ollama `GET /api/ps` → loaded set and the context of each load; `GET /api/tags` →
+     maximum context, `capabilities` (model type, image input, thinking); `POST /api/show`
+     only for a card with no `capabilities`
+   - LM Studio `GET /api/v0/models` + `GET /api/v1/models` → load state, loaded context,
+     maximum context, model type, image input, thinking options
 4. **Extract per-model config** (first value found wins):
    - context window: `context_length` → `context_window` → `max_model_len` →
      `max_context_len` → `max_context_length` → `status.args --ctx-size` →
-     `status.preset ctx-size` → `meta.n_ctx` → source default → 128000
+     `status.preset ctx-size` → `meta.n_ctx` → enrichment → source default → family file → 128000.
+     For Ollama and LM Studio the enrichment value is the context of the load, never the
+     maximum of the model
    - max output: `max_tokens` → `max_output_tokens` → `max_completion_tokens` →
      `status.args --n-predict` → source default → 16384
    - reasoning: `capabilities` incl. `reasoning` → `reasoning` field →
@@ -56,7 +67,12 @@ mlx-lm / MTPLX) the server source code.
    - oMLX: `thinkingFormat: "qwen-chat-template"`, `supportsReasoningEffort: true`
 6. **Profiles** (0.6.0): named thinking/sampling bundles; wire key for repetition penalty
    is chosen by server type (`repeat_penalty` for llama.cpp/LM Studio,
-   `repetition_penalty` for oMLX/vLLM/SGLang, best-effort for Ollama/generic).
+   `repetition_penalty` for oMLX/vLLM/SGLang and generic servers). Ollama gets no `top_k`,
+   no `min_p` and no repetition penalty.
+7. **llama-swap members**: for a source URL with `/upstream/<member>`, a background scan
+   first reads `GET {origin}/running`. The scan runs only when `/running` lists the member as
+   ready. A timeout, a network error, HTTP 404, another status or a body that is not a
+   llama-swap answer means no scan (fail closed).
 
 ## Done in 0.7.0 (native-endpoint enrichment)
 
@@ -64,21 +80,30 @@ mlx-lm / MTPLX) the server source code.
 | --- | --- | --- |
 | 1 | llama.cpp | `/props` probed: real runtime `n_ctx` (no more 128000 fallback on single-model servers) + authoritative `modalities.vision` VLM flag |
 | 3 | oMLX | `/v1/models/status` probed: effective per-model context + max tokens, `[loaded]` flag, `thinking_default` → reasoning detection (alias-aware matching) |
-| 4 | Ollama | `/api/tags` + `/api/ps` probed: default context from model cards + `[loaded]` flag |
+| 4 | Ollama | `/api/tags` + `/api/ps` probed: `[loaded]` flag. (0.7.0 registered the maximum context of the model card as the window. That was a defect. The window is now the context of the load.) |
 | 6 | MTPLX | Detected via the `capability` field on `/v1/models` entries (still generic if a build omits it on chat entries) |
 
-All enrichment is silent best-effort (404/connection refusal/timeout leaves the
-catalogue untouched) and is covered by `tests/enrichment.test.ts` (local HTTP fixtures).
+## Done in 0.12.0 (Ollama and LM Studio, also behind llama-swap)
+
+| # | Provider | What changed |
+| --- | --- | --- |
+| 4 | Ollama | The window is the context of the load (`/api/ps`). `capabilities` of `/api/tags` give the model type, image input and the thinking control. The OpenAI sampling fields only. |
+| 5 | LM Studio | `/api/v0/models` and `/api/v1/models` give the load state, the loaded context, the maximum context, the model type, image input and the thinking options. Helper files are hidden. |
+| 11 | llama-swap | A background scan of `/upstream/<member>` runs only when `GET /running` lists the member as ready. |
+
+All enrichment is silent best-effort. A missing endpoint (HTTP 404, 405 or 501) adds no
+data. A failed call (a timeout, a connection error, another status) keeps the native values
+of the earlier scan for each model with the same id. `tests/enrichment.test.ts` and
+`tests/engines.test.ts` cover it with local HTTP fixtures.
 
 ## Remaining gaps (next tuning candidates, ranked)
 
 | # | Provider | Gap | What's available but unused |
 | --- | --- | --- | --- |
 | 2 | vLLM | `/v1/models` has no context info → 128000 fallback | server was started with `--max-model-len`; some builds expose `/get_model_info` (verify at runtime); top-level `reasoning_effort` + `--reasoning-parser` thinking could be detected/advertised |
-| 5 | LM Studio | `/v1/models` has no context info → 128000 fallback | native REST API (`/api/v0/...`) lists loaded models with context; chat completions explicitly accept `top_k` + `repeat_penalty` |
 | 7 | mlx-lm | No detection signal, zero metadata | needs a **manual server-type field** in the TUI (would also help Jan/LocalAI/KoboldCpp/TGI) |
 | 8 | SGLang | thinking via `chat_template_kwargs` + `--reasoning-parser` not advertised | map `reasoning_content` support per parser like oMLX's Qwen special-case (TUI toggle) |
-| 9 | Ollama | OpenAI layer still blocks `top_k`/`min_p`/repeat penalty (documented) | **native `/api/chat`** accepts all of them in `options` — a backend migration, not a config flip |
+| 9 | Ollama | The OpenAI layer maps only `temperature`, `top_p`, `presence_penalty`, `frequency_penalty` | **native `/api/chat`** accepts all sampling values in `options` — a backend migration, not a config flip |
 | 10 | llama.cpp | multi-model router: `GET /models` (unloaded models, per-model `status.args`) not probed | the shapes are already parsed when a router forwards them through `/v1/models` |
 
 ## Conventions used in the per-provider docs
@@ -89,6 +114,3 @@ catalogue untouched) and is covered by `tests/enrichment.test.ts` (local HTTP fi
 - **Inference** — supported request fields for chat completions, with the plugin-relevant
   subset called out (sampling, thinking, vision, tools)
 - **Gaps** — concrete, verifiable tuning work items
-
-Raw research material (full upstream READMEs, API docs) is in
-`.planning/providers-research/` in this repo's working tree.

@@ -8,6 +8,7 @@ import {
 	buildFamilyPresets,
 	controlSlug,
 	detectModelKind,
+	hasThinkingControl,
 	familyCapabilities,
 	familySampling,
 	levelKwargs,
@@ -66,6 +67,18 @@ const MODELS: [string, ModelKind, string | undefined][] = [
 	["Qwen3-Reranker", "reranker", undefined],
 	["MarkItDown", "chat", undefined],
 	["clef-flash", "chat", undefined],
+	// Engine ids (Ollama and LM Studio on the desktop)
+	["qwen3.5-9b:latest", "chat", "qwen3.5"],
+	["qwen3.6-35b:latest", "chat", "qwen3.6"],
+	["qwen3.5-9b-mtp@q6_k", "chat", "qwen3.5"],
+	["qwen3.6-35b-a3b-mtp", "chat", "qwen3.6"],
+	["inkling-2-mini:latest", "chat", "inkling2-mini"],
+	["inkling-2-mini", "chat", "inkling2-mini"],
+	// LM Studio key of 2026-11-28: the publisher and a slash before the name.
+	["ggml-org/inkling-2-mini", "chat", "inkling2-mini"],
+	["gemma4-e4b:latest", "chat", "gemma4"],
+	["gemma-4-e4b-it@q4_k_xl", "chat", "gemma4"],
+	["qwen3.8-27b:latest", "chat", "qwen3.8"],
 	// Other names
 	["Inkling-2-Small", "chat", "inkling2-small"],
 	["Inkling", "chat", "inkling"],
@@ -281,10 +294,23 @@ test("the server report without a family", () => {
 	]);
 });
 
-test("a server report with no control gives no profile, also with a family", () => {
+test("a server report with no control: no profile, or the no-control profile for an engine that lists capabilities; the family is never used", () => {
 	const report = { thinkingDefault: null, preserveThinkingDefault: null, reasoningEfforts: null };
 	assert.equal(resolveThinkingProfile(report, undefined), undefined);
 	assert.equal(resolveThinkingProfile(report, family("qwen3.8")), undefined);
+	const noControl = { toggle: false, efforts: [], preserveThinking: false, defaultOn: true, source: "server" };
+	const options = { engineListsCapabilities: true };
+	assert.deepEqual(resolveThinkingProfile(report, undefined, options), noControl);
+	// The family has efforts and a switch. The server report wins: no control.
+	assert.deepEqual(resolveThinkingProfile(report, family("qwen3.8"), options), noControl);
+	assert.deepEqual(resolveThinkingProfile(report, family("inkling2-mini"), options), noControl);
+	// The default state comes from the family when the report has none.
+	assert.equal(resolveThinkingProfile(report, family("qwen3.5-small"), options)?.defaultOn, false);
+	assert.equal(hasThinkingControl(noControl), false);
+	// A report with a control is not changed by the option.
+	assert.equal(resolveThinkingProfile({ ...report, thinkingDefault: true }, undefined, options)?.toggle, true);
+	// No report: the option has no effect, and the family decides.
+	assert.equal(resolveThinkingProfile(undefined, family("inkling2-mini"), options)?.source, "family");
 });
 
 test("the chat template makes the profile when the server has no status fields", () => {
@@ -496,6 +522,36 @@ test("buildFamilyPresets: Inkling has no toggle and one sampling set", () => {
 	assert.deepEqual(presets[0].sampling, inkling.sampling.on);
 	assert.equal(levelSlugs.off, "thinking-none");
 	assert.equal(levelSlugs.xhigh, "thinking-max");
+});
+
+test("no thinking control: every level has no value, pi offers off only, and the one preset is 'default'", () => {
+	const none: ThinkingProfile = { toggle: false, efforts: [], preserveThinking: false, defaultOn: true, source: "server" };
+	const map = mapLevels(none);
+	assert.deepEqual(map.offered, ["off"]);
+	assert.deepEqual(map.thinkingLevelMap, {});
+	for (const control of Object.values(map.controls)) assert.deepEqual(control, {});
+	assert.equal(controlSlug({}), "default");
+	assert.deepEqual(levelKwargs({}, none), {});
+
+	const inkling = family("inkling2-mini");
+	const built = buildFamilyPresets(inkling, none, "ggml-org/inkling-2-mini");
+	assert.deepEqual(built.presets, [{ slug: "default", sampling: { temperature: 1 }, exposeAsModel: false }]);
+	assert.deepEqual(Object.values(built.levelSlugs), Array(7).fill("default"));
+	assert.deepEqual(built.routing, { enabled: true, aliasSlug: "adaptive", levels: built.levelSlugs });
+
+	// The sampling of the default state: off for a family with defaultOn false. Each extra preset keeps its sampling only.
+	const qwen36 = family("qwen3.6");
+	const off = buildFamilyPresets(qwen36, { ...none, defaultOn: false }, "qwen3.6-35b");
+	assert.deepEqual(off.presets.map((p) => [p.slug, p.sampling, p.chatTemplateKwargs]), [
+		["default", qwen36.sampling.off, undefined],
+		["thinking-general", qwen36.extraPresets?.[0].sampling, undefined],
+	]);
+	assert.deepEqual(buildFamilyPresets(qwen36, none, "qwen3.6-35b").presets[0].sampling, qwen36.sampling.on);
+
+	// No family, or no sampling on the side of the default state: no preset.
+	assert.deepEqual(buildFamilyPresets(undefined, none, "unknown").presets, []);
+	const offOnly: ModelFamily = { ...inkling, sampling: { off: { temperature: 0.5 } } };
+	assert.deepEqual(buildFamilyPresets(offOnly, none, "inkling-2-mini").presets, []);
 });
 
 test("buildFamilyPresets: no family gives presets with no sampling", () => {

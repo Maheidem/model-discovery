@@ -5,6 +5,7 @@ import {
 	analyzeThinkingProfileRoutes,
 	buildLevelParams,
 	buildProfileSamplingParams,
+	describeProfileSampling,
 	expandAdaptiveProfileRouters,
 	expandModelProfiles,
 	migrateLegacyProfileRouting,
@@ -12,6 +13,10 @@ import {
 	filterChatTemplateKwargs,
 	LEGACY_THINKING_LEVEL_MAP,
 	repetitionPenaltyKeyForServer,
+	THINKING_LEVELS,
+	TOP_LEVEL_EFFORTS,
+	TOP_LEVEL_THINKING_ON,
+	topLevelEffort,
 	validateChatTemplateKwargs,
 	validateModelProfile,
 	validateProfileSampling,
@@ -367,6 +372,57 @@ test("aliases follow the thinking plan of the model", () => {
 	assert.deepEqual(router?.samplingParamsByThinkingLevel?.off, { top_k: 64, chat_template_kwargs: { enable_thinking: false } });
 });
 
+test("no thinking control: a stored fixed preset and a stored routing send no thinking field", () => {
+	const none: ThinkingControls = { toggle: false, efforts: [], preserveThinking: false };
+	const plan: ModelThinkingPlan = {
+		controls: none,
+		thinkingLevelMap: {},
+		levelParams: Object.fromEntries(THINKING_LEVELS.map((level) => [level, {}])) as ModelThinkingPlan["levelParams"],
+	};
+	const base = {
+		...baseModel,
+		id: "inkling-2-mini:latest",
+		name: "inkling-2-mini:latest",
+		reasoning: false,
+		compat: { thinkingFormat: "chat-template", chatTemplateKwargs: {}, supportsReasoningEffort: false },
+		samplingParamsByThinkingLevel: Object.fromEntries(THINKING_LEVELS.map((level) => [level, { temperature: 1 }])),
+	};
+	// Presets from an older version: each value is one that Ollama refuses with HTTP 400 for this model.
+	const profiles: ModelProfile[] = [
+		{ slug: "thinking-high", chatTemplateKwargs: { reasoning_effort: "high", preserve_thinking: true }, sampling: { temperature: 1 } },
+		{ slug: "instruct", chatTemplateKwargs: { enable_thinking: false }, sampling: { temperature: 0.7 } },
+		{ slug: "thinking-xhigh", chatTemplateKwargs: { reasoning_effort: "xhigh" } },
+	];
+	for (const thinkingTransport of ["top-level", "chat-template"] as const) {
+		const options = { plans: new Map([[base.id, plan]]), thinkingTransport, serverType: "Ollama" };
+		const fixed = expandModelProfiles([base], { [base.id]: profiles }, options);
+		const high = fixed.models.find((model) => model.id === "inkling-2-mini:latest@thinking-high");
+		assert.deepEqual(high?.samplingParams, { model: base.id, temperature: 1 }, thinkingTransport);
+		assert.equal(high?.reasoning, false);
+		assert.equal(high?.thinkingLevelMap, undefined);
+		assert.equal(fixed.models.find((model) => model.id === "inkling-2-mini:latest@instruct")?.samplingParams?.reasoning_effort, undefined);
+
+		const routing: ModelProfileRouting = {
+			enabled: true,
+			aliasSlug: "adaptive",
+			levels: { off: "instruct", minimal: "thinking-high", low: "thinking-high", medium: "thinking-high", high: "thinking-high", xhigh: "thinking-xhigh", max: "thinking-xhigh" },
+		};
+		const adaptive = expandAdaptiveProfileRouters(fixed.models, { [base.id]: profiles }, { [base.id]: routing }, options);
+		const router = adaptive.models.find((model) => model.id === "inkling-2-mini:latest@adaptive");
+		assert.equal(router?.reasoning, false);
+		assert.equal(router?.thinkingLevelMap, undefined);
+		for (const level of THINKING_LEVELS) {
+			const params: Record<string, unknown> = router?.samplingParamsByThinkingLevel?.[level] ?? {};
+			assert.equal("reasoning_effort" in params || "chat_template_kwargs" in params, false, `${thinkingTransport} ${level}`);
+		}
+		assert.deepEqual(router?.samplingParamsByThinkingLevel?.high, { temperature: 1 });
+		assert.deepEqual(router?.samplingParamsByThinkingLevel?.off, { temperature: 0.7 });
+	}
+	assert.deepEqual(filterChatTemplateKwargs({ enable_thinking: true, reasoning_effort: "high", preserve_thinking: true }, none), {});
+	// A model with a control keeps preserve_thinking.
+	assert.deepEqual(filterChatTemplateKwargs({ preserve_thinking: true }, { ...none, toggle: true }), { preserve_thinking: true });
+});
+
 test("maps repetition penalty by backend", () => {
 	const sampling = { repetitionPenalty: 1.1 };
 	assert.equal(repetitionPenaltyKeyForServer("oMLX"), "repetition_penalty");
@@ -386,6 +442,83 @@ test("maps repetition penalty by backend", () => {
 		{ repetitionPenaltyKey: repetitionPenaltyKeyForServer("llama.cpp") },
 	).models[1];
 	assert.deepEqual(llamaAlias.samplingParams, { model: baseModel.id, repeat_penalty: 1.1 });
+});
+
+test("top-level thinking: a value outside the accepted set of the engine is not sent as it is", () => {
+	assert.deepEqual(TOP_LEVEL_EFFORTS.Ollama, ["none", "minimal", "low", "medium", "high"]);
+	assert.deepEqual(TOP_LEVEL_EFFORTS["LM Studio"], ["none", "minimal", "low", "medium", "high", "xhigh"]);
+	const sent = (serverType: string | undefined) =>
+		["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((effort) => topLevelEffort(effort, serverType));
+	// Ollama answers HTTP 500 for xhigh and max. LM Studio answers HTTP 400 for max.
+	assert.deepEqual(sent("Ollama"), ["none", "minimal", "low", "medium", "high", "high", "high"]);
+	assert.deepEqual(sent("LM Studio"), ["none", "minimal", "low", "medium", "high", "xhigh", "xhigh"]);
+	// An engine with no table gets the value with no change.
+	assert.deepEqual(sent(undefined), ["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+	// An unknown name is not sent to an engine with a table.
+	assert.equal(topLevelEffort("extreme", "Ollama"), undefined);
+
+	const top = (kwargs: ModelProfile["chatTemplateKwargs"], serverType: string) =>
+		buildLevelParams({ chatTemplateKwargs: kwargs }, undefined, { thinkingTransport: "top-level", serverType });
+	assert.deepEqual(top({ enable_thinking: true, reasoning_effort: "max" }, "Ollama"), { reasoning_effort: "high" });
+	assert.deepEqual(top({ enable_thinking: true, reasoning_effort: "max" }, "LM Studio"), { reasoning_effort: "xhigh" });
+	// "On" with no effort sends the explicit on value. Before, it sent nothing.
+	assert.equal(TOP_LEVEL_THINKING_ON, "medium");
+	assert.deepEqual(top({ enable_thinking: true }, "Ollama"), { reasoning_effort: "medium" });
+	assert.deepEqual(top({ enable_thinking: true }, "LM Studio"), { reasoning_effort: "medium" });
+	// "Off" is "none", also when the preset has an effort.
+	assert.deepEqual(top({ enable_thinking: false }, "Ollama"), { reasoning_effort: "none" });
+	assert.deepEqual(top({ enable_thinking: false, reasoning_effort: "high" }, "LM Studio"), { reasoning_effort: "none" });
+	// A preset with no thinking value sends no thinking field.
+	assert.deepEqual(top({ preserve_thinking: true }, "Ollama"), {});
+	assert.deepEqual(top(undefined, "Ollama"), {});
+});
+
+test("Ollama gets only the sampling fields of its OpenAI endpoint", () => {
+	const sampling = {
+		temperature: 0.7,
+		topP: 0.8,
+		topK: 20,
+		minP: 0,
+		repetitionPenalty: 1.05,
+		presencePenalty: 1.5,
+		frequencyPenalty: 0.1,
+	};
+	assert.deepEqual(buildProfileSamplingParams(sampling, "repetition_penalty", "Ollama"), {
+		temperature: 0.7,
+		top_p: 0.8,
+		presence_penalty: 1.5,
+		frequency_penalty: 0.1,
+	});
+	// The other engines get all fields.
+	assert.deepEqual(Object.keys(buildProfileSamplingParams(sampling, "repeat_penalty", "LM Studio")).sort(), [
+		"frequency_penalty",
+		"min_p",
+		"presence_penalty",
+		"repeat_penalty",
+		"temperature",
+		"top_k",
+		"top_p",
+	]);
+	assert.equal(Object.keys(buildProfileSamplingParams(sampling, "repetition_penalty")).length, 7);
+
+	// The preset list of a panel shows the fields that go out, with the same filter.
+	assert.equal(
+		describeProfileSampling(sampling, "repetition_penalty", "Ollama"),
+		"temperature 0.7 · top_p 0.8 · presence_penalty 1.5 · frequency_penalty 0.1",
+	);
+	assert.match(describeProfileSampling(sampling, "repeat_penalty", "LM Studio"), /top_k 20 · min_p 0 · repeat_penalty 1\.05/);
+
+	// A fixed alias and an adaptive alias of an Ollama source use the same filter.
+	const preset: ModelProfile = { slug: "fast", chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "xhigh" }, sampling };
+	const alias = expandModelProfiles([baseModel], { [baseModel.id]: [preset] }, { thinkingTransport: "top-level", serverType: "Ollama" }).models[1];
+	assert.deepEqual(alias.samplingParams, {
+		model: baseModel.id,
+		temperature: 0.7,
+		top_p: 0.8,
+		presence_penalty: 1.5,
+		frequency_penalty: 0.1,
+		reasoning_effort: "high",
+	});
 });
 
 test("retains configured zero values while omitting unspecified sampling keys", () => {

@@ -66,6 +66,10 @@ export const DISCOVER_USAGE = [
 	"/discover routing set <source> <modelId> <level> <slug>",
 	"/discover routing conventional <source> <modelId>      map the presets to the levels by kind",
 	"/discover routing remove <source> <modelId> [--yes]",
+	"",
+	"llama-swap engines (a source URL with /upstream/<engine>)",
+	"source add, source rescan and source auth start that engine and stop the engine that runs.",
+	"The start of pi, rescan-all and the open of a source panel do not start it.",
 ].join("\n");
 
 const URL_SHORTHAND = /^(?:https?:\/\/|localhost(?::|\/|$)|\[[0-9a-f:]+\]:\d+|(?:\d{1,3}\.){3}\d{1,3}(?::|\/|$)|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:\/|$)|[^\s/:]+:\d+)/i;

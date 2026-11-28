@@ -1,0 +1,33 @@
+{
+ "thinking": {
+  "values": [
+   false,
+   true
+  ],
+  "default": true
+ },
+ "renderer": "gemma4-small",
+ "parser": "gemma4",
+ "template_source": "renderer_parser",
+ "details": {
+  "parent_model": "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+  "format": "gguf",
+  "family": "gemma4",
+  "families": [
+   "gemma4"
+  ],
+  "parameter_size": "7.5B",
+  "quantization_level": "Q4_0",
+  "runner": "llamacpp"
+ },
+ "model_info": {
+  "gemma4.context_length": 131072,
+  "general.architecture": "gemma4"
+ },
+ "capabilities": [
+  "completion",
+  "tools",
+  "thinking"
+ ],
+ "modified_at": "2026-11-27T15:29:30.095223423-03:00"
+}

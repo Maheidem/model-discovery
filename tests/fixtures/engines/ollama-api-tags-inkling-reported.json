@@ -1,0 +1,6 @@
+{
+  "_note": "Built by hand on 2026-11-28, not a raw capture. The shape is the shape of the 2026-11-27 entries. The values are the values that the probe of 2026-11-28 reported for inkling-2-mini:latest (Ollama 0.40.18): capabilities, family, quantization_level, parameter_size and context_length. No /api/tags field 'thinking'. Replace it with a raw capture of /api/tags.",
+  "models": [
+    {"name":"inkling-2-mini:latest","model":"inkling-2-mini:latest","modified_at":"2026-11-28T09:28:00.000000000-03:00","size":29178892122,"digest":"0000000000000000000000000000000000000000000000000000000000000000","details":{"parent_model":"","format":"gguf","family":"inkling2_loop","families":["inkling2_loop"],"parameter_size":"26.1B","quantization_level":"Q8_0","context_length":1048576,"runner":"llamacpp"},"capabilities":["tools","completion","vision"]}
+  ]
+}

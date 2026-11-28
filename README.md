@@ -16,7 +16,7 @@ pi install git:github.com/Maheidem/model-discovery
 
 - **Auto-detect server type** from headers and model data (incl. MTPLX's `capability` field)
 - **Read server-reported configuration** — context window, max tokens, reasoning, and vision, with per-model overrides on top
-- **Native-endpoint enrichment** — llama.cpp `/props`, oMLX `/v1/models/status`, and Ollama `/api/tags` + `/api/ps` fill in what the OpenAI layer omits (real context windows, load state, VLM flags, thinking controls), silently best-effort
+- **Native-endpoint enrichment** — llama.cpp `/props`, oMLX `/v1/models/status`, Ollama `/api/tags` + `/api/ps`, and LM Studio `/api/v0/models` + `/api/v1/models` fill in what the OpenAI layer omits (real context windows, load state, VLM flags, thinking controls), silently best-effort
 - **Auto-detect vision-capable models (VLMs)** — from architecture metadata, llama.cpp `--mmproj` args, oMLX `model_type` or capabilities, then the family file
 - **Thinking profile of each model** — the server report or the family file says which thinking values a model accepts. The extension sends only those values
 - **Model families** — nine bundled families give the recommended thinking values and sampling values. The family data gets updates with no new package version
@@ -160,7 +160,7 @@ The extension decides each model field in this order. The first value that exist
 | --- | --- |
 | Context window | your setting → server report → source default → family file → `128000` |
 | Max output tokens | your setting → server report → source default → `16384` |
-| Reasoning | your setting → server thinking report → server reasoning field → family file → off |
+| Reasoning | your setting → server thinking report with a control → server reasoning field → server report with no control (off) → family file → off |
 | Image input | your setting → server report (yes or no) → family file → no |
 | Thinking controls | server status report → chat template text → family file |
 
@@ -183,16 +183,21 @@ Some server types have native endpoints with more data. The probe reads them one
 
 - **llama.cpp** — `GET /props`: the runtime context window (`default_generation_settings.n_ctx`), the image input flag (`modalities.vision`) and the chat template text (`chat_template`)
 - **oMLX** — `GET /v1/models/status`: the context window, the max output tokens, the load state, the model type (`model_type`) and the thinking report (`thinking_default`, `preserve_thinking_default`, `reasoning_efforts`)
-- **Ollama** — `GET /api/tags` + `GET /api/ps`: the default context length of the model card and the loaded models
+- **Ollama** — `GET /api/ps`: the loaded models and the context of each load (the registered window). `GET /api/tags`: the maximum context, the model type, image input and the thinking control (`capabilities`). `POST /api/show` is called only for a model whose card has no `capabilities` list.
+- **LM Studio** — `GET /api/v0/models` and `GET /api/v1/models`: the load state, the loaded context (the registered window), the maximum context, the model type, image input and the thinking options. A server with no such endpoint gives no native data, and that is not an error.
+
+For Ollama and LM Studio the registered window is the context of the load, not the maximum of the model. A model that is not loaded keeps the value of its last load. A model that was never seen loaded gets the value of another loaded model of the same source, but not more than its own maximum. With none of these, the usual order applies (source default, family, `128000`). When the loaded context is lower than the maximum, `/discover doctor` and the model panel show one line with the two values and where to raise the loaded value.
 
 The llama.cpp `/props` answer is for one model. The extension applies it when the catalogue has one model, or when a model id is equal to `model_alias` or to the file name of `model_path`. A router answer (`role: "router"`) applies to no model.
 
-A native endpoint that is missing or fails changes nothing. The cached catalogue keeps the last known-good enrichment for offline use.
+A native endpoint that is missing changes nothing. When a native call fails, each model with the same id keeps the native values of the earlier scan. The cached catalogue keeps the last known-good enrichment for offline use.
 
 ### Capabilities
 
 - Image input from the server has three states: yes, no and unknown. A server "no" wins over the family file. The family file decides only when the server says nothing.
 - oMLX reports image input through `model_type`: `vlm` is yes and `llm` is no.
+- Ollama lists `vision` only for a model that was imported with its vision projector (the mmproj file). Without it, the model has no image input (2026-11-28).
+- LM Studio helper files (draft models, assistant files, source checkpoints) are hidden. The draft file `mtp` looks like a chat model and stays visible. Hide it with `/discover model mtp hidden on`.
 - The **Vision** and **Reasoning** rows and the `vision` and `reasoning` verbs accept `on`, `off` and `auto`. `auto` deletes your setting.
 - A model that is not a chat model is hidden by default. Its kind is embedding, speech-to-text, text-to-speech, reranker or other. Pi does not register a hidden model.
 - The server model type decides the kind. With no server value, the model name decides (for example `embed`, `rerank`, `asr`, `tts`).
@@ -229,11 +234,21 @@ The thinking profile of a model is the set of thinking controls that its chat te
 
 The profile comes from the first source that has it:
 
-1. The oMLX status report: `thinking_default`, `preserve_thinking_default` and `reasoning_efforts`.
+1. The server report: the oMLX status (`thinking_default`, `preserve_thinking_default` and `reasoning_efforts`), the Ollama `capabilities` of `/api/tags`, or the LM Studio `capabilities` of `/api/v1/models`.
 2. The text of the chat template from llama.cpp `/props.chat_template`.
 3. The family file.
 
 The extension sends only the values that the model accepts. It does not send an effort name that the template does not know.
+
+No thinking control. Ollama and LM Studio list the capabilities of each model. When that list has no thinking capability (Ollama: no `thinking`; LM Studio: no `reasoning` key), the model has no thinking control:
+
+- The family file is not used for thinking. The server report wins.
+- No request sends `reasoning_effort`, `chat_template_kwargs` or `preserve_thinking`, also from a stored preset and from the adaptive alias.
+- The base model sends the family sampling of the default state at each level. The model panel shows `thinking: none · from server` and `Reasoning off (server)`.
+- pi offers the level `off` only. The bundled presets are one preset `default`, and the adaptive alias maps each level to it.
+- Example: Inkling 2 Mini on Ollama 0.40.18 answers HTTP 400 to each effort except `none` (2026-11-28).
+
+An oMLX status with no switch and no effort does not give this result. Such a model has no thinking profile.
 
 ### Level map
 
@@ -244,6 +259,7 @@ Pi has seven thinking levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`
 | Switch and efforts | `enable_thinking: false` | The effort with the same name if the model accepts it. If not, the nearest accepted effort. A tie goes to the higher effort. | all seven |
 | Efforts, no switch | the lowest accepted effort | the same rule | all seven |
 | Switch only | `enable_thinking: false` | `enable_thinking: true` | `off` and `high` |
+| No thinking control (Ollama, LM Studio) | no thinking field | no thinking field | `off` |
 
 `enable_thinking` is always sent when the template has the switch. `preserve_thinking: true` is sent only when the template reads it and the family permits it.
 
@@ -421,7 +437,8 @@ The extension translates these backend-neutral storage names to top-level reques
 
 - `repeat_penalty` for llama.cpp and LM Studio
 - `repetition_penalty` for oMLX, vLLM, and SGLang
-- `repetition_penalty` as a best-effort fallback for Ollama and unknown OpenAI-compatible servers
+- `repetition_penalty` as a best-effort fallback for unknown OpenAI-compatible servers
+- no field for Ollama (see "Servers")
 
 A sampling value of a preset is sent as it is. A sampling key that the preset does not have is not sent, so the server default applies. A thinking value is sent only when the model accepts it.
 
@@ -433,9 +450,27 @@ A sampling value of a preset is sent as it is. A sampling key that the preset do
 
 oMLX, llama.cpp, vLLM, SGLang and other OpenAI-compatible servers get the thinking values in `chat_template_kwargs`.
 
-Ollama and LM Studio get a top-level `reasoning_effort` and no `chat_template_kwargs`. Thinking off is `reasoning_effort: "none"`. This path is not tested on a live Ollama server or a live LM Studio server.
+Ollama and LM Studio get a top-level `reasoning_effort` and no `chat_template_kwargs`.
 
-Sampling support depends on the server. The OpenAI-compatible chat endpoint of Ollama does not have `top_k`, `min_p` or a repetition-penalty field, and can ignore those keys. Do not set a control that the server does not support.
+- Thinking off is `reasoning_effort: "none"`.
+- Thinking on with no effort is `reasoning_effort: "medium"`.
+- An effort is sent only when the engine accepts it. Ollama accepts `none`, `minimal`, `low`, `medium` and `high`. LM Studio accepts these values and `xhigh`. A higher effort becomes the highest accepted value of the engine.
+- These values were tested on a live Ollama server and a live LM Studio server on 2026-11-27. Ollama answered HTTP 500 for `xhigh` and `max`. LM Studio answered HTTP 400 for `max`.
+
+Sampling support depends on the server. The OpenAI-compatible chat endpoint of Ollama maps only `temperature`, `top_p`, `presence_penalty` and `frequency_penalty`. For an Ollama source the extension does not send `top_k`, `min_p` or a repetition penalty. In the test of 2026-11-27 Ollama answered HTTP 200 for a request with those fields. That shows only that Ollama accepts them, not that it uses them. Do not set a control that the server does not support.
+
+### llama-swap engines
+
+A llama-swap server gives each engine at `/upstream/<engine>`, for example `http://host/upstream/ollama`. A request to that path starts the engine and stops the engine that runs. For a source with such a URL:
+
+- The start of Pi, `/discover rescan-all` and the open of the source panel first read `GET /running` of the llama-swap server. That call starts no engine.
+- If the engine does not run, the extension does not scan the source. It registers the source from its cached catalogue. The state is "engine not running". It is not an error.
+- If `/running` does not answer, or gives an answer that is not a llama-swap answer (for example HTTP 404 from a proxy, or HTTP 500), the extension does not scan the source. The state is "engine state unknown". The source uses its cached catalogue.
+- A change that registers the source again with no cached catalogue (a rename, a defaults change, a cleared key) follows the same rule. It starts no engine.
+- The `discover_models` tool of the model never starts an engine. For a member that does not run, or whose state is unknown, it makes no scan and tells the user to run `/discover source add`.
+- `source add` with no `--name` puts the engine in the generated name, for example `local-10-0-0-3-ollama`. A generated name that a source of another URL uses gets a number (`-2`).
+- `source add`, `source rescan <name>` and an API-key check always scan. They start the engine, and the panel text and the command text say so. These scans wait 30 seconds for each answer.
+- In the source panel, the row **Re-scan source** needs two presses when the engine does not run or its state is unknown. The first press sends no request and shows `Press enter again to start the engine "<engine>" of "<source>" — the engine that runs now stops.` The typed command `/discover source rescan <name>` needs no `--yes`.
 
 If Pi has an `enabledModels` scope, press **Tab** in `/model` to switch from scoped models to all models, or add the profile alias to `enabledModels`.
 
@@ -531,11 +566,12 @@ node --experimental-strip-types scripts/bisect-grammar.ts http://HOST MODEL FILT
 
 ## Offline resilience
 
-Every successful live scan atomically persists the raw model catalogue as the source's last known-good cache. Saved sources are scanned independently and concurrently at startup. If one source is offline, times out, rejects its credentials, or returns a malformed response:
+Every successful live scan atomically persists the raw model catalogue as the source's last known-good cache. Saved sources are scanned independently and concurrently at startup (a llama-swap engine that does not run is not scanned, see "llama-swap engines"). If one source is offline, times out, rejects its credentials, or returns a malformed response:
 
 - its cached base models, fixed aliases, and adaptive aliases remain registered;
 - its overrides, presets, and routing remain editable through `/discover`;
 - a failed or empty response never replaces the last known-good cache;
+- a response with ids but no visible model (no chat model, after your hidden settings) does not replace a cache that has a visible model. The cached models stay registered and the source shows `degraded` with the reason. LM Studio behind llama-swap lists only its embedding model for 1 to 5 s after it is ready (seen two times on 2026-11-28). A first add with no visible model saves the source, registers no model and tells you to rescan. If the server really has no chat model any more, a rescan keeps the cache each time. To accept the new list, hide each cached chat model (`/discover model <id> hidden on`) and rescan;
 - the TUI shows the latest failure and time of the last successful scan; and
 - other healthy sources continue loading normally.
 
@@ -557,7 +593,7 @@ If this JSON is corrupt, startup falls back to an empty source list and preserve
 
 ## Requirements
 
-- Pi coding agent **1.6.0 or newer**. The extension uses `samplingParamsByThinkingLevel`, which Pi merges into each request.
+- Pi coding agent **1.6.0 or newer**. The extension uses `samplingParamsByThinkingLevel`, which Pi merges into each request. Version 0.12.0 was tested on Pi 1.6.1 only.
 - TUI mode for interactive enrollment, masked credentials, and profile editing
 - Network access to an OpenAI-compatible model server for live discovery (cached status/configuration remains available offline)
 

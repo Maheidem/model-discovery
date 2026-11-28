@@ -45,7 +45,11 @@ import type { PanelRow, PanelSection, PanelShortcut, PanelSnapshot, PanelValueSt
 /** Fixed frame height for the home dashboard (rows, including both borders). */
 export const HOME_PANEL_ROWS = 23;
 
-export type HomeAvailability = "ready" | "degraded" | "unavailable" | "unscanned";
+/**
+ * `standby` = the engine of the source does not run; the cached catalogue is in use.
+ * `unknown` = llama-swap did not say which engine runs; no scan was made.
+ */
+export type HomeAvailability = "ready" | "degraded" | "unavailable" | "unscanned" | "standby" | "unknown";
 
 /** One configured provider, already flattened by the host from storage. */
 export interface HomeSourceInput {
@@ -71,7 +75,9 @@ export interface HomeSnapshotInput {
 }
 
 /** Glyph + word pairs: status is never colour-alone (UX-STANDARD §2). */
-const AVAILABILITY: Record<HomeAvailability, { glyph: string; style: PanelValueStyle }> = {
+const AVAILABILITY: Record<HomeAvailability, { glyph: string; style: PanelValueStyle; label?: string }> = {
+	standby: { glyph: "◌", style: "muted", label: "engine not running" },
+	unknown: { glyph: "?", style: "warning", label: "engine state unknown" },
 	ready: { glyph: "✓", style: "success" },
 	degraded: { glyph: "⚠", style: "warning" },
 	unavailable: { glyph: "✗", style: "error" },
@@ -126,7 +132,7 @@ export function sourceRow(source: HomeSourceInput): PanelRow {
 	return {
 		key: `source:${source.name}`,
 		label: source.name,
-		value: `${status.glyph} ${source.availability} · ${source.serverType} · ${models} ›`,
+		value: `${status.glyph} ${status.label ?? source.availability} · ${source.serverType} · ${models} ›`,
 		valueStyle: status.style,
 		kind: "action",
 	};
@@ -186,6 +192,8 @@ export function buildHomeSnapshot(input: HomeSnapshotInput): PanelSnapshot {
 	const degraded = input.sources.filter((s) => s.availability === "degraded").length;
 	const unavailable = input.sources.filter((s) => s.availability === "unavailable").length;
 	const unscanned = input.sources.filter((s) => s.availability === "unscanned").length;
+	const standby = input.sources.filter((s) => s.availability === "standby").length;
+	const unknown = input.sources.filter((s) => s.availability === "unknown").length;
 	const models = input.sources.reduce((total, s) => total + s.modelCount, 0);
 
 	const summaryLines = [
@@ -217,7 +225,7 @@ export function buildHomeSnapshot(input: HomeSnapshotInput): PanelSnapshot {
 		summaryLines,
 		sections,
 		detailLines: [],
-		idleMessage: `${ready} ready · ${degraded} cached · ${unavailable} unavailable · ${unscanned} not scanned`,
+		idleMessage: `${ready} ready · ${degraded} cached · ${unavailable} unavailable · ${unscanned} not scanned${standby ? ` · ${standby} engine not running` : ""}${unknown ? ` · ${unknown} engine state unknown` : ""}`,
 		shortcuts: HOME_SHORTCUTS.map((shortcut) => ({ ...shortcut })),
 	};
 

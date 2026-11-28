@@ -3,6 +3,7 @@ import { readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { BorderedLoader, initTheme } from "@earendil-works/pi-coding-agent";
 import extension from "../extensions/index.ts";
 import { saveProviders, STORAGE_PATH, type DiscoveredProvider } from "../extensions/storage.ts";
 import { CONFIG_PATH } from "../extensions/config.ts";
@@ -443,6 +444,40 @@ test("preset defaults copies the recommended presets and needs --yes to replace 
 	});
 });
 
+test("no thinking control (Ollama Inkling): preset defaults copies 1 preset, and no alias sends a thinking value", { concurrency: false }, async () => {
+	const INKLING = "inkling-2-mini:latest";
+	const report = { hasThinkingReport: true, thinkingDefault: null, preserveThinkingDefault: null, reasoningEfforts: null, vision: true };
+	const provider = offlineSource({
+		serverType: "Ollama",
+		cachedModels: [
+			{ id: INKLING, owned_by: "library", __md: report },
+			{ id: "plain-chat:latest", owned_by: "library", __md: report },
+		],
+	});
+	await withSource(provider, async (h, run) => {
+		type Registered = { id: string; reasoning: boolean; thinkingLevelMap?: unknown; compat?: Record<string, unknown>; samplingParamsByThinkingLevel?: Record<string, Record<string, unknown>> };
+		const model = (id: string) => (h.registered.get("cached-source") as Registered[] | undefined)?.find((entry) => entry.id === id);
+		assert.equal(model(INKLING)?.reasoning, false);
+		assert.equal(model(INKLING)?.thinkingLevelMap, undefined);
+		assert.equal(model(INKLING)?.compat?.supportsReasoningEffort, false);
+		assert.deepEqual(model(INKLING)?.samplingParamsByThinkingLevel?.high, { temperature: 1 });
+
+		assert.match(await run(`preset defaults cached-source ${INKLING}`), /Copied 1 recommended preset\(s\) of Inkling 2 Mini to "inkling-2-mini:latest"\. The alias "inkling-2-mini:latest@adaptive" is on\./);
+		assert.deepEqual(stored().modelProfiles?.[INKLING], [{ slug: "default", sampling: { temperature: 1 }, exposeAsModel: false }]);
+		assert.deepEqual(Object.values(stored().modelProfileRouting?.[INKLING].levels ?? {}), Array(7).fill("default"));
+		const adaptive = model(`${INKLING}@adaptive`);
+		assert.equal(adaptive?.reasoning, false);
+		assert.equal(adaptive?.thinkingLevelMap, undefined);
+		for (const params of Object.values(adaptive?.samplingParamsByThinkingLevel ?? {})) assert.deepEqual(params, { temperature: 1 });
+
+		// The editor refuses each thinking value for this model.
+		assert.match(await run(`preset set cached-source ${INKLING} default reasoning_effort high`), /does not read reasoning_effort/);
+		assert.match(await run(`preset set cached-source ${INKLING} default enable_thinking true`), /no enable_thinking switch/);
+		// No family: no preset to copy.
+		assert.match(await run("preset defaults cached-source plain-chat:latest"), /has no recommended presets \(no thinking control on this engine and no family sampling\)/);
+	});
+});
+
 test("routing conventional uses the preset kinds of the model", { concurrency: false }, async () => {
 	// Gemma 4 has a switch and no effort: the kinds are "off" and "on".
 	const provider = offlineSource({
@@ -473,4 +508,639 @@ test("doctor shows the family data in use", async () => {
 	assert.ok(command);
 	const doctor = await captureConsole(async () => { await command.handler("doctor", context("print")); });
 	assert.match(doctor, /Model family data\n\s+Family data layer: bundled\n\s+Revision: \d+/);
+});
+
+// ---------------------------------------------------------------------------
+// A llama-swap member: no engine start at the start of pi
+// ---------------------------------------------------------------------------
+
+/**
+ * A fake llama-swap server. `/running` names the member that runs (`null` = HTTP 404,
+ * as a server that is not llama-swap; `500` = HTTP 500, the state is not known). Each member
+ * is an Ollama-style server at `/upstream/<member>`. `requests` has each request path.
+ */
+async function fakeLlamaSwap(running: string[] | null | 500) {
+	const requests: string[] = [];
+	const json = (response: import("node:http").ServerResponse, value: unknown) => {
+		response.writeHead(200, { "content-type": "application/json" });
+		response.end(JSON.stringify(value));
+	};
+	const server = createServer((request, response) => {
+		const path = request.url ?? "";
+		requests.push(path);
+		if (path === "/running" && running === 500) {
+			response.writeHead(500);
+			response.end("error");
+			return;
+		}
+		if (path === "/running" && Array.isArray(running)) return json(response, { running: running.map((model) => ({ model, state: "ready" })) });
+		// `/plain/...` is a usual server (not a llama-swap member) on the same port.
+		const member = path.match(/^\/(?:upstream\/[^/]+|plain)(\/.*)$/)?.[1];
+		if (member === "/v1/models") return json(response, { data: [{ id: "live:latest", owned_by: "library" }] });
+		if (member === "/api/tags") return json(response, { models: [{ name: "live:latest", capabilities: ["completion"], details: { context_length: 8192 } }] });
+		if (member === "/api/ps") return json(response, { models: [{ name: "live:latest", context_length: 4096 }] });
+		response.writeHead(404);
+		response.end();
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const address = server.address();
+	assert.ok(address && typeof address !== "string");
+	return {
+		url: `http://127.0.0.1:${address.port}`,
+		requests,
+		close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+	};
+}
+
+/** Start the extension with one saved source, and give a function that runs one command in print mode. */
+async function startWith(provider: DiscoveredProvider) {
+	saveProviders([provider]);
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...values: unknown[]) => { errors.push(values.join(" ")); };
+	const h = harness();
+	try {
+		await extension(h.api);
+	} finally {
+		console.error = originalError;
+	}
+	const command = h.commands.get("discover");
+	assert.ok(command);
+	// The result is the console text and the notifications of one command.
+	const run = async (args: string) => {
+		const notifications: string[] = [];
+		const text = await captureConsole(async () => { await command.handler(args, context("print", [], notifications)); });
+		return [text, ...notifications].filter(Boolean).join("\n");
+	};
+	return { h, run, errors };
+}
+
+test("a llama-swap member that does not run is not scanned at the start or by rescan-all", { concurrency: false }, async () => {
+	const swap = await fakeLlamaSwap(["llamacpp"]);
+	try {
+		const { h, run, errors } = await startWith({
+			name: "desk-ollama",
+			baseUrl: `${swap.url}/upstream/ollama`,
+			serverType: "Ollama",
+			cachedModels: [{ id: "cached:latest", owned_by: "library" }],
+			lastScanned: 1,
+			profileSchemaVersion: 2,
+		});
+		// The start asked llama-swap which member runs. It sent no request to the member.
+		assert.deepEqual(swap.requests, ["/running"]);
+		// The source is registered from its cached catalogue, with no error text.
+		assert.deepEqual(h.registered.get("desk-ollama")?.map((model) => model.id), ["cached:latest"]);
+		assert.deepEqual(errors, []);
+		assert.equal(stored().lastScanSkipped, "engine-not-running");
+		assert.equal(stored().lastScanError, undefined);
+		assert.equal(stored().lastScanned, 1);
+		assert.match(await run("status"), /desk-ollama: engine not running · Ollama · 1 model/);
+		assert.match(await run("doctor"), /engine not running: the cached catalogue is in use/);
+
+		// rescan-all does not start the engine.
+		const all = await run("rescan-all");
+		assert.match(all, /Re-scan complete: 0 live, 1 not scanned \(engine not running; \/discover source rescan <name> starts it\)/);
+		assert.deepEqual(swap.requests, ["/running", "/running"]);
+		assert.equal(stored().cachedModels?.[0]?.id, "cached:latest");
+
+		// A rescan of this one source is an explicit action: it scans, and the text says that the engine starts.
+		const one = await run("source rescan desk-ollama");
+		assert.match(one, /This scan starts the llama-swap engine "ollama" and stops the engine that runs now\./);
+		assert.match(one, /Re-scanned "desk-ollama" \(Ollama\): 1 model\(s\) live\./);
+		assert.deepEqual(swap.requests.slice(2).sort(), ["/upstream/ollama/api/ps", "/upstream/ollama/api/tags", "/upstream/ollama/v1/models"]);
+		assert.equal(stored().lastScanSkipped, undefined);
+		assert.equal(stored().cachedModels?.[0]?.id, "live:latest");
+		assert.deepEqual(h.registered.get("desk-ollama")?.map((model) => [model.id, model.contextWindow]), [["live:latest", 4096]]);
+	} finally {
+		await swap.close();
+		saveProviders([]);
+	}
+});
+
+test("a llama-swap member that runs is scanned as before", { concurrency: false }, async () => {
+	for (const running of [["ollama"]]) {
+		const swap = await fakeLlamaSwap(running);
+		try {
+			const { h } = await startWith({ name: "desk-ollama", baseUrl: `${swap.url}/upstream/ollama`, profileSchemaVersion: 2 });
+			assert.equal(swap.requests[0], "/running");
+			assert.ok(swap.requests.includes("/upstream/ollama/v1/models"), `scan with running=${JSON.stringify(running)}`);
+			assert.deepEqual(h.registered.get("desk-ollama")?.map((model) => model.id), ["live:latest"]);
+			assert.equal(stored().lastScanSkipped, undefined);
+			assert.equal(stored().serverType, "Ollama");
+		} finally {
+			await swap.close();
+			saveProviders([]);
+		}
+	}
+});
+
+test("source add in print mode says that it starts the engine, and removes a /v1 suffix", { concurrency: false }, async () => {
+	const swap = await fakeLlamaSwap(["llamacpp"]);
+	try {
+		saveProviders([]);
+		const h = harness();
+		await extension(h.api);
+		const command = h.commands.get("discover");
+		assert.ok(command);
+		const added = await captureConsole(async () => {
+			await command.handler(`source add ${swap.url}/upstream/ollama/v1 --name desk-ollama`, context("print"));
+		});
+		assert.match(added, /This scan starts the llama-swap engine "ollama"/);
+		assert.match(added, /Registered source "desk-ollama" \(Ollama\): 1 base model\(s\)/);
+		assert.equal(stored().baseUrl, `${swap.url}/upstream/ollama`);
+		// The add is an explicit action. It does not ask /running first.
+		assert.deepEqual(swap.requests.sort(), ["/upstream/ollama/api/ps", "/upstream/ollama/api/tags", "/upstream/ollama/v1/models"]);
+	} finally {
+		await swap.close();
+		saveProviders([]);
+	}
+});
+
+test("llama-swap does not say which member runs: no scan at the start or by rescan-all, and the state is unknown", { concurrency: false }, async () => {
+	const swap = await fakeLlamaSwap(500);
+	try {
+		const { h, run, errors } = await startWith({
+			name: "desk-ollama",
+			baseUrl: `${swap.url}/upstream/ollama`,
+			serverType: "Ollama",
+			cachedModels: [{ id: "cached:latest", owned_by: "library" }],
+			lastScanned: 1,
+			profileSchemaVersion: 2,
+		});
+		// HTTP 500 from /running is not a reason to scan. The member gets no request.
+		assert.deepEqual(swap.requests, ["/running"]);
+		assert.deepEqual(h.registered.get("desk-ollama")?.map((model) => model.id), ["cached:latest"]);
+		assert.deepEqual(errors, []);
+		assert.equal(stored().lastScanSkipped, "engine-state-unknown");
+		assert.equal(stored().lastScanError, undefined);
+		assert.match(await run("status"), /desk-ollama: engine state unknown · Ollama · 1 model/);
+		assert.match(await run("doctor"), /engine state unknown: llama-swap did not answer \/running, so no scan was made/);
+		assert.match(await run("rescan-all"), /Re-scan complete: 0 live, 1 not scanned \(engine state unknown: llama-swap did not answer \/running\)/);
+		assert.deepEqual([...new Set(swap.requests)], ["/running"]);
+
+		// The explicit rescan of the one source still scans.
+		assert.match(await run("source rescan desk-ollama"), /Re-scanned "desk-ollama" \(Ollama\): 1 model\(s\) live\./);
+		assert.ok(swap.requests.includes("/upstream/ollama/v1/models"));
+		assert.equal(stored().lastScanSkipped, undefined);
+	} finally {
+		await swap.close();
+		saveProviders([]);
+	}
+});
+
+test("a member URL whose /running is not a llama-swap answer is not scanned at the start (fail closed)", { concurrency: false }, async () => {
+	// For example a proxy that forwards only /upstream/* to llama-swap: /running gives HTTP 404.
+	const swap = await fakeLlamaSwap(null);
+	try {
+		const { h } = await startWith({
+			name: "desk-ollama",
+			baseUrl: `${swap.url}/upstream/ollama`,
+			serverType: "Ollama",
+			cachedModels: [{ id: "cached:latest", owned_by: "library" }],
+			lastScanned: 1,
+			profileSchemaVersion: 2,
+		});
+		assert.deepEqual(swap.requests, ["/running"]);
+		assert.deepEqual(h.registered.get("desk-ollama")?.map((model) => model.id), ["cached:latest"]);
+		assert.equal(stored().lastScanSkipped, "engine-state-unknown");
+	} finally {
+		await swap.close();
+		saveProviders([]);
+	}
+});
+
+test("source add with no name: two members of one llama-swap get two sources, and a used name gets a number", { concurrency: false }, async () => {
+	const swap = await fakeLlamaSwap(["llamacpp"]);
+	try {
+		const port = new URL(swap.url).port;
+		const hostName = `local-127-0-0-1-${port}`;
+		// A source of a different URL has the generated name of the plain URL. It has a preset.
+		const other: DiscoveredProvider = {
+			name: hostName,
+			baseUrl: "http://127.0.0.1:1",
+			serverType: "oMLX",
+			cachedModels: [{ id: QWEN, owned_by: "omlx", context_window: 262144, max_tokens: 32768 }],
+			modelProfiles: { [QWEN]: [{ slug: "deep", sampling: { temperature: 0.6 } }] },
+			lastScanned: 1,
+			profileSchemaVersion: 2,
+		};
+		const { run } = await startWith(other);
+		assert.match(await run(`source add ${swap.url}/upstream/ollama`), new RegExp(`Registered source "${hostName}-ollama"`));
+		assert.match(await run(`source add ${swap.url}/upstream/lmstudio`), new RegExp(`Registered source "${hostName}-lmstudio"`));
+		assert.match(await run(`source add ${swap.url}/plain`), new RegExp(`Registered source "${hostName}-2"`));
+		// The same URL again rescans its own source. It makes no third source.
+		assert.match(await run(`source add ${swap.url}/plain`), new RegExp(`Registered source "${hostName}-2"`));
+		const all = JSON.parse(readFileSync(STORAGE_PATH, "utf8")) as DiscoveredProvider[];
+		assert.deepEqual(
+			all.map((source) => [source.name, source.baseUrl]).sort(),
+			[
+				[hostName, "http://127.0.0.1:1"],
+				[`${hostName}-2`, `${swap.url}/plain`],
+				[`${hostName}-lmstudio`, `${swap.url}/upstream/lmstudio`],
+				[`${hostName}-ollama`, `${swap.url}/upstream/ollama`],
+			].sort(),
+		);
+		// The source of the other URL did not change.
+		assert.deepEqual(all.find((source) => source.name === hostName)?.modelProfiles, other.modelProfiles);
+	} finally {
+		await swap.close();
+		saveProviders([]);
+	}
+});
+
+test("discover_models never starts a llama-swap engine: a member that does not run gets no request", { concurrency: false }, async () => {
+	for (const running of [["llamacpp"], 500] as const) {
+		const swap = await fakeLlamaSwap(running === 500 ? 500 : [...running]);
+		try {
+			saveProviders([]);
+			const h = harness();
+			await extension(h.api);
+			const result = await h.tools[0]!.execute("tool-call", { url: `${swap.url}/upstream/ollama/v1` });
+			assert.match(result.content[0]?.text ?? "", /No scan was made: .*A scan starts that engine and stops the engine that runs now\./);
+			assert.match(result.content[0]?.text ?? "", new RegExp(`/discover source add ${swap.url}/upstream/ollama`));
+			assert.equal(result.isError, undefined);
+			assert.deepEqual(swap.requests, ["/running"], `running=${JSON.stringify(running)}`);
+			assert.deepEqual(JSON.parse(readFileSync(STORAGE_PATH, "utf8")), []);
+		} finally {
+			await swap.close();
+			saveProviders([]);
+		}
+	}
+	// A member that runs is scanned and registered.
+	const swap = await fakeLlamaSwap(["ollama"]);
+	try {
+		saveProviders([]);
+		const h = harness();
+		await extension(h.api);
+		const result = await h.tools[0]!.execute("tool-call", { url: `${swap.url}/upstream/ollama`, providerName: "desk-ollama" });
+		assert.equal(result.details.providerName, "desk-ollama");
+		assert.equal(result.details.serverType, "Ollama");
+		assert.equal(swap.requests[0], "/running");
+		assert.ok(swap.requests.includes("/upstream/ollama/v1/models"));
+	} finally {
+		await swap.close();
+		saveProviders([]);
+	}
+});
+
+test("a member source with no cached catalogue: a rename or a defaults change sends no request to the member", { concurrency: false }, async () => {
+	for (const running of [["llamacpp"], 500] as const) {
+		const swap = await fakeLlamaSwap(running === 500 ? 500 : [...running]);
+		try {
+			const { h, run, errors } = await startWith({ name: "desk-ollama", baseUrl: `${swap.url}/upstream/ollama`, profileSchemaVersion: 2 });
+			// With no cache the source is not registered, and one line says why.
+			assert.equal(h.registered.has("desk-ollama"), false);
+			assert.match(errors.join("\n"), /desk-ollama: No scan was made: .* There is no cached catalogue\./);
+
+			const defaults = await run("source defaults desk-ollama ctx 4096");
+			assert.match(defaults, /Fallback defaults saved\. No scan was made/);
+			assert.equal(stored().defaultContextWindow, 4096);
+
+			const renamed = await run("source rename desk-ollama desk-renamed");
+			assert.match(renamed, /Renamed "desk-ollama" to "desk-renamed"\./);
+			assert.equal(stored().name, "desk-renamed");
+
+			// A model setting registers the source again. There is no catalogue, so this is refused before any scan.
+			await run("model some-model ctx 1000 --source desk-renamed");
+
+			assert.deepEqual([...new Set(swap.requests)], ["/running"], `running=${JSON.stringify(running)}`);
+			assert.equal(h.registered.size, 0);
+		} finally {
+			await swap.close();
+			saveProviders([]);
+		}
+	}
+});
+
+/**
+ * A TUI context that drives each source panel with one function of `panelSteps`.
+ * A loader (a scan) runs to its end. The function gets the panel, a key press and the rendered text.
+ */
+function scriptedTui(
+	panelSteps: Array<(press: (key: string) => string) => void>,
+	notifications: string[],
+): ExtensionCommandContext & { stepsLeft(): number } {
+	// The loader of pi reads the global theme.
+	initTheme("dark");
+	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text, bg: (_color: string, text: string) => text };
+	const keybindings = { matches: () => false, getKeys: () => [] };
+	const base = context("tui", [], notifications);
+	base.ui.custom = (async (factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: unknown) => void) => unknown) => {
+		let finish!: (result: unknown) => void;
+		const result = new Promise<unknown>((resolve) => { finish = resolve; });
+		const component = factory({ requestRender: () => {} }, theme, keybindings, finish) as {
+			handleInput(data: string): void;
+			render(width: number): string[];
+		};
+		if (component instanceof BorderedLoader) {
+			const value = await result;
+			component.dispose();
+			return value;
+		}
+		const step = panelSteps.shift();
+		assert.ok(step, "no step for this panel");
+		step((key) => {
+			component.handleInput(key);
+			return component.render(200).join("\n");
+		});
+		return await result;
+	}) as ExtensionCommandContext["ui"]["custom"];
+	return Object.assign(base, { stepsLeft: () => panelSteps.length });
+}
+
+test("TUI: Re-scan source of a member whose engine does not run needs a second press", { concurrency: false }, async () => {
+	for (const running of [["llamacpp"], 500] as const) {
+		const swap = await fakeLlamaSwap(running === 500 ? 500 : [...running]);
+		try {
+			const { h } = await startWith({
+				name: "desk-ollama",
+				baseUrl: `${swap.url}/upstream/ollama`,
+				serverType: "Ollama",
+				cachedModels: [{ id: "cached:latest", owned_by: "library" }],
+				lastScanned: 1,
+				profileSchemaVersion: 2,
+			});
+			const notifications: string[] = [];
+			const memberRequests = () => swap.requests.filter((path) => path !== "/running");
+			const ctx = scriptedTui([
+				(press) => {
+					// The open of the panel asked /running only.
+					assert.deepEqual(memberRequests(), []);
+					const first = press("r");
+					assert.match(first, /Press enter again to start the engine "ollama" of "desk-ollama" — the engine that runs now stops\./);
+					assert.match(first, /⚠ press again · start the engine "ollama" · stops the engine that runs/);
+					// The first press sends no request.
+					assert.deepEqual(memberRequests(), [], `running=${JSON.stringify(running)}`);
+					assert.equal(stored().cachedModels?.[0]?.id, "cached:latest");
+					// The second press closes the panel and scans.
+					press("r");
+				},
+				(press) => {
+					// The panel opens again with the live catalogue. The engine runs now, so one press scans.
+					assert.doesNotMatch(press("j"), /arm… · start the engine/);
+					press("q");
+				},
+			], notifications);
+			await h.commands.get("discover")?.handler("source open desk-ollama", ctx);
+			assert.equal(ctx.stepsLeft(), 0, "each panel step ran");
+			assert.deepEqual(memberRequests().sort(), ["/upstream/ollama/api/ps", "/upstream/ollama/api/tags", "/upstream/ollama/v1/models"]);
+			assert.match(notifications.join("\n"), /Re-scan complete: Ollama · 1 model\(s\)\./);
+			assert.equal(stored().cachedModels?.[0]?.id, "live:latest");
+			assert.equal(stored().lastScanSkipped, undefined);
+		} finally {
+			await swap.close();
+			saveProviders([]);
+		}
+	}
+});
+
+test("TUI: Re-scan source of a usual source, and of a member whose engine runs, scans on the first press", { concurrency: false }, async () => {
+	for (const [path, running] of [["/plain", ["llamacpp"]], ["/upstream/ollama", ["ollama"]]] as const) {
+		const swap = await fakeLlamaSwap([...running]);
+		try {
+			const { h } = await startWith({ name: "src", baseUrl: `${swap.url}${path}`, profileSchemaVersion: 2 });
+			const notifications: string[] = [];
+			let scansBefore = 0;
+			const ctx = scriptedTui([
+				(press) => {
+					scansBefore = swap.requests.filter((request) => request.endsWith("/v1/models")).length;
+					const text = press("r");
+					// The first press closed the panel: no confirmation text.
+					assert.doesNotMatch(text, /Press enter again/);
+				},
+				(press) => { press("q"); },
+			], notifications);
+			await h.commands.get("discover")?.handler("source open src", ctx);
+			assert.equal(ctx.stepsLeft(), 0, "each panel step ran");
+			const scansAfter = swap.requests.filter((request) => request.endsWith("/v1/models")).length;
+			assert.equal(scansAfter, scansBefore + 1, `one rescan for ${path}`);
+			assert.match(notifications.join("\n"), /Re-scan complete: .* · 1 model\(s\)\./);
+		} finally {
+			await swap.close();
+			saveProviders([]);
+		}
+	}
+});
+
+// ---------------------------------------------------------------------------
+// A scan with no visible model does not replace a cache with a visible model
+// ---------------------------------------------------------------------------
+
+const LMS_CHAT = { id: "qwen3.8-27b", object: "model", owned_by: "organization_owner" };
+const LMS_GEMMA = { id: "gemma-4-e4b", object: "model", owned_by: "organization_owner" };
+const LMS_EMBEDDING = { id: "text-embedding-nomic-embed-text-v1.5", object: "model", owned_by: "organization_owner" };
+const KEPT = /lms: the engine listed 1 id\(s\) and no visible chat model\. It can still be loading\. The cached models stay registered\. Rescan in a few seconds\./;
+
+/**
+ * A fake LM Studio. While `loading` is true, `/v1/models` lists only the bundled
+ * embedding model, as LM Studio behind llama-swap does for about 2 s after it is ready
+ * (seen 2026-11-28). Then it lists the full catalogue.
+ */
+async function fakeLmStudio(loading: boolean) {
+	const state = { loading };
+	const server = createServer((request, response) => {
+		if (request.url === "/v1/models") {
+			response.writeHead(200, { "content-type": "application/json" });
+			response.end(JSON.stringify({ data: state.loading ? [LMS_EMBEDDING] : [LMS_CHAT, LMS_GEMMA, LMS_EMBEDDING] }));
+			return;
+		}
+		response.writeHead(404);
+		response.end();
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const address = server.address();
+	assert.ok(address && typeof address !== "string");
+	return {
+		url: `http://127.0.0.1:${address.port}`,
+		state,
+		close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+	};
+}
+
+function lmsSource(url: string, patch: Partial<DiscoveredProvider> = {}): DiscoveredProvider {
+	return {
+		name: "lms",
+		baseUrl: url,
+		serverType: "LM Studio",
+		cachedModels: [LMS_CHAT, LMS_EMBEDDING],
+		lastScanned: 1,
+		profileSchemaVersion: 2,
+		...patch,
+	};
+}
+
+const cachedIds = () => stored().cachedModels?.map((model) => model.id);
+
+test("a scan that lists only an embedding model keeps the cache, on each headless scan path", { concurrency: false }, async () => {
+	const lms = await fakeLmStudio(true);
+	try {
+		// 1. The start of pi.
+		const { h, run, errors } = await startWith(lmsSource(lms.url));
+		const registeredIds = () => h.registered.get("lms")?.map((model) => model.id);
+		const unchanged = (where: string) => {
+			assert.deepEqual(cachedIds(), [LMS_CHAT.id, LMS_EMBEDDING.id], `cache after ${where}`);
+			assert.equal(stored().lastScanned, 1, `last successful scan after ${where}`);
+			assert.match(stored().lastScanError ?? "", KEPT, `state after ${where}`);
+			assert.deepEqual(registeredIds(), [LMS_CHAT.id], `registered models after ${where}`);
+		};
+		assert.match(errors.join("\n"), KEPT);
+		unchanged("the start");
+		assert.ok(!h.unregistered.includes("lms"));
+
+		// The state is visible in status and doctor.
+		assert.match(await run("status"), /lms: degraded · LM Studio · 2 models/);
+		assert.match(await run("doctor"), new RegExp(`latest error: ${KEPT.source}`));
+
+		// 2. rescan-all.
+		const all = await run("rescan-all");
+		assert.match(all, KEPT);
+		assert.match(all, /Re-scan complete: 0 live, 1 kept on cached catalogues\./);
+		unchanged("rescan-all");
+
+		// 3. The rescan of one source.
+		const one = await run("source rescan lms");
+		assert.match(one, KEPT);
+		assert.match(one, /re-registered from its cached catalogue/);
+		unchanged("source rescan");
+
+		// 4. An add with the name of the source.
+		const added = await run(`source add ${lms.url} --name lms`);
+		assert.match(added, KEPT);
+		assert.doesNotMatch(added, /Registered source/);
+		unchanged("source add");
+
+		// 5. The API-key check.
+		process.env.LMS_TEST_KEY = "lms-test-key";
+		try {
+			const auth = await run("source auth lms --key-from-env LMS_TEST_KEY");
+			assert.match(auth, new RegExp(`Authentication saved\\. ${KEPT.source}`));
+		} finally {
+			delete process.env.LMS_TEST_KEY;
+		}
+		unchanged("source auth");
+
+		// 6. The discover_models tool.
+		const tool = await h.tools[0].execute("tool-call", { url: lms.url, providerName: "lms" });
+		assert.equal(tool.isError, undefined);
+		assert.match(tool.content[0]?.text ?? "", KEPT);
+		unchanged("discover_models");
+
+		// The engine has loaded its index: a scan replaces the cache as before.
+		lms.state.loading = false;
+		const live = await run("source rescan lms");
+		assert.match(live, /Re-scanned "lms" \(LM Studio\): 3 model\(s\) live\./);
+		assert.deepEqual(cachedIds(), [LMS_CHAT.id, LMS_GEMMA.id, LMS_EMBEDDING.id]);
+		assert.equal(stored().lastScanError, undefined);
+		assert.ok((stored().lastScanned ?? 0) > 1);
+		assert.deepEqual(registeredIds(), [LMS_CHAT.id, LMS_GEMMA.id]);
+	} finally {
+		await lms.close();
+		saveProviders([]);
+	}
+});
+
+test("TUI: the open of a source panel and Re-scan source keep the cache when only an embedding model is listed", { concurrency: false }, async () => {
+	const lms = await fakeLmStudio(false);
+	try {
+		// The start sees the full list. Then the engine "restarts" and lists the embedding model only.
+		const { h } = await startWith(lmsSource(lms.url));
+		assert.deepEqual(cachedIds(), [LMS_CHAT.id, LMS_GEMMA.id, LMS_EMBEDDING.id]);
+		lms.state.loading = true;
+		const notifications: string[] = [];
+		const ctx = scriptedTui([
+			(press) => {
+				// The scan at the open of the panel was refused.
+				assert.match(notifications.join("\n"), KEPT);
+				assert.deepEqual(cachedIds(), [LMS_CHAT.id, LMS_GEMMA.id, LMS_EMBEDDING.id]);
+				notifications.length = 0;
+				press("r");
+			},
+			(press) => {
+				// The rescan was refused too. The panel shows the cached catalogue.
+				assert.match(notifications.join("\n"), KEPT);
+				assert.doesNotMatch(notifications.join("\n"), /Re-scan complete/);
+				press("q");
+			},
+		], notifications);
+		await h.commands.get("discover")?.handler("source open lms", ctx);
+		assert.equal(ctx.stepsLeft(), 0, "each panel step ran");
+		assert.deepEqual(cachedIds(), [LMS_CHAT.id, LMS_GEMMA.id, LMS_EMBEDDING.id]);
+		assert.match(stored().lastScanError ?? "", /lms: the engine listed 1 id\(s\)/);
+		assert.deepEqual(h.registered.get("lms")?.map((model) => model.id), [LMS_CHAT.id, LMS_GEMMA.id]);
+	} finally {
+		await lms.close();
+		saveProviders([]);
+	}
+});
+
+test("a first add that lists only an embedding model tells the user and saves the source with no registered model", { concurrency: false }, async () => {
+	const lms = await fakeLmStudio(true);
+	try {
+		const { h, run } = await startWith({ name: "other", baseUrl: "http://127.0.0.1:1", profileSchemaVersion: 2 });
+		const added = await run(`source add ${lms.url} --name lms`);
+		assert.match(added, /Registered source "lms" \(LM Studio\): 0 base model\(s\)\./);
+		assert.match(added, /lms: the engine listed 1 id\(s\) and no visible chat model\. It can still be loading\. No model is registered\. Rescan in a few seconds\./);
+		const saved = () => (JSON.parse(readFileSync(STORAGE_PATH, "utf8")) as DiscoveredProvider[]).find((p) => p.name === "lms");
+		assert.deepEqual(saved()?.cachedModels?.map((model) => model.id), [LMS_EMBEDDING.id]);
+		assert.equal(h.registered.has("lms"), false);
+
+		// The tool gives the same line and no error.
+		const tool = await h.tools[0].execute("tool-call", { url: lms.url, providerName: "lms-tool" });
+		assert.equal(tool.isError, undefined);
+		assert.match(tool.content[0]?.text ?? "", /lms-tool: the engine listed 1 id\(s\) and no visible chat model\..*No model is registered/);
+
+		// There was no visible model in the cache, so the next scan is a usual scan.
+		lms.state.loading = false;
+		assert.match(await run("source rescan lms"), /Re-scanned "lms" \(LM Studio\): 3 model\(s\) live\./);
+		assert.deepEqual(saved()?.cachedModels?.map((model) => model.id), [LMS_CHAT.id, LMS_GEMMA.id, LMS_EMBEDDING.id]);
+		assert.deepEqual(h.registered.get("lms")?.map((model) => model.id), [LMS_CHAT.id, LMS_GEMMA.id]);
+	} finally {
+		await lms.close();
+		saveProviders([]);
+	}
+});
+
+test("a source that truly lost its chat models gets out of the kept cache when the user hides the cached models", { concurrency: false }, async () => {
+	const lms = await fakeLmStudio(true);
+	try {
+		const { h, run } = await startWith(lmsSource(lms.url));
+		assert.match(await run("source rescan lms"), KEPT);
+		assert.deepEqual(cachedIds(), [LMS_CHAT.id, LMS_EMBEDDING.id]);
+
+		// The documented way out: hide the cached chat model, then rescan.
+		await run(`model ${LMS_CHAT.id} hidden on`);
+		const rescanned = await run("source rescan lms");
+		assert.match(rescanned, /Re-scanned "lms" \(LM Studio\): 1 model\(s\) live\./);
+		assert.doesNotMatch(rescanned, KEPT);
+		assert.deepEqual(cachedIds(), [LMS_EMBEDDING.id]);
+		assert.equal(stored().lastScanError, undefined);
+		assert.ok((stored().lastScanned ?? 0) > 1);
+		// Each model is hidden now, so pi has no provider "lms".
+		assert.ok(h.unregistered.includes("lms"));
+	} finally {
+		await lms.close();
+		saveProviders([]);
+	}
+});
+
+test("a source whose models are all hidden by the user is scanned as usual", { concurrency: false }, async () => {
+	const lms = await fakeLmStudio(false);
+	try {
+		const { h, run, errors } = await startWith(lmsSource(lms.url, {
+			cachedModels: [LMS_CHAT, LMS_GEMMA, LMS_EMBEDDING],
+			modelOverrides: { [LMS_CHAT.id]: { hidden: true }, [LMS_GEMMA.id]: { hidden: true } },
+		}));
+		// The start recorded a usual scan. The source has no model in pi, as the user wants.
+		assert.doesNotMatch(errors.join("\n"), /no visible chat model/);
+		assert.equal(stored().lastScanError, undefined);
+		assert.ok((stored().lastScanned ?? 0) > 1);
+		assert.equal(h.registered.has("lms"), false);
+		const rescanned = await run("source rescan lms");
+		assert.match(rescanned, /Re-scanned "lms" \(LM Studio\): 3 model\(s\) live\./);
+		assert.doesNotMatch(rescanned, /no visible chat model/);
+		assert.deepEqual(cachedIds(), [LMS_CHAT.id, LMS_GEMMA.id, LMS_EMBEDDING.id]);
+	} finally {
+		await lms.close();
+		saveProviders([]);
+	}
 });

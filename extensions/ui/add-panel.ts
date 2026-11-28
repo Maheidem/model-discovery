@@ -21,6 +21,7 @@
  */
 
 import { BACK_KEY, pageRows, padToFrame, type PanelRow, type PanelShortcut, type PanelSnapshot } from "@maheidem/pi-panel-kit";
+import { upstreamMember } from "../providers.ts";
 
 /** Fixed frame height — the form and the review stage both render this tall. */
 export const ADD_PANEL_ROWS = 23;
@@ -31,6 +32,12 @@ export const ADD_URL_KEY = "cfg:add:url";
 export const ADD_NAME_KEY = "cfg:add:name";
 export const ADD_KEY_KEY = "cfg:add:apiKey";
 export const ADD_SCAN_KEY = "add:scan";
+
+/** A probe of a llama-swap member URL starts that engine. The row says so. */
+function engineStartText(url: string): string {
+	const upstream = upstreamMember(url);
+	return upstream ? ` · starts the engine "${upstream.member}"` : "";
+}
 export const ADD_REGISTER_KEY = "add:register";
 export const ADD_FALLBACK_CTX_KEY = "cfg:add:defaultContextWindow";
 export const ADD_FALLBACK_MAX_KEY = "cfg:add:defaultMaxTokens";
@@ -145,7 +152,7 @@ export function buildAddSnapshot(input: AddPanelInput): PanelSnapshot {
 					kind: "action",
 					valueStyle: "accent",
 				},
-				{ key: ADD_SCAN_KEY, label: "Probe again", value: "↻ refetch the catalogue", kind: "action" },
+				{ key: ADD_SCAN_KEY, label: "Probe again", value: `↻ refetch the catalogue${engineStartText(input.draft.url)}`, kind: "action" },
 				...addValueRows(input),
 				{ key: BACK_KEY, label: "Cancel", value: "esc · nothing is saved", kind: "action", valueStyle: "muted" },
 			]
@@ -179,7 +186,7 @@ export function buildAddSnapshot(input: AddPanelInput): PanelSnapshot {
 				{
 					key: ADD_SCAN_KEY,
 					label: "Connect + probe",
-					value: input.draft.url ? "↻ fetch /v1/models" : "enter a URL first",
+					value: input.draft.url ? `↻ fetch /v1/models${engineStartText(input.draft.url)}` : "enter a URL first",
 					kind: "action",
 					valueStyle: input.draft.url ? "accent" : "muted",
 					disabled: !input.draft.url,
