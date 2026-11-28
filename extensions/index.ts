@@ -133,11 +133,13 @@ import {
 	PAGE_PREV_KEY,
 	renderToolCallCard,
 	renderToolPlainCard,
+	reportRows,
 	renderToolResultCard,
 	SecretField,
 	SettingsPanel,
 	type PanelActionResult,
 	type PanelResult,
+	type PanelSnapshot,
 	type ToolCardLine,
 } from "@maheidem/pi-panel-kit";
 import { buildAdvancedSnapshot } from "./ui/advanced-panel.ts";
@@ -2629,22 +2631,39 @@ export default async function (pi: ExtensionAPI) {
 			return;
 		}
 		const lines = text.split("\n");
+		const version = modelDiscoveryVersion();
+		// The kit gives the page count only through reportRows. Its budget is the row count of the "Report" section.
+		const budget = buildReportSnapshot({ title, version, lines, page: 0 }).sections[0]?.rows.length ?? 1;
+		const { pages } = reportRows(lines, budget, 0);
 		let page = 0;
 		for (;;) {
-			const snapshot = () => buildReportSnapshot({ title, version: modelDiscoveryVersion(), lines, page });
+			// The kit report shows the hint "n / p page" but binds only q. This adds the n and p keys.
+			const snapshot = (): PanelSnapshot => {
+				const base = buildReportSnapshot({ title, version, lines, page });
+				return {
+					...base,
+					shortcuts: [
+						{ key: "p", label: "prev page", action: PAGE_PREV_KEY },
+						{ key: "n", label: "next page", action: PAGE_NEXT_KEY },
+						...(base.shortcuts ?? []),
+					],
+				};
+			};
 			const result = await runPanel(ctx, (deps) =>
 				new SettingsPanel({
 					...deps,
 					snapshot,
 					apply: () => "This report is read-only.",
 					activate: (key): PanelActionResult => {
+						// The page stays between the first and the last page.
+						// The message is the page marker. Without a message the panel shows "<row> updated".
 						if (key === PAGE_PREV_KEY) {
 							page = Math.max(0, page - 1);
-							return { kind: "updated" };
+							return { kind: "updated", message: snapshot().idleMessage };
 						}
 						if (key === PAGE_NEXT_KEY) {
-							page = page + 1;
-							return { kind: "updated" };
+							page = Math.min(pages - 1, page + 1);
+							return { kind: "updated", message: snapshot().idleMessage };
 						}
 						if (key === BACK_KEY || key === "close") return { kind: "close", action: "close" };
 						return { kind: "none" };

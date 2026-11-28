@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.12.1] - 2026-11-28
+
+### Fixed
+
+- The keys n and p change the page of a report screen (`/discover doctor`, `status`, `paths`, `help` and the family data). Before, the screen showed the hint "n / p page", but the keys did nothing. The shortcut line now shows "p prev page · n next page · q back".
+- After a page change, the message line shows the page marker of the new page, for example "page 2/3 · nothing here is editable". Before, it showed "next page › updated" until the cursor moved. The marker is a message of the change, so it also stays until the cursor moves.
+- The page index stops at the first and the last page. Before, "next page" on the last page increased a hidden index, and "previous page" then had to be pressed more than one time.
+
+### Changed
+
+- README: `/discover doctor` shows the context warning for measured values only.
+
 ## [0.12.0] - 2026-11-28
 
 ### Added

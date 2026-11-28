@@ -8,6 +8,7 @@ import extension from "../extensions/index.ts";
 import { saveProviders, STORAGE_PATH, type DiscoveredProvider } from "../extensions/storage.ts";
 import { CONFIG_PATH } from "../extensions/config.ts";
 import { HOME_PANEL_ROWS } from "../extensions/ui/home.ts";
+import { REPORT_PANEL_ROWS } from "@maheidem/pi-panel-kit";
 import { modelDiscoveryVersion } from "../extensions/version.ts";
 
 // The extension looks for new family data at each start. A test must not call the network.
@@ -1143,4 +1144,82 @@ test("a source whose models are all hidden by the user is scanned as usual", { c
 		await lms.close();
 		saveProviders([]);
 	}
+});
+
+/** Open `/discover help` in a scripted TUI and run `steps` on its report panel. DISCOVER_USAGE gives 4 pages. */
+async function withHelpReport(steps: (press: (key: string) => string) => void): Promise<void> {
+	const { h } = await startWith({ name: "other", baseUrl: "http://127.0.0.1:1", profileSchemaVersion: 2 });
+	try {
+		const ctx = scriptedTui([steps], []);
+		await h.commands.get("discover")?.handler("help", ctx);
+		assert.equal(ctx.stepsLeft(), 0, "the report panel step ran");
+	} finally {
+		saveProviders([]);
+	}
+}
+
+/**
+ * The message line of a report render, and a check of the frame height.
+ * The kit 0.1.1 report frame has 24 rows, not REPORT_PANEL_ROWS (23): its chrome count has no navigation line.
+ * This fix must not change that height, so the check uses the measured value.
+ */
+const REPORT_FRAME_ROWS_KIT_0_1_1 = REPORT_PANEL_ROWS + 1;
+function reportMarker(screen: string): string {
+	const lines = screen.split("\n");
+	assert.equal(lines.length, REPORT_FRAME_ROWS_KIT_0_1_1, "the report frame keeps its fixed height");
+	return lines.find((line) => /page \d+\/\d+ · nothing here is editable|updated/.test(line)) ?? "";
+}
+
+/** The shortcut line names the page keys and q. */
+function assertReportShortcuts(screen: string): void {
+	assert.match(screen, /│ p prev page · n next page · q back /);
+}
+
+test("report: n goes to the next page", { concurrency: false }, async () => {
+	await withHelpReport((press) => {
+		const first = press("j");
+		assert.match(first, /page 1\/4 · nothing here is editable/);
+		const screen = press("n");
+		assert.match(reportMarker(screen), /page 2\/4 · nothing here is editable/);
+		assertReportShortcuts(screen);
+		press("q");
+	});
+});
+
+test("report: p goes back to the previous page", { concurrency: false }, async () => {
+	await withHelpReport((press) => {
+		assert.match(reportMarker(press("n")), /page 2\/4/);
+		const screen = press("p");
+		assert.match(reportMarker(screen), /page 1\/4 · nothing here is editable/);
+		assertReportShortcuts(screen);
+		press("q");
+	});
+});
+
+test("report: the page index stops at the first and the last page", { concurrency: false }, async () => {
+	await withHelpReport((press) => {
+		assert.match(reportMarker(press("p")), /page 1\/4/);
+		let screen = "";
+		for (let count = 0; count < 6; count++) screen = press("n");
+		assert.match(reportMarker(screen), /page 4\/4/);
+		// One p press goes back one page, also after more n presses than pages.
+		screen = press("p");
+		assert.match(reportMarker(screen), /page 3\/4/);
+		assertReportShortcuts(screen);
+		press("q");
+	});
+});
+
+test("report: after enter on next page the message line shows the page marker", { concurrency: false }, async () => {
+	await withHelpReport((press) => {
+		// The cursor starts on "‹ previous page". Up goes round to "next page ›".
+		const moved = press("k");
+		assert.match(moved, /│ › next page ›/, "the cursor is on next page");
+		assert.match(moved, /│ {3}‹ previous page/, "the cursor is not on previous page");
+		const screen = press(" ");
+		assert.match(reportMarker(screen), /page 2\/4 · nothing here is editable/);
+		assert.doesNotMatch(screen, /next page › updated/);
+		assertReportShortcuts(screen);
+		press("q");
+	});
 });
