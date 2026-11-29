@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "revision": 1,
-  "updated": "2026-11-27",
+  "revision": 2,
+  "updated": "2026-11-29",
   "files": [
     "qwen3.8.json",
     "qwen3.6.json",
@@ -11,7 +11,9 @@
     "gemma4.json",
     "inkling2-small.json",
     "inkling2-mini.json",
-    "inkling.json"
+    "inkling.json",
+    "lfm3-omni.json",
+    "lfm3.json"
   ],
   "servers": {
     "Ollama": {

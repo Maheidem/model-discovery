@@ -39,6 +39,20 @@ Meaning of the fields (from the oMLX source):
 - Each status entry has `id` (the real name) and an optional `model_alias` (the id that `/v1/models` shows). The extension matches the two.
 - `engine_type` can be `batched` when `model_type` is `llm`. Thus `model_type` is read first.
 
+### LFM3 (oMLX, read 2026-11-29)
+
+Both oMLX servers report the LFM3 models with `model_type: "vlm"` and `engine_type: "vlm"`.
+
+| Model (mac-m3 or local-mac) | `max_context_window` | `max_tokens` | `thinking_default` | `preserve_thinking_default` | `reasoning_efforts` |
+| --- | --- | --- | --- | --- | --- |
+| `LFM3-1.7B-MLX-8bit` (mac-m3) | 200000 | 32000 | `true` | `true` | `null` |
+| `LFM3-VL-2B-MLX-8bit` (mac-m3) | 128000 | 32000 | `true` | `true` | `null` |
+| `LFM3-Audio-2B-MLX-8bit` (mac-m3) | 200000 | 32000 | `null` | `true` | `null` |
+| `LFM3-Omni-2B-MLX-8bit` (mac-m3) | 128000 | 32000 | `false` | `true` | `null` |
+| `LFM3-Omni` (alias of `LFM3-Omni-2B-MLX-8bit`, local-mac) | 128000 | 32768 | `false` | `true` | `null` |
+
+Only the text and omni models are covered by a family file (see section 2). The vision and audio models are out of scope for this goal and fall back to the server report.
+
 ### llama-swap (`Desktop`)
 
 - The server type is `OpenAI-compatible`.
@@ -88,10 +102,13 @@ With no server value, the name decides: `asr`, `stt`, `whisper` or `aligner` is 
 | `inkling` (v1) | no | none, minimal, low, medium, high, max | no | yes | no | <https://huggingface.co/thinkingmachines/Inkling/raw/main/chat_template.jinja> |
 | `inkling2-small` | no | none, minimal, low, medium, high, xhigh, max | no | yes | no | Model card (no template URL in the source list): <https://huggingface.co/thinkingmachines/Inkling-2-Small> |
 | `inkling2-mini` | no | none, minimal, low, medium, high, xhigh, max | no | yes | no | <https://huggingface.co/thinkingmachines/Inkling-2-Mini/raw/main/chat_template.jinja> |
+| `lfm3` (text, 1.7B) | no | none | no | n/a | no | <https://huggingface.co/LiquidAI/LFM3-1.7B/raw/main/chat_template.jinja> |
+| `lfm3-omni` (Omni-2B) | no | none | no | n/a | no | <https://huggingface.co/LiquidAI/LFM3-Omni-2B/raw/main/chat_template.jinja> |
 
 Notes:
 
 - `gemma4`: the template reads `preserve_thinking`, but the extension does not send it. Google guidance is to drop old thinking: <https://gemma.ai/get-started/capabilities/thinking/>.
+- `lfm3` and `lfm3-omni`: LiquidAI reports the whole LFM3 family as non-reasoning (`enable_thinking=True` is not supported). The chat template reads `enable_thinking` (default true for the text model, default false for the omni) and `preserve_thinking` (default false), and does not read `reasoning_effort`. The family declares no thinking control, so with no server report pi offers off only with the instruct preset. On the oMLX servers, the server report (the template flag) wins and pi offers the off/high toggle: default on for the text model (`thinking_default: true`) and default off for the omni model (`thinking_default: false`). In the `lfm3-omni` family the audio parameters of the speech stream (`audio_temperature=0.4`, `audio_repetition_penalty=1.2`) are not a pi path — pi consumes text only.
 - A Qwen name with no known generation (for example `qwen-max` or `Qwen2.5-7B`) matches no family.
 - `qwen3` does not match speech, embedding, reranker or Coder models.
 
@@ -110,6 +127,8 @@ Each context value is a fallback only. The server value wins.
 | `inkling` | no (not known) | not set | yes | 131072 |
 | `inkling2-small` | yes | not set | yes | 1000000 |
 | `inkling2-mini` | yes | not set | yes | 1000000 |
+| `lfm3` (text, 1.7B) | no | no | yes | 200000 |
+| `lfm3-omni` (Omni-2B) | yes | yes | yes | 128000 |
 
 ## 3. Bundled sampling
 
@@ -210,6 +229,28 @@ Source: <https://unsloth.ai/docs/models/inkling-2>.
 | Value | Off and on |
 | --- | --- |
 | temperature | 1.0 |
+
+### `lfm3` (text, 1.7B)
+
+Source: <https://huggingface.co/LiquidAI/LFM3-1.7B>. No Unsloth guide exists for LFM3, so the model card wins.
+
+| Value | Off and on |
+| --- | --- |
+| temperature | 0.1 |
+| topK | 50 |
+| repetitionPenalty | 1.1 |
+
+The Math & STEM set (`temperature` 1.0, `top_p` 0.95, `top_k` 20) is not the chat default.
+
+### `lfm3-omni` (Omni-2B)
+
+Source: <https://huggingface.co/LiquidAI/LFM3-Omni-2B>. No Unsloth guide exists for LFM3, so the model card wins.
+
+| Value | Off and on |
+| --- | --- |
+| temperature | 0 |
+
+Text output is greedy per the card (`greedy decoding for text output`). The speech stream's `audio_temperature` 0.4 and `audio_repetition_penalty` 1.2 are not a pi path.
 
 ## 4. Level map
 

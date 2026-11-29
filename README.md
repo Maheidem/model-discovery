@@ -19,7 +19,7 @@ pi install git:github.com/Maheidem/model-discovery
 - **Native-endpoint enrichment** — llama.cpp `/props`, oMLX `/v1/models/status`, Ollama `/api/tags` + `/api/ps`, and LM Studio `/api/v0/models` + `/api/v1/models` fill in what the OpenAI layer omits (real context windows, load state, VLM flags, thinking controls), silently best-effort
 - **Auto-detect vision-capable models (VLMs)** — from architecture metadata, llama.cpp `--mmproj` args, oMLX `model_type` or capabilities, then the family file
 - **Thinking profile of each model** — the server report or the family file says which thinking values a model accepts. The extension sends only those values
-- **Model families** — nine bundled families give the recommended thinking values and sampling values. The family data gets updates with no new package version
+- **Model families** — eleven bundled families give the recommended thinking values and sampling values. The family data gets updates with no new package version
 - **Recommended defaults** — a base model of a known family sends the recommended values at each pi thinking level, with no stored preset
 - **Fine-tune per-model overrides** — context window, max output, reasoning, vision, family, recommended defaults and hidden state
 - **Named model presets** — reuse complete thinking/sampling bundles as fixed aliases or as an adaptive alias that follows Shift-Tab
@@ -279,7 +279,7 @@ Worked examples:
 
 A family file holds the facts that a server does not always report: the thinking controls, the recommended sampling values and the fallback capabilities. The first family whose pattern matches the model id or the model name wins.
 
-Nine families are bundled:
+Eleven families are bundled:
 
 | Family id | Models |
 | --- | --- |
@@ -292,6 +292,8 @@ Nine families are bundled:
 | `inkling2-small` | Inkling 2 Small |
 | `inkling2-mini` | Inkling 2 Mini |
 | `inkling` | Inkling |
+| `lfm3-omni` | LFM3 Omni (2B, image and audio input) |
+| `lfm3` | LFM3 text (1.7B, text-only) |
 
 [docs/model-families.md](docs/model-families.md) gives the values of each family and the source of each value.
 

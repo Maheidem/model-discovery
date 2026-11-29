@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.13.0] - 2026-11-29
+
+### Added
+
+- Model family LFM3 (LiquidAI). Two family files cover the text and omni variants of the first release: `lfm3.json` (text, `LFM3-1.7B`: pure-text chat, tools, no image input, fallback context 200,000, general sampling `temperature` 0.1, `top_k` 50, `repetition_penalty` 1.1 per the model card) and `lfm3-omni.json` (omni `LFM3-Omni-2B`: image and audio input, tools, fallback context 128,000, greedy text output `temperature` 0 per the model card). The family declares no thinking control: LiquidAI reports the whole LFM3 family as non-reasoning (`enable_thinking=True` is not supported), so with no server report pi offers off only with the instruct preset. On the oMLX servers of the home lab the server report (a template flag) wins and pi offers the off/high toggle: default on for the text model (`thinking_default: true`) and default off for the omni (`thinking_default: false`). The vision (`LFM3-VL-2B`) and audio (`LFM3-Audio-2B`) models are out of scope and stay server-truth; the match patterns deliberately exclude them. Tests: `tests/families.test.ts` covers the match, the capability split and the sampling of both families, and the family-store fixtures now expect eleven families. Verified live with the repo extension on both oMLX servers: the text model registers with `temperature` 0.1, `top_k` 50 and `repetition_penalty` 1.1, and the omni with `temperature` 0 at every level, with `enable_thinking` in `chat_template_kwargs`.
+
 ## [0.12.1] - 2026-11-28
 
 ### Fixed

@@ -1,0 +1,30 @@
+{
+  "id": "lfm3-omni",
+  "label": "LFM3 Omni",
+  "sources": [
+    "https://huggingface.co/LiquidAI/LFM3-Omni-2B",
+    "https://huggingface.co/LiquidAI/LFM3-Omni-2B/raw/main/chat_template.jinja"
+  ],
+  "match": [
+    "lfm3[-_ ]?omni"
+  ],
+  "capabilities": {
+    "image": true,
+    "audio": true,
+    "tools": true,
+    "contextWindow": 128000
+  },
+  "sampling": {
+    "off": {
+      "temperature": 0
+    },
+    "on": {
+      "temperature": 0
+    }
+  },
+  "notes": {
+    "thinking": "LiquidAI reports the whole LFM3 family as non-reasoning: enable_thinking=True is not supported. The family declares no thinking control. With no server report, pi offers off only with the instruct preset; on the oMLX servers of the home lab, the server report (a template flag) wins and pi offers the off/high toggle with default off.",
+    "capabilities": "The omni model also takes video and spoken input and writes text and speech. pi consumes text only: its model input is text+image, so the audio marker is advisory — the omni's audio input and speech output are not a pi path.",
+    "sampling": "Text output is greedy (temperature 0) per the LiquidAI model card — the benchmark harness uses greedy decoding for text output. Speech output uses audio_temperature=0.4 and audio_repetition_penalty=1.2; that stream is not a pi path."
+  }
+}

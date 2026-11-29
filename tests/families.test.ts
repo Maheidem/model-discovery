@@ -79,6 +79,12 @@ const MODELS: [string, ModelKind, string | undefined][] = [
 	["gemma4-e4b:latest", "chat", "gemma4"],
 	["gemma-4-e4b-it@q4_k_xl", "chat", "gemma4"],
 	["qwen3.8-27b:latest", "chat", "qwen3.8"],
+	// LFM3: text and omni are in scope; vision and audio are server-truth only
+	["LFM3-1.7B-MLX-8bit", "chat", "lfm3"],
+	["LFM3-Omni-2B-MLX-8bit", "chat", "lfm3-omni"],
+	["LFM3-Omni", "chat", "lfm3-omni"],
+	["LFM3-VL-2B-MLX-8bit", "chat", undefined],
+	["LFM3-Audio-2B-MLX-8bit", "chat", undefined],
 	// Other names
 	["Inkling-2-Small", "chat", "inkling2-small"],
 	["Inkling", "chat", "inkling"],
@@ -146,6 +152,52 @@ test("variants change the sampling of a matching model only", () => {
 	};
 	assert.deepEqual(familySampling(custom, "Qwen3-8B").on, { temperature: 0.5, topP: 0.95, topK: 20, minP: 0 });
 	assert.deepEqual(familySampling(custom, "Qwen3-4B").on, { temperature: 0.6, topP: 0.95, topK: 20, minP: 0 });
+});
+
+test("LFM3: text and omni are covered, vision and audio are not", () => {
+	const text = family("lfm3");
+	const omni = family("lfm3-omni");
+	// text: pure-text chat, general sampling
+	assert.deepEqual(familyCapabilities(text, "LFM3-1.7B-MLX-8bit"), {
+		image: false,
+		audio: false,
+		tools: true,
+		contextWindow: 200000,
+	});
+	assert.deepEqual(familySampling(text, "LFM3-1.7B-MLX-8bit"), {
+		off: { temperature: 0.1, topK: 50, repetitionPenalty: 1.1 },
+		on: { temperature: 0.1, topK: 50, repetitionPenalty: 1.1 },
+	});
+	// omni: image and audio in, greedy text output, 128000 fallback context
+	assert.deepEqual(familyCapabilities(omni, "LFM3-Omni-2B-MLX-8bit"), {
+		image: true,
+		audio: true,
+		tools: true,
+		contextWindow: 128000,
+	});
+	assert.deepEqual(familyCapabilities(omni, "LFM3-Omni"), {
+		image: true,
+		audio: true,
+		tools: true,
+		contextWindow: 128000,
+	});
+	assert.deepEqual(familySampling(omni, "LFM3-Omni"), {
+		off: { temperature: 0 },
+		on: { temperature: 0 },
+	});
+	// both families are non-reasoning: no thinking control declared
+	assert.equal(text.thinking, undefined);
+	assert.equal(omni.thinking, undefined);
+});
+
+test("LFM3: the two families never overlap", () => {
+	// text ids match the text family only; omni ids match the omni family only
+	assert.equal(matchFamily(registry, "LFM3-1.7B-MLX-8bit")?.id, "lfm3");
+	assert.equal(matchFamily(registry, "LFM3-Omni-2B-MLX-8bit")?.id, "lfm3-omni");
+	assert.equal(matchFamily(registry, "LFM3-Omni")?.id, "lfm3-omni");
+	// VL and Audio are out of scope: no family
+	assert.equal(matchFamily(registry, "LFM3-VL-2B-MLX-8bit"), undefined);
+	assert.equal(matchFamily(registry, "LFM3-Audio-2B-MLX-8bit"), undefined);
 });
 
 // ---------------------------------------------------------------------------

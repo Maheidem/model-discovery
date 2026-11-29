@@ -1,0 +1,33 @@
+{
+  "id": "lfm3",
+  "label": "LFM3",
+  "sources": [
+    "https://huggingface.co/LiquidAI/LFM3-1.7B",
+    "https://huggingface.co/LiquidAI/LFM3-1.7B/raw/main/chat_template.jinja"
+  ],
+  "match": [
+    "lfm3[-_ ]?1[._]7"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 200000
+  },
+  "sampling": {
+    "off": {
+      "temperature": 0.1,
+      "topK": 50,
+      "repetitionPenalty": 1.1
+    },
+    "on": {
+      "temperature": 0.1,
+      "topK": 50,
+      "repetitionPenalty": 1.1
+    }
+  },
+  "notes": {
+    "thinking": "LiquidAI reports the whole LFM3 family as non-reasoning: enable_thinking=True is not supported. The family declares no thinking control. With no server report, pi offers off only with the instruct preset; on the oMLX servers of the home lab, the server report (a template flag) wins and pi offers the off/high toggle with default on.",
+    "sampling": "Values of the LiquidAI model card. No Unsloth guide exists for LFM3, so the card wins (repo rule). General (chat, tool use, agents) — the chat default: temperature=0.1, top_k=50, repetition_penalty=1.1. Math & STEM (temperature=1.0, top_p=0.95, top_k=20) is not the chat default."
+  }
+}

@@ -302,7 +302,7 @@ test("the doctor report has the family data lines", () => {
 	const lines = buildDiagnosticsLines([], describeFamilyRegistry(registry));
 	const text = lines.join("\n");
 	assert.match(text, /Model family data\n  Family data layer: bundled\n  Revision: \d+\n  Updated: \d{4}-\d{2}-\d{2}/);
-	assert.match(text, /Families: 9/);
+	assert.match(text, /Families: 11/);
 	assert.match(buildDiagnosticsLines([], ["Rejected qwen3.8.json: bad"]).join("\n"), /Rejected qwen3\.8\.json: bad/);
 });
 
