@@ -31,7 +31,7 @@ npm pack --dry-run         # show the packed file list
 | --- | --- | --- |
 | Pi adapter | `extensions/index.ts` | The only file that calls the `pi` API. It holds all panel flows, the command handler and the tool. |
 | Application | `extensions/application.ts` | `createDiscoveryApplication(repository)`. All config mutations go through it. Tests give it an in-memory `DiscoveryRepository`. |
-| Domain | `providers.ts`, `profiles.ts`, `families.ts`, `family-store.ts`, `model-plan.ts`, `schema-repair.ts`, `storage.ts`, `commands.ts` | Pure logic and file I/O. No `pi` API call. `config.ts` imports only `getAgentDir()`. |
+| Domain | `providers.ts`, `profiles.ts`, `families.ts`, `family-store.ts`, `model-plan.ts`, `profile-rewrite.ts`, `schema-repair.ts`, `storage.ts`, `commands.ts` | Pure logic and file I/O. No `pi` API call. `config.ts` imports only `getAgentDir()`. |
 | Screens | `extensions/ui/*.ts`, `ui-model.ts` | Pure builders. Input data in, `PanelSnapshot` out. `index.ts` gives the snapshot to `SettingsPanel` of `@maheidem/pi-panel-kit`. |
 
 Tests import the domain, application and screen modules directly. Only `tests/index.test.ts` and `tests/offline.e2e.ts` load `index.ts`.
@@ -98,9 +98,11 @@ A rename or a remove of a source must call `pi.unregisterProvider` with the old 
 
 ### Stored data
 
-`model-discovery.json` is a JSON array of `DiscoveredProvider` (`storage.ts`). `modelOverrides`, `modelProfiles` and `modelProfileRouting` are keyed by the base model id. Writes are atomic with mode `0600`. A corrupt file is renamed to `model-discovery.json.corrupt-<timestamp>` and the load returns an empty list.
+`model-discovery.json` is a JSON array of `DiscoveredProvider` (`storage.ts`). `modelOverrides`, `modelProfiles` and `modelProfileRouting` are keyed by the base model id. `modelProfileFamily` is the provenance stamp: the family id the stored presets and routing of a model were built for. Writes are atomic with mode `0600`. A corrupt file is renamed to `model-discovery.json.corrupt-<timestamp>` and the load returns an empty list.
 
 A stored preset that fails validation stays in the file. It is not registered, and `/discover doctor` lists it.
+
+**Stored preset auto-rewrite** (`profile-rewrite.ts` + `persistProfileRewrites` in `storage.ts`): at every `registerProvider`, a model with stored data is checked two ways. (1) The family the model resolves to now differs from its `modelProfileFamily` stamp (a rescan or a hard family setting changed it) → full rewrite from the current family defaults. (2) A stored preset sends a thinking value the current controls reject (invalid `reasoning_effort`, `enable_thinking` without a toggle, …) → the same rewrite, from any cause (an alias swap, a changed server report). Legacy data without a stamp is validated but not rewritten; a valid stamp gets written at the next registration. The rewrite replaces the presets with the bundled ones, drops the presets the controls reject (custom slug or not), keeps custom valid presets with their sampling, and rebuilds the routing on the bundled level map (a custom `aliasSlug` is kept). Without family defaults (no family, or the defaults are off) the rewrite only drops the invalid presets and removes a routing that names a dropped slug. The in-memory set updates before the expansion, so the same registration uses the new set; the file write reloads the config first (the startup scans run at the same time).
 
 The family cache file is `model-discovery-families.json` in the same directory (`FAMILIES_CACHE_PATH` in `family-store.ts`). The cache is used only when it is valid and its `revision` is higher than the bundled `revision`.
 

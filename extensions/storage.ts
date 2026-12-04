@@ -33,6 +33,14 @@ export interface DiscoveredProvider {
 	modelOverrides?: Record<string, ModelOverride>;
 	modelProfiles?: Record<string, ModelProfile[]>;
 	modelProfileRouting?: Record<string, ModelProfileRouting>;
+	/**
+	 * The family id the stored presets and routing of a model were built for
+	 * (provenance). A model whose resolved family differs from its stamp is
+	 * rewritten from the current family defaults at the next registration.
+	 * Not set = legacy data, validated but not stamped until a rewrite or a
+	 * registration sees it valid. Keyed by the base model id.
+	 */
+	modelProfileFamily?: Record<string, string>;
 	profileSchemaVersion?: number;
 	cachedModels?: Record<string, unknown>[];
 	compat?: Record<string, unknown>;
@@ -329,4 +337,51 @@ export function deleteModelProfileRouting(provider: DiscoveredProvider, modelId:
 	const routing = { ...provider.modelProfileRouting };
 	delete routing[modelId];
 	provider.modelProfileRouting = Object.keys(routing).length > 0 ? routing : undefined;
+}
+
+/** One model's stored set after an automatic rewrite (or a provenance stamp). */
+export interface ProfileRewriteChange {
+	modelId: string;
+	family: string;
+	profiles?: ModelProfile[];
+	routing?: ModelProfileRouting;
+	/** `true` = a rewrite removed the routing (no family to rebuild it). */
+	removedRouting?: boolean;
+	/** `true` = only the provenance stamp is written, the stored set does not change. */
+	provenanceOnly?: boolean;
+}
+
+/**
+ * Persist automatic rewrites of stored presets. The file is read again before
+ * the write, so a concurrent save of another source is not lost (the startup
+ * scans run at the same time). A model whose stored set became empty loses
+ * its keys, like a manual delete.
+ */
+export function persistProfileRewrites(providerName: string, changes: ProfileRewriteChange[]): void {
+	if (changes.length === 0) return;
+	try {
+		const providers = loadProviders();
+		const stored = providers.find((candidate) => candidate.name === providerName);
+		if (!stored) return;
+		for (const change of changes) {
+			if (change.profiles !== undefined) {
+				const modelProfiles = { ...stored.modelProfiles };
+				if (change.profiles.length > 0) modelProfiles[change.modelId] = change.profiles;
+				else delete modelProfiles[change.modelId];
+				stored.modelProfiles = Object.keys(modelProfiles).length > 0 ? modelProfiles : undefined;
+			}
+			if (change.routing !== undefined || change.removedRouting) {
+				const routing = { ...stored.modelProfileRouting };
+				if (change.routing !== undefined) routing[change.modelId] = change.routing;
+				else delete routing[change.modelId];
+				stored.modelProfileRouting = Object.keys(routing).length > 0 ? routing : undefined;
+			}
+			const family = { ...stored.modelProfileFamily };
+			family[change.modelId] = change.family;
+			stored.modelProfileFamily = family;
+		}
+		saveProviders(providers);
+	} catch (error) {
+		console.error(`[model-discovery] ${providerName}: could not persist the preset rewrite (${errorMessage(error)}).`);
+	}
 }

@@ -82,13 +82,16 @@ import { completeDiscoverArgs, DISCOVER_USAGE, parseDiscoverArgs } from "./comma
 import {
 	errorMessage,
 	getStorageDiagnostic,
+	persistProfileRewrites,
 	recordSkippedScan,
 	recordFailedScan,
 	recordSuccessfulScan,
 	STORAGE_PATH_DISPLAY,
 	type DiscoveredProvider,
 	type ModelOverride,
+	type ProfileRewriteChange,
 } from "./storage.ts";
+import { rewriteStoredProfiles, storedProfileRewrite } from "./profile-rewrite.ts";
 import {
 	availabilityLabel,
 	buildDiagnosticsLines,
@@ -345,6 +348,65 @@ export default async function (pi: ExtensionAPI) {
 		samplingParamsByThinkingLevel?: Record<ThinkingLevel, Record<string, unknown>>;
 	};
 
+	/**
+	 * The stored presets of one model are a snapshot of a family. When the
+	 * resolved family differs from the family the snapshot was stamped with,
+	 * or a stored preset sends a thinking value the current controls reject,
+	 * the snapshot is rewritten from the current family defaults. The stored
+	 * set is updated in memory (this registration uses the new set) and the
+	 * change is returned for `persistProfileRewrites`.
+	 */
+	function profileRewriteChange(
+		provider: DiscoveredProvider,
+		modelId: string,
+		resolved: ResolvedModel,
+	): ProfileRewriteChange | undefined {
+		const stored = {
+			profiles: provider.modelProfiles?.[modelId] ?? [],
+			routing: provider.modelProfileRouting?.[modelId],
+		};
+		if (stored.profiles.length === 0 && stored.routing === undefined) return undefined;
+		const familyId = resolved.family?.id ?? "none";
+		const defaults =
+			resolved.defaultsOn && resolved.defaults
+				? { presets: resolved.defaults.presets, routing: resolved.defaults.routing }
+				: undefined;
+		const input = {
+			stored,
+			controls: resolved.thinking,
+			familyId,
+			provenance: provider.modelProfileFamily?.[modelId],
+			defaults,
+		};
+		const decision = storedProfileRewrite(input);
+		if (!decision.rewrite) {
+			// Legacy data without a stamp: stamp the current family, keep the set.
+			if (provider.modelProfileFamily?.[modelId] === undefined) {
+				return { modelId, family: familyId, provenanceOnly: true };
+			}
+			return undefined;
+		}
+		const next = rewriteStoredProfiles(input);
+		const modelProfiles = { ...provider.modelProfiles };
+		if (next.profiles.length > 0) modelProfiles[modelId] = next.profiles;
+		else delete modelProfiles[modelId];
+		provider.modelProfiles = Object.keys(modelProfiles).length > 0 ? modelProfiles : undefined;
+		const routingMap = { ...provider.modelProfileRouting };
+		if (next.routing !== undefined) routingMap[modelId] = next.routing;
+		else delete routingMap[modelId];
+		provider.modelProfileRouting = Object.keys(routingMap).length > 0 ? routingMap : undefined;
+		console.error(
+			`[model-discovery] ${provider.name}: rewrote the stored presets of "${modelId}" (${decision.reason}).`,
+		);
+		return {
+			modelId,
+			family: familyId,
+			profiles: next.profiles,
+			routing: next.routing,
+			removedRouting: next.removedRouting,
+		};
+	}
+
 	async function registerProvider(
 		provider: DiscoveredProvider,
 		prefetched?: ScannedCatalog,
@@ -396,10 +458,13 @@ export default async function (pi: ExtensionAPI) {
 		const plans = new Map<string, ModelThinkingPlan>();
 		const registeredConfigs: ModelConfig[] = [];
 		const baseModels: RegisteredBaseModel[] = [];
+		const profileRewriteChanges: ProfileRewriteChange[] = [];
 		for (const config of configs) {
 			const resolved = resolveModel(provider, config, familyRegistry, serverType, { repetitionPenaltyKey });
 			// A hidden model (for example an embedding model) is not registered.
 			if (resolved.hidden) continue;
+			const rewrite = profileRewriteChange(provider, config.id, resolved);
+			if (rewrite) profileRewriteChanges.push(rewrite);
 			registeredConfigs.push(config);
 			if (resolved.plan) plans.set(config.id, resolved.plan);
 			const base: RegisteredBaseModel = {
@@ -478,6 +543,7 @@ export default async function (pi: ExtensionAPI) {
 		}
 
 		provider.serverType = serverType;
+		persistProfileRewrites(provider.name, profileRewriteChanges);
 		return {
 			models: registeredConfigs,
 			rawModels: models,

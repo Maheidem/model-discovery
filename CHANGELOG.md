@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.0] - 2026-12-06
+
+### Added
+
+- Stored preset auto-rewrite. A stored preset set is a snapshot of the family defaults at save time, and it could go stale without anyone noticing: on mac-m3 the alias `main` swapped from Qwen3.8-Flash-Next to Qwen4-35B-A3B and the stored routing kept sending `reasoning_effort: "medium"`, which the Qwen4 template rejects. Now every registration checks each model with stored data two ways (`profile-rewrite.ts`): (1) the resolved family differs from the new `modelProfileFamily` provenance stamp (an additive optional field in `model-discovery.json`) → full rewrite from the current family defaults; (2) a stored preset sends a thinking value the current controls reject → the same rewrite, from any cause. The rewrite replaces the presets with the bundled ones, drops the rejected presets, keeps custom presets with valid values and their sampling, keeps a custom `aliasSlug`, and rebuilds the routing on the bundled level map. Legacy data without a stamp is validated but not rewritten; a valid stamp is written at the next registration. Without family defaults the rewrite only drops the invalid presets and removes a routing that names a dropped slug. The new set is used by the same registration; the file write reloads the config first (the startup scans run at the same time). Tests: `tests/profile-rewrite.test.ts` covers the control check, both triggers, the rewrite construction and the persistence.
+
 ## [0.13.1] - 2026-12-06
 
 ### Added

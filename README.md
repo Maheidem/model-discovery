@@ -19,8 +19,9 @@ pi install git:github.com/Maheidem/model-discovery
 - **Native-endpoint enrichment** — llama.cpp `/props`, oMLX `/v1/models/status`, Ollama `/api/tags` + `/api/ps`, and LM Studio `/api/v0/models` + `/api/v1/models` fill in what the OpenAI layer omits (real context windows, load state, VLM flags, thinking controls), silently best-effort
 - **Auto-detect vision-capable models (VLMs)** — from architecture metadata, llama.cpp `--mmproj` args, oMLX `model_type` or capabilities, then the family file
 - **Thinking profile of each model** — the server report or the family file says which thinking values a model accepts. The extension sends only those values
-- **Model families** — eleven bundled families give the recommended thinking values and sampling values. The family data gets updates with no new package version
+- **Model families** — twelve bundled families give the recommended thinking values and sampling values. The family data gets updates with no new package version
 - **Recommended defaults** — a base model of a known family sends the recommended values at each pi thinking level, with no stored preset
+- **Stored presets follow the family** — when a model's family changes, or a stored preset sends a thinking value the model now rejects, the stored presets and routing are rewritten from the current family defaults at the next registration (custom presets with valid values are kept)
 - **Fine-tune per-model overrides** — context window, max output, reasoning, vision, family, recommended defaults and hidden state
 - **Named model presets** — reuse complete thinking/sampling bundles as fixed aliases or as an adaptive alias that follows Shift-Tab
 - **Hidden non-chat models** — embedding, speech and reranker models stay out of `/model` by default
