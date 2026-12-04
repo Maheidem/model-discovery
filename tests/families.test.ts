@@ -85,6 +85,12 @@ const MODELS: [string, ModelKind, string | undefined][] = [
 	["LFM3-Omni", "chat", "lfm3-omni"],
 	["LFM3-VL-2B-MLX-8bit", "chat", undefined],
 	["LFM3-Audio-2B-MLX-8bit", "chat", undefined],
+	// Qwen4: the 35B-A3B MoE. `main` on mac-m3 matches nothing by name (manual override).
+	["Qwen4-35B-A3B-oQ4e-mtp", "chat", "qwen4"],
+	["qwen4-35b-a3b", "chat", "qwen4"],
+	["Qwen4-35B-A3B", "chat", "qwen4"],
+	["main", "chat", undefined],
+	["main_old", "chat", undefined],
 	// Other names
 	["Inkling-2-Small", "chat", "inkling2-small"],
 	["Inkling", "chat", "inkling"],
@@ -219,6 +225,24 @@ test("the bundled data is valid and has the approved values", () => {
 	assert.equal(family("qwen3.5-small").thinking?.defaultOn, false);
 	assert.equal(family("gemma4").thinking?.sendPreserve, false);
 	assert.equal(family("qwen3.6").extraPresets?.[0].sampling.presencePenalty, 0);
+	// Qwen4: no medium effort, sampling per the official card and the Unsloth guide
+	assert.deepEqual(family("qwen4").thinking?.efforts, ["low", "high", "xhigh"]);
+	assert.equal(family("qwen4").thinking?.sendPreserve, true);
+	assert.equal(family("qwen4").capabilities.contextWindow, 262144);
+	assert.deepEqual(family("qwen4").sampling.off, {
+		temperature: 0.7,
+		topP: 0.8,
+		topK: 20,
+		minP: 0,
+		presencePenalty: 1.5,
+	});
+	assert.deepEqual(family("qwen4").sampling.on, {
+		temperature: 1,
+		topP: 0.95,
+		topK: 20,
+		minP: 0,
+		presencePenalty: 0,
+	});
 	for (const entry of registry.families) assert.equal(entry.capabilities.tools, true, entry.id);
 });
 
@@ -326,6 +350,22 @@ test("the server report makes the profile of each live model", () => {
 		),
 		{ toggle: false, efforts: [...EFFORT_SCALE], preserveThinking: false, defaultOn: true, source: "server" },
 	);
+	// Qwen4-35B-A3B on oMLX after the template fix: the report names the three efforts.
+	assert.deepEqual(
+		resolveThinkingProfile(
+			{ thinkingDefault: true, preserveThinkingDefault: true, reasoningEfforts: ["low", "high", "xhigh"] },
+			family("qwen4"),
+		),
+		{ toggle: true, efforts: ["low", "high", "xhigh"], preserveThinking: true, defaultOn: true, source: "server" },
+	);
+	// Qwen4 with no server report: the family decides
+	assert.deepEqual(resolveThinkingProfile(undefined, family("qwen4")), {
+		toggle: true,
+		efforts: ["low", "high", "xhigh"],
+		preserveThinking: true,
+		defaultOn: true,
+		source: "family",
+	});
 });
 
 test("the server report without a family", () => {
@@ -450,6 +490,26 @@ test("mapLevels: Qwen 3.8 Flash (toggle and low, medium, high, xhigh)", () => {
 	assert.equal(map.high, "high");
 	assert.equal(map.max, "xhigh");
 	assert.equal(map.minimal, "low");
+});
+
+test("mapLevels: Qwen 4 (toggle and low, high, xhigh — no medium)", () => {
+	const map = mapLevels(profile(true, ["low", "high", "xhigh"]));
+	assert.deepEqual(effortOf(map), {
+		off: "off",
+		minimal: "low",
+		low: "low",
+		medium: "high",
+		high: "high",
+		xhigh: "xhigh",
+		max: "xhigh",
+	});
+	assert.deepEqual(map.controls.off, { enableThinking: false });
+	assert.deepEqual(map.controls.medium, { enableThinking: true, effort: "high" });
+	// The wire never carries "medium": the Qwen4 template rejects it.
+	for (const level of ["minimal", "low", "medium", "high", "xhigh", "max"] as const) {
+		const effort = map.thinkingLevelMap[level];
+		assert.ok(effort !== "medium" && effort !== undefined, `level ${level}`);
+	}
 });
 
 test("mapLevels: Inkling (efforts only, no toggle)", () => {

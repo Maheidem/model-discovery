@@ -167,7 +167,7 @@ test("the model panel shows the family, the thinking profile and the source of e
 		assert.deepEqual(rows[key].choices, ["on", "off", "auto"]);
 		assert.equal(rows[key].rawValue, "auto");
 	}
-	assert.deepEqual(rows["model:Qwen3.8-27B:family"].choices?.slice(0, 2), ["auto", "qwen3.8"]);
+	assert.deepEqual(rows["model:Qwen3.8-27B:family"].choices?.slice(0, 2), ["auto", "qwen4"]);
 	assert.equal(rows["model:Qwen3.8-27B:family"].choices?.at(-1), "none");
 });
 
@@ -302,7 +302,7 @@ test("the doctor report has the family data lines", () => {
 	const lines = buildDiagnosticsLines([], describeFamilyRegistry(registry));
 	const text = lines.join("\n");
 	assert.match(text, /Model family data\n  Family data layer: bundled\n  Revision: \d+\n  Updated: \d{4}-\d{2}-\d{2}/);
-	assert.match(text, /Families: 11/);
+	assert.match(text, /Families: 12/);
 	assert.match(buildDiagnosticsLines([], ["Rejected qwen3.8.json: bad"]).join("\n"), /Rejected qwen3\.8\.json: bad/);
 });
 

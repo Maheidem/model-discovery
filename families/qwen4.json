@@ -1,0 +1,51 @@
+{
+  "id": "qwen4",
+  "label": "Qwen 4",
+  "sources": [
+    "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+    "https://huggingface.co/Qwen/Qwen4-35B-A3B/raw/main/tokenizer-compat/chat_template.jinja",
+    "https://unsloth.ai/docs/models/qwen4"
+  ],
+  "match": [
+    "qwen[-_ ]?4(?!\\d)"
+  ],
+  "capabilities": {
+    "image": true,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 262144
+  },
+  "thinking": {
+    "toggle": true,
+    "efforts": [
+      "low",
+      "high",
+      "xhigh"
+    ],
+    "readsPreserve": true,
+    "sendPreserve": true,
+    "defaultOn": true
+  },
+  "sampling": {
+    "off": {
+      "temperature": 0.7,
+      "topP": 0.8,
+      "topK": 20,
+      "minP": 0,
+      "presencePenalty": 1.5
+    },
+    "on": {
+      "temperature": 1,
+      "topP": 0.95,
+      "topK": 20,
+      "minP": 0,
+      "presencePenalty": 0
+    }
+  },
+  "notes": {
+    "efforts": "The official template and the code renderer of the MLX quants accept only low, high and xhigh. There is no medium. Off is enable_thinking=false, which the template treats as reasoning_effort=off.",
+    "context": "The native context is 1048576. The fallback stays conservative (262144); the servers report their own value (oMLX reports 1000000).",
+    "smallQuants": "Unsloth: the UD-IQ1_S, UD-IQ1_M and UD-IQ2_XXS quants can loop. Use min_p 0.01 and presence_penalty 1.5 on those quants. Quant-specific, not a family value.",
+    "template": "The official repo has no chat_template.jinja at the root; the Jinja template is at tokenizer-compat/chat_template.jinja. The mlx-community quant ships the template as Python code (trust remote code), which oMLX discovery does not read."
+  }
+}

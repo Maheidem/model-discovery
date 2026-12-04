@@ -1,8 +1,9 @@
 {
   "schemaVersion": 1,
-  "revision": 2,
-  "updated": "2026-11-29",
+  "revision": 3,
+  "updated": "2026-12-06",
   "files": [
+    "qwen4.json",
     "qwen3.8.json",
     "qwen3.6.json",
     "qwen3.5-small.json",

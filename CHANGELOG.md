@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.13.1] - 2026-12-06
+
+### Added
+
+- Model family Qwen 4 (`qwen4.json`, released 2026-12-04 with `Qwen/Qwen4-35B-A3B`). The family covers the 35B-A3B MoE: image input, tools, fallback context 262144 (the native context is 1048576; the servers report their own value), and the thinking control of the official template: `enable_thinking` toggle plus the efforts `low`, `high` and `xhigh` (there is no `medium`), `preserve_thinking` sent, default on at effort `high`. The level map never sends `medium`, which the template rejects. Bundled sampling per the model card and the Unsloth guide, which agree: off `temperature` 0.7, `top_p` 0.80, `top_k` 20, `presence_penalty` 1.5; on `temperature` 1.0, `top_p` 0.95, `top_k` 20, `presence_penalty` 0. Note: the official repo has no `chat_template.jinja` at the root (it is under `tokenizer-compat/`), and the mlx-community quant `Qwen4-35B-A3B-oQ4e-mtp` ships the template as Python code (trust remote code) that oMLX discovery does not read, so oMLX reported no thinking values until the official Jinja template was copied into the model directory (done 2026-12-06 on both oMLX servers; both now report `thinking_default: true` and the three efforts). On mac-m3 the model id in `/v1/models` is the alias `main`, which matches no pattern; set the family override to `qwen4` on the model panel there. Tests: matcher entries, approved values, the server-report and family profiles, and a `mapLevels` test that `medium` never goes out. Verified live on local-mac: every pi level sends only the accepted efforts with the family sampling.
+
 ## [0.13.0] - 2026-11-29
 
 ### Added

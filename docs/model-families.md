@@ -93,6 +93,7 @@ With no server value, the name decides: `asr`, `stt`, `whisper` or `aligner` is 
 
 | Family id | Toggle | Efforts | Reads `preserve_thinking` | Default on | Send preserve | Template source |
 | --- | --- | --- | --- | --- | --- | --- |
+| `qwen4` (35B-A3B) | yes | low, high, xhigh | yes | yes | yes | <https://huggingface.co/Qwen/Qwen4-35B-A3B/raw/main/tokenizer-compat/chat_template.jinja> |
 | `qwen3` | yes | none | no | yes | no | <https://huggingface.co/Qwen/Qwen3-8B/raw/main/tokenizer_config.json> |
 | `qwen3.5-small` (0.8B, 2B) | yes | none | no | no | no | <https://huggingface.co/Qwen/Qwen3.5-0.8B/raw/main/chat_template.jinja> |
 | `qwen3.5` (4B and larger) | yes | none | no | yes | no | <https://huggingface.co/Qwen/Qwen3.5-9B/raw/main/chat_template.jinja> |
@@ -111,6 +112,7 @@ Notes:
 - `lfm3` and `lfm3-omni`: LiquidAI reports the whole LFM3 family as non-reasoning (`enable_thinking=True` is not supported). The chat template reads `enable_thinking` (default true for the text model, default false for the omni) and `preserve_thinking` (default false), and does not read `reasoning_effort`. The family declares no thinking control, so with no server report pi offers off only with the instruct preset. On the oMLX servers, the server report (the template flag) wins and pi offers the off/high toggle: default on for the text model (`thinking_default: true`) and default off for the omni model (`thinking_default: false`). In the `lfm3-omni` family the audio parameters of the speech stream (`audio_temperature=0.4`, `audio_repetition_penalty=1.2`) are not a pi path — pi consumes text only.
 - A Qwen name with no known generation (for example `qwen-max` or `Qwen2.5-7B`) matches no family.
 - `qwen3` does not match speech, embedding, reranker or Coder models.
+- `qwen4`: the template accepts only `low`, `high`, `xhigh` and `off` (no `medium`). `enable_thinking=false` is equivalent to `reasoning_effort="off"`, and conflicting combinations raise. With no controls the model thinks at effort `high` (the family default is on). The official repo has no `chat_template.jinja` at the root; the Jinja template is under `tokenizer-compat/`. The mlx-community quant (`Qwen4-35B-A3B-oQ4e-mtp`) ships the template as Python code (trust remote code), which oMLX discovery does not read: its status reports no thinking values until the official `chat_template.jinja` is copied into the model directory (done 2026-12-06 on local-mac and mac-m3). On mac-m3 the model id in `/v1/models` is the alias `main`, which matches no pattern; set the family override to `qwen4` on the model panel there.
 
 ### Fallback capabilities
 
@@ -118,6 +120,7 @@ Each context value is a fallback only. The server value wins.
 
 | Family id | Image | Audio | Tools | Fallback context |
 | --- | --- | --- | --- | --- |
+| `qwen4` | yes | no | yes | 262144 |
 | `qwen3` | no | no | yes | 32768 |
 | `qwen3.5-small` | yes | no | yes | 262144 |
 | `qwen3.5` | yes | no | yes | 262144 |
@@ -134,6 +137,20 @@ Each context value is a fallback only. The server value wins.
 
 The Unsloth value wins when the Unsloth guide and the model card are different.
 "Off" is the set for the preset with thinking off. "On" is the set for each preset with thinking on.
+
+### `qwen4`
+
+Sources: <https://unsloth.ai/docs/models/qwen4>, <https://huggingface.co/Qwen/Qwen4-35B-A3B>. The two agree.
+
+| Value | Off | On |
+| --- | --- | --- |
+| temperature | 0.7 | 1.0 |
+| topP | 0.80 | 0.95 |
+| topK | 20 | 20 |
+| minP | 0 | 0 |
+| presencePenalty | 1.5 | 0 |
+
+Unsloth: the small quants (UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS) can loop; use `min_p` 0.01 and `presence_penalty` 1.5 there. Quant-specific, not a family value.
 
 ### `qwen3.8`
 
