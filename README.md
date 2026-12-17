@@ -2,6 +2,8 @@
 
 A panel-based Pi control surface for discovering and managing local AI model sources. It works with llama.cpp, oMLX, Ollama, vLLM, SGLang, LM Studio, and other OpenAI-compatible servers, with useful status and diagnostics in TUI, RPC, JSON, and print modes.
 
+> **Homelab sync (local docs):** The bundled `families/*.json` registry is cross-checked against `~/Documents/dev/management/llm-self-hosting-management/` (`docs/02-model-parameters-and-families.md`, `data/models.csv`) using `scripts/sync-model-discovery.py`. When you add or change a model family here, update that repo too.
+
 ## Install
 
 ```bash

@@ -3,6 +3,8 @@
 This repo is the pi extension "Model Discovery". Its command is `/discover` (see `extensions/metadata.ts`). Its tool is `discover_models`.
 It follows the pi extension standard of the `pi-extension-builder` skill.
 
+**Homelab sync (2026-12-17):** After any change to `families/*.json` or provider quirks, check alignment with `~/Documents/dev/management/llm-self-hosting-management/` (`python3 ~/Documents/dev/management/llm-self-hosting-management/scripts/sync-model-discovery.py --check`) and update `docs/02-model-parameters-and-families.md` and `data/models.csv` when needed.
+
 ## Commands
 
 ```bash
