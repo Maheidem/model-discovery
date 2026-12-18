@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.15.1] - 2026-12-18
+
+### Notes
+
+- Re-release of `0.15.0` to npm (`0.15.0` hit a `409 Conflict` registry staged-version lock and was never published). No code changes from `v0.15.0`.
+
 ## [0.15.0] - 2026-12-18
 
 ### Added
