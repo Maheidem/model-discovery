@@ -19,11 +19,15 @@ import {
 	buildPresetSnapshot,
 	buildPresetsSnapshot,
 	buildRoutingSnapshot,
+	buildSourceSettingsSnapshot,
 	describeThinkingProfile,
 	ENDPOINT_PANEL_ROWS,
 	MODEL_PANEL_ROWS,
 	PRESET_FIELD_ORDER,
+	PRESET_PANEL_ROWS,
 	PRESETS_PANEL_ROWS,
+	ROUTING_PANEL_ROWS,
+	SOURCE_SETTINGS_PANEL_ROWS,
 	rescanConfirmMessage,
 	rescanNeedsConfirm,
 	type ModelPanelModel,
@@ -159,8 +163,9 @@ test("the model panel shows the family, the thinking profile and the source of e
 	assert.equal(rows["model:Qwen3.8-27B:vision"].value, "yes (server)");
 	assert.equal(rows["model:Qwen3.8-27B:reasoning"].value, "on (server)");
 	assert.equal(rows["model:Qwen3.8-27B:family"].value, "Qwen 3.8 (name)");
-	assert.equal(rows["model:Qwen3.8-27B:defaults"].value, "on · Qwen 3.8");
-	assert.equal(rows["model:Qwen3.8-27B:hidden"].value, "no · kind chat");
+	assert.equal(rows["model:Qwen3.8-27B:defaults"].value, "on · Qwen 3.8 (off, low, medium, xhigh)");
+	assert.equal(rows["model:Qwen3.8-27B:hidden"].value, "yes · chat");
+	assert.equal(rows["model:Qwen3.8-27B:hidden"].rawValue, "true");
 	// The reasoning row and the vision row cycle on, off, auto. The stored setting is the raw value.
 	for (const key of ["model:Qwen3.8-27B:vision", "model:Qwen3.8-27B:reasoning"]) {
 		assert.equal(rows[key].kind, "cycle");
@@ -199,7 +204,8 @@ test("the model panel shows a model with no family and a hidden model", () => {
 	assert.equal(frameHeight(plain.built.snapshot), MODEL_PANEL_ROWS);
 
 	const hidden = modelPanelText(panelModel({ id: "embeddinggemma-2", model_type: "embedding" }, "oMLX"));
-	assert.equal(hidden.rows["model:embeddinggemma-2:hidden"].value, "yes · kind embedding");
+	assert.equal(hidden.rows["model:embeddinggemma-2:hidden"].value, "no · hidden (embedding)");
+	assert.equal(hidden.rows["model:embeddinggemma-2:hidden"].rawValue, "false");
 	assert.equal(hidden.rows["model:embeddinggemma-2:family"].value, "none");
 
 	assert.equal(
@@ -216,10 +222,10 @@ test("the model panel of a model with no thinking control on the engine", () => 
 	assert.equal(rows[`model:${id}:reasoning`].value, "off (server)");
 	assert.equal(rows[`model:${id}:defaults`].value, "on · Inkling 2 Mini");
 	const off = modelPanelText(panelModel({ id, [ENRICH_KEY]: report }, "LM Studio", { familyDefaults: false }));
-	assert.equal(off.rows[`model:${id}:defaults`].value, "off · the base model sends no sampling");
+	assert.equal(off.rows[`model:${id}:defaults`].value, "off · base model sends no sampling");
 	// No family: no sampling, thus no recommended defaults.
 	const plain = modelPanelText(panelModel({ id: "plain-chat:latest", [ENRICH_KEY]: report }, "Ollama"));
-	assert.equal(plain.rows["model:plain-chat:latest:defaults"].value, "not available · no thinking control on this engine and no family sampling");
+	assert.equal(plain.rows["model:plain-chat:latest:defaults"].value, "not available · no thinking control and no family sampling");
 	// The same report on oMLX gives no profile: the text stays "none".
 	assert.match(modelPanelText(panelModel({ id, [ENRICH_KEY]: report }, "oMLX")).lines, /thinking: none(\n|$)/);
 	assert.equal(describeThinkingProfile({ toggle: false, efforts: [], preserveThinking: false, source: "server" }), "none · from server");
@@ -255,11 +261,11 @@ test("the presets panel has the row for the recommended presets, and arms it whe
 
 	const defaults = { label: "Qwen 3.8", presetCount: 4, aliasSlug: "adaptive", replaces: [] as string[] };
 	const free = rowOf({ ...base, defaults });
-	assert.equal(free.row?.label, "Customize recommended presets");
+	assert.equal(free.row?.label, "Copy family defaults to edit");
 	assert.equal(free.row?.value, "copy 4 preset(s) of Qwen 3.8 ›");
 	assert.equal(
 		free.detail,
-		"Copy the recommended presets of Qwen 3.8 into your config and turn on the @adaptive alias. You can then edit them.",
+		"Copy 4 preset(s) of Qwen 3.8 to customize and enable @adaptive.",
 	);
 
 	const replaces = { ...defaults, replaces: ["instruct"] };
@@ -352,7 +358,7 @@ test("a source whose engine does not run is a state, not an error", () => {
 	});
 	const panelText = [...(panel.snapshot.summaryLines ?? []), ...(panel.snapshot.detailLines ?? [])].join("\n");
 	assert.match(panelText, /engine state unknown/);
-	assert.match(panelText, /llama-swap did not answer \/running: no scan was made · Re-scan source starts the engine/);
+	assert.match(panelText, /llama-swap did not answer \/running · Re-scan source starts the engine/);
 	assert.doesNotMatch(panelText, /OFFLINE/);
 });
 
@@ -394,15 +400,15 @@ test("the source panel says that a re-scan starts the engine of a llama-swap mem
 	const built = buildEndpointSnapshot({ version: "0.0.0", source, models: [] });
 	const text = [...(built.snapshot.summaryLines ?? []), ...(built.snapshot.detailLines ?? [])].join("\n");
 	assert.match(text, /engine not running/);
-	assert.match(text, /the engine does not run: no scan was made · Re-scan source starts it/);
+	assert.match(text, /engine not running: using cached catalogue · Re-scan source starts it/);
 	assert.doesNotMatch(text, /OFFLINE|⚠/);
 	const rescanOf = (snapshot: typeof built.snapshot) => snapshot.sections.flatMap((section) => section.rows).find((row) => row.key === "source:desk-ollama:rescan");
 	// The engine does not run: the row needs two presses, like a destructive row.
 	assert.equal(rescanNeedsConfirm(source), true);
-	assert.equal(rescanOf(built.snapshot)?.value, 'arm… · start the engine "ollama" · stops the engine that runs');
+	assert.equal(rescanOf(built.snapshot)?.value, 'arm… · start "ollama" · stops active engine');
 	assert.equal(rescanOf(built.snapshot)?.valueStyle, "warning");
 	const armedBuilt = buildEndpointSnapshot({ version: "0.0.0", source, models: [], armed: ["source:desk-ollama:rescan"] });
-	assert.equal(rescanOf(armedBuilt.snapshot)?.value, '⚠ press again · start the engine "ollama" · stops the engine that runs');
+	assert.equal(rescanOf(armedBuilt.snapshot)?.value, '⚠ press again · start "ollama" · stops active engine');
 	assert.equal(rescanOf(armedBuilt.snapshot)?.valueStyle, "error");
 	assert.equal(frameHeight(armedBuilt.snapshot), ENDPOINT_PANEL_ROWS);
 	assert.equal(rescanConfirmMessage(source), 'Press enter again to start the engine "ollama" of "desk-ollama" — the engine that runs now stops.');
@@ -411,7 +417,7 @@ test("the source panel says that a re-scan starts the engine of a llama-swap mem
 	// The engine runs: one press, and the text says what the scan does.
 	const running = { ...source, online: true, engineNotRunning: false };
 	assert.equal(rescanNeedsConfirm(running), false);
-	assert.equal(rescanOf(buildEndpointSnapshot({ version: "0.0.0", source: running, models: [] }).snapshot)?.value, '↻ starts the engine "ollama" · stops the engine that runs');
+	assert.equal(rescanOf(buildEndpointSnapshot({ version: "0.0.0", source: running, models: [] }).snapshot)?.value, '↻ starts "ollama" · stops active engine');
 	// A usual source never needs two presses, also when it is offline.
 	assert.equal(rescanNeedsConfirm({ ...source, baseUrl: "http://host:8080" }), false);
 	assert.equal(frameHeight(built.snapshot), frameHeight(buildEndpointSnapshot({ version: "0.0.0", source: { ...source, baseUrl: "http://host:8080", engineNotRunning: false }, models: [] }).snapshot));
@@ -419,4 +425,114 @@ test("the source panel says that a re-scan starts the engine of a llama-swap mem
 	const usual = buildEndpointSnapshot({ version: "0.0.0", source: { ...source, baseUrl: "http://host:8080", engineNotRunning: false }, models: [] });
 	const usualRescan = usual.snapshot.sections.flatMap((section) => section.rows).find((row) => row.key === "source:desk-ollama:rescan");
 	assert.equal(usualRescan?.value, "↻ refetch + re-register");
+});
+
+test("every panel strictly fits its 23-row fixed frame, including routing, source settings, and 10-model source pages", () => {
+	const models = Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, flags: "", summary: "ctx 128,000", presetCount: 0 }));
+	const source = { name: "desk", baseUrl: "http://192.0.2.10", serverType: "Basalt", online: false, modelCount: 12, cachedCount: 12, hasApiKey: true };
+
+	// Source panel: 10 rows per page (9 models + page:next on page 0).
+	const ep = buildEndpointSnapshot({ version: "0.0.0", source, models, page: 0 });
+	assert.equal(frameHeight(ep.snapshot), ENDPOINT_PANEL_ROWS);
+	assert.equal(ep.snapshot.sections[0].rows.length, 10);
+	assert.equal(ep.pages, 2);
+
+	// Source settings subpanel: exact 23 rows + Clear API key turns "error" when armed (Bug #13).
+	const settingsIdle = buildSourceSettingsSnapshot({ version: "0.0.0", source });
+	assert.equal(frameHeight(settingsIdle.snapshot), SOURCE_SETTINGS_PANEL_ROWS);
+	const clearIdle = settingsIdle.snapshot.sections[0].rows.find((r) => r.key === "cfg:source:desk:apiKey:clear");
+	assert.equal(clearIdle?.valueStyle, "warning");
+	const settingsArmed = buildSourceSettingsSnapshot({ version: "0.0.0", source, armed: ["cfg:source:desk:apiKey:clear"] });
+	const clearArmed = settingsArmed.snapshot.sections[0].rows.find((r) => r.key === "cfg:source:desk:apiKey:clear");
+	assert.equal(clearArmed?.valueStyle, "error");
+
+	// Routing editor: all 7 Pi levels fit in exact 23 rows (Bug #2).
+	const levels = { off: "a", minimal: "a", low: "a", medium: "a", high: "a", xhigh: "a", max: "a" };
+	const routing = buildRoutingSnapshot({
+		version: "0.0.0",
+		sourceName: "desk",
+		modelId: "qwen4-35b",
+		aliasSlug: "adaptive",
+		aliasId: "qwen4-35b@adaptive",
+		enabled: true,
+		levels,
+		choices: ["a"],
+		issues: [],
+	});
+	assert.equal(frameHeight(routing.snapshot), ROUTING_PANEL_ROWS);
+
+	// Preset editor: exact 23 rows, stable handle on rename (Bug #4), engine-aware labels (Bug #7).
+	const fields = Object.fromEntries(PRESET_FIELD_ORDER.map((f) => [f, ""])) as Record<(typeof PRESET_FIELD_ORDER)[number], string>;
+	const basaltPreset = buildPresetSnapshot({
+		version: "0.0.0",
+		sourceName: "desk",
+		modelId: "qwen4-35b",
+		handle: "orig",
+		slug: "renamed",
+		fields,
+		aliasId: "qwen4-35b@renamed",
+		exposeAsModel: true,
+		issues: [],
+		isNew: false,
+		serverType: "Basalt",
+		page: 0,
+	});
+	assert.equal(frameHeight(basaltPreset.snapshot), PRESET_PANEL_ROWS);
+	assert.equal(basaltPreset.pages, 2);
+	const basaltRows = [0, 1].flatMap((page) =>
+		buildPresetSnapshot({
+			version: "0.0.0",
+			sourceName: "desk",
+			modelId: "qwen4-35b",
+			handle: "orig",
+			slug: "renamed",
+			fields,
+			aliasId: "qwen4-35b@renamed",
+			exposeAsModel: true,
+			issues: [],
+			isNew: false,
+			serverType: "Basalt",
+			page,
+		}).snapshot.sections[0].rows,
+	);
+	assert.equal(basaltRows.find((r) => r.key === "cfg:preset:qwen4-35b:orig:preserve_thinking")?.label, "preserve_reasoning");
+	assert.equal(basaltRows.find((r) => r.key === "cfg:preset:qwen4-35b:orig:repetition_penalty")?.label, "repetition_penalty");
+
+	// llama.cpp shows repeat_penalty; Ollama disables unsupported OpenAI-layer sampling fields.
+	const llamaRows = [0, 1].flatMap((page) =>
+		buildPresetSnapshot({
+			version: "0.0.0",
+			sourceName: "desk",
+			modelId: "m",
+			handle: "p",
+			fields,
+			aliasId: "m@p",
+			exposeAsModel: true,
+			issues: [],
+			isNew: false,
+			serverType: "llama.cpp",
+			supportsPreserve: false,
+			page,
+		}).snapshot.sections[0].rows,
+	);
+	assert.equal(llamaRows.find((r) => r.key === "cfg:preset:m:p:repetition_penalty")?.label, "repeat_penalty");
+	assert.equal(llamaRows.find((r) => r.key === "cfg:preset:m:p:preserve_thinking")?.disabled, true);
+
+	const ollamaRows = [0, 1].flatMap((page) =>
+		buildPresetSnapshot({
+			version: "0.0.0",
+			sourceName: "desk",
+			modelId: "qwen3.8-27b:latest",
+			handle: "p",
+			fields,
+			aliasId: "qwen3.8-27b:latest@p",
+			exposeAsModel: true,
+			issues: [],
+			isNew: false,
+			serverType: "Ollama",
+			page,
+		}).snapshot.sections[0].rows,
+	);
+	assert.equal(ollamaRows.find((r) => r.key === "cfg:preset:qwen3.8-27b:latest:p:top_k")?.disabled, true);
+	assert.match(ollamaRows.find((r) => r.key === "cfg:preset:qwen3.8-27b:latest:p:min_p")?.value ?? "", /not sent on Ollama/);
 });

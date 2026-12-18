@@ -94,20 +94,20 @@ function addValueRows(input: AddPanelInput): PanelRow[] {
 		{
 			key: ADD_FALLBACK_CTX_KEY,
 			label: "Fallback context window",
-			value: num(input.draft.defaultContextWindow),
+			value: input.draft.defaultContextWindow == null ? "auto (family or 128,000)" : num(input.draft.defaultContextWindow),
 			rawValue: input.draft.defaultContextWindow == null ? "" : String(input.draft.defaultContextWindow),
 			kind: "input",
 			valueStyle: "muted",
-			inputHint: "Used only for models the server reports nothing about · whole number > 0 · Esc cancels",
+			inputHint: "Optional override when server reports no context · blank = family or 128,000 · Esc cancels",
 		},
 		{
 			key: ADD_FALLBACK_MAX_KEY,
 			label: "Fallback max output",
-			value: num(input.draft.defaultMaxTokens),
+			value: input.draft.defaultMaxTokens == null ? "auto (16,384)" : num(input.draft.defaultMaxTokens),
 			rawValue: input.draft.defaultMaxTokens == null ? "" : String(input.draft.defaultMaxTokens),
 			kind: "input",
 			valueStyle: "muted",
-			inputHint: "Used only for models the server reports nothing about · whole number > 0 · Esc cancels",
+			inputHint: "Optional override when server reports no max output · blank = 16,384 · Esc cancels",
 		},
 	];
 }
@@ -124,8 +124,8 @@ export function buildAddSnapshot(input: AddPanelInput): PanelSnapshot {
 	const detailLines = review
 		? [
 				missing
-					? `⚠ ${missing} model(s) have unreported values · set a fallback or edit the model`
-					: "every model reported its values",
+					? `${missing} visible model(s) did not report context · family or 128,000 default applies`
+					: "every visible model has context from server or family",
 				input.note ?? "nothing is written until you Register",
 			]
 		: [

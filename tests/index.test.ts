@@ -173,8 +173,8 @@ test("bare TUI command opens the canonical fixed-height home panel (slice 1a)", 
 	assert.match(home, /Model Discovery/);
 	assert.match(home, new RegExp(`v${modelDiscoveryVersion()}`));
 	assert.match(home, /Actions/);
-	assert.match(home, /Discover now/);
-	assert.match(home, /Configure advanced/);
+	assert.match(home, /Re-scan all sources/);
+	assert.match(home, /Maintenance & Help/);
 });
 
 test("bare and status commands emit useful text outside TUI", async () => {
@@ -865,11 +865,11 @@ test("TUI: Re-scan source of a member whose engine does not run needs a second p
 			const memberRequests = () => swap.requests.filter((path) => path !== "/running");
 			const ctx = scriptedTui([
 				(press) => {
-					// The open of the panel asked /running only.
+					// Instant open from cache: zero network calls to the member on open.
 					assert.deepEqual(memberRequests(), []);
 					const first = press("r");
 					assert.match(first, /Press enter again to start the engine "ollama" of "desk-ollama" — the engine that runs now stops\./);
-					assert.match(first, /⚠ press again · start the engine "ollama" · stops the engine that runs/);
+					assert.match(first, /⚠ press again · start "ollama" · stops active engine/);
 					// The first press sends no request.
 					assert.deepEqual(memberRequests(), [], `running=${JSON.stringify(running)}`);
 					assert.equal(stored().cachedModels?.[0]?.id, "cached:latest");
@@ -878,16 +878,18 @@ test("TUI: Re-scan source of a member whose engine does not run needs a second p
 				},
 				(press) => {
 					// The panel opens again with the live catalogue. The engine runs now, so one press scans.
-					assert.doesNotMatch(press("j"), /arm… · start the engine/);
+					assert.doesNotMatch(press("j"), /arm… · start "ollama"/);
 					press("q");
 				},
 			], notifications);
 			await h.commands.get("discover")?.handler("source open desk-ollama", ctx);
 			assert.equal(ctx.stepsLeft(), 0, "each panel step ran");
 			assert.deepEqual(memberRequests().sort(), ["/upstream/ollama/api/ps", "/upstream/ollama/api/tags", "/upstream/ollama/v1/models"]);
-			assert.match(notifications.join("\n"), /Re-scan complete: Ollama · 1 model\(s\)\./);
+			assert.match(notifications.join("\n"), /Re-scan complete: Ollama · 1 model\(s\) registered\./);
 			assert.equal(stored().cachedModels?.[0]?.id, "live:latest");
 			assert.equal(stored().lastScanSkipped, undefined);
+			// Bug #1 fix: Re-scan source MUST re-register Pi's live models immediately.
+			assert.deepEqual(h.registered.get("desk-ollama")?.map((model) => model.id), ["live:latest"]);
 		} finally {
 			await swap.close();
 			saveProviders([]);
@@ -915,7 +917,7 @@ test("TUI: Re-scan source of a usual source, and of a member whose engine runs, 
 			assert.equal(ctx.stepsLeft(), 0, "each panel step ran");
 			const scansAfter = swap.requests.filter((request) => request.endsWith("/v1/models")).length;
 			assert.equal(scansAfter, scansBefore + 1, `one rescan for ${path}`);
-			assert.match(notifications.join("\n"), /Re-scan complete: .* · 1 model\(s\)\./);
+			assert.match(notifications.join("\n"), /Re-scan complete: .* · 1 model\(s\) registered\./);
 		} finally {
 			await swap.close();
 			saveProviders([]);
@@ -1040,7 +1042,7 @@ test("a scan that lists only an embedding model keeps the cache, on each headles
 	}
 });
 
-test("TUI: the open of a source panel and Re-scan source keep the cache when only an embedding model is listed", { concurrency: false }, async () => {
+test("TUI: opening a source panel is instant from cache and Re-scan source keeps the cache when only an embedding model is listed", { concurrency: false }, async () => {
 	const lms = await fakeLmStudio(false);
 	try {
 		// The start sees the full list. Then the engine "restarts" and lists the embedding model only.
@@ -1050,14 +1052,13 @@ test("TUI: the open of a source panel and Re-scan source keep the cache when onl
 		const notifications: string[] = [];
 		const ctx = scriptedTui([
 			(press) => {
-				// The scan at the open of the panel was refused.
-				assert.match(notifications.join("\n"), KEPT);
+				// Instant open from cache: no scan on open, zero warnings yet.
+				assert.equal(notifications.length, 0);
 				assert.deepEqual(cachedIds(), [LMS_CHAT.id, LMS_GEMMA.id, LMS_EMBEDDING.id]);
-				notifications.length = 0;
 				press("r");
 			},
 			(press) => {
-				// The rescan was refused too. The panel shows the cached catalogue.
+				// Re-scan refused the embedding-only catalogue and kept the cached models.
 				assert.match(notifications.join("\n"), KEPT);
 				assert.doesNotMatch(notifications.join("\n"), /Re-scan complete/);
 				press("q");
@@ -1222,4 +1223,59 @@ test("report: after enter on next page the message line shows the page marker", 
 		assertReportShortcuts(screen);
 		press("q");
 	});
+});
+
+test("TUI: preset editor edits fields on Ollama models with ':' in id and keeps stable row keys on rename", { concurrency: false }, async () => {
+	const swap = await fakeLlamaSwap(["ollama"]);
+	try {
+		const { h } = await startWith({
+			name: "desk-ollama",
+			baseUrl: `${swap.url}/upstream/ollama`,
+			serverType: "Ollama",
+			cachedModels: [{ id: "qwen3.8-27b:latest", owned_by: "library" }],
+			lastScanned: 1,
+			profileSchemaVersion: 2,
+		});
+		const notifications: string[] = [];
+		const ctx = scriptedTui([
+			// 1. Source panel: cursor starts on the first model ("qwen3.8-27b:latest") -> Space opens Model panel.
+			(press) => { press(" "); },
+			// 2. Model panel: "p" opens Custom presets & aliases.
+			(press) => { press("p"); },
+			// 3. Presets panel: "n" creates a new preset with free slug "custom".
+			(press) => { press("n"); },
+			// 4. Preset editor: cursor starts directly on temperature (first enabled row), edit to 0.5, rename slug to "fast", save ("s").
+			(press) => {
+				// Start editing temperature immediately (cursor is already on the first enabled row).
+				press(" ");
+				for (const ch of "0.5") press(ch);
+				let screen = press("\r");
+				assert.doesNotMatch(screen, /Unknown setting/, "Bug #14: ':' in Ollama model id must not break preset apply");
+				assert.match(screen, /› temperature\s+0\.5/);
+				// Rename preset slug without cursor jumping (Bug #4).
+				for (let i = 0; i < 12 && !/› Preset name/.test(screen); i++) screen = press("j");
+				assert.match(screen, /› Preset name/, `expected Preset name row focused:\n${screen}`);
+				press(" ");
+				for (let i = 0; i < 10; i++) press("\x7f");
+				for (const ch of "fast") press(ch);
+				screen = press("\r");
+				assert.match(screen, /› Preset name\s+fast/, "Bug #4: cursor must stay on Preset name after rename");
+				// Save with shortcut "s".
+				press("s");
+			},
+			// 5. Back on Presets -> "q" -> Model -> "q" -> Source -> "q".
+			(press) => { press("q"); },
+			(press) => { press("q"); },
+			(press) => { press("q"); },
+		], notifications);
+		await h.commands.get("discover")?.handler("source open desk-ollama", ctx);
+		assert.equal(ctx.stepsLeft(), 0, "all TUI steps ran");
+		const savedProfiles = stored().modelProfiles?.["live:latest"] ?? [];
+		assert.equal(savedProfiles.length, 1);
+		assert.equal(savedProfiles[0]?.slug, "fast");
+		assert.equal(savedProfiles[0]?.sampling?.temperature, 0.5);
+	} finally {
+		await swap.close();
+		saveProviders([]);
+	}
 });

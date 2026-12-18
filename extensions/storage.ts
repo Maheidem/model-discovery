@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import {
 	migrateLegacyProfileRouting,
 	validateModelProfile,
@@ -8,6 +8,7 @@ import {
 	type ModelProfileRouting,
 } from "./profiles.ts";
 import { CONFIG_PATH } from "./config.ts";
+import { rewriteSettingsAdaptiveRefs, type V3MigrationResult } from "./profile-migration.ts";
 import { redactSecret, restoreEnrichment, type EnrichmentResult, type ScanBlock } from "./providers.ts";
 
 export interface ModelOverride {
@@ -384,4 +385,74 @@ export function persistProfileRewrites(providerName: string, changes: ProfileRew
 	} catch (error) {
 		console.error(`[model-discovery] ${providerName}: could not persist the preset rewrite (${errorMessage(error)}).`);
 	}
+}
+
+export interface PersistedV3Migration {
+	backupPath?: string;
+	settingsUpdated: boolean;
+	settingsBackupPath?: string;
+}
+
+/**
+ * Persist a v2 → v3 migration result:
+ *   1. Saves a timestamped `0600` backup of `model-discovery.json` whenever
+ *      redundant presets/routing or orphans were removed.
+ *   2. Atomically writes the migrated providers list.
+ *   3. Rewrites matching `@adaptive` references in Pi's `settings.json`
+ *      (`defaultModel`, `enabledModels`, `modelThinkingLevels`) to the base
+ *      model id, backing up `settings.json` first.
+ * Never throws.
+ */
+export function persistV3Migration(
+	providers: DiscoveredProvider[],
+	result: V3MigrationResult,
+	options: { storagePath?: string; settingsPath?: string; timestamp?: string } = {},
+): PersistedV3Migration {
+	const out: PersistedV3Migration = { settingsUpdated: false };
+	if (!result.changed) return out;
+	const storagePath = options.storagePath ?? STORAGE_PATH;
+	const settingsPath = options.settingsPath ?? join(dirname(storagePath), "settings.json");
+	const stamp = options.timestamp ?? new Date().toISOString().replace(/[:.]/g, "-");
+
+	try {
+		if (result.removedData && existsSync(storagePath)) {
+			const backupPath = `${storagePath}.bak-${stamp}`;
+			writeFileSync(backupPath, readFileSync(storagePath), { mode: 0o600 });
+			out.backupPath = backupPath;
+		}
+		if (storagePath === STORAGE_PATH) {
+			writeProvidersAtomic(providers);
+		} else {
+			mkdirSync(dirname(storagePath), { recursive: true });
+			const tmp = `${storagePath}.${process.pid}.${Date.now()}.tmp`;
+			writeFileSync(tmp, JSON.stringify(providers, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+			renameSync(tmp, storagePath);
+		}
+	} catch (error) {
+		console.error(`[model-discovery] could not persist v2->v3 migration (${errorMessage(error)}).`);
+		return out;
+	}
+
+	if (result.migratedAliases.length > 0 && existsSync(settingsPath)) {
+		try {
+			const originalRaw = readFileSync(settingsPath, "utf8");
+			const parsed = JSON.parse(originalRaw) as unknown;
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const rewritten = rewriteSettingsAdaptiveRefs(parsed as Record<string, unknown>, result.migratedAliases);
+				if (rewritten.changed) {
+					const settingsBackupPath = `${settingsPath}.bak-${stamp}`;
+					writeFileSync(settingsBackupPath, originalRaw, { encoding: "utf8", mode: 0o600 });
+					out.settingsBackupPath = settingsBackupPath;
+					const tmp = `${settingsPath}.${process.pid}.${Date.now()}.tmp`;
+					writeFileSync(tmp, JSON.stringify(rewritten.next, null, 2) + "\n", "utf8");
+					renameSync(tmp, settingsPath);
+					out.settingsUpdated = true;
+				}
+			}
+		} catch (error) {
+			console.error(`[model-discovery] could not update settings.json during v2->v3 migration (${errorMessage(error)}).`);
+		}
+	}
+
+	return out;
 }

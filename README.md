@@ -41,11 +41,11 @@ pi install git:github.com/Maheidem/model-discovery
 
 | Surface | Open | Contents |
 | --- | --- | --- |
-| Home dashboard | `/discover` | version header, per-source health rows, scan status, actions (add, presets, routing, rescan, doctor, configure advanced…) |
-| Source panel | pick a source | live scan header, rename, masked API key entry (validate-and-revalidate), fallback ctx/max, per-model overrides, arm-then-confirm remove |
-| Model panel | model row | the value in use and its source for each field; reasoning, vision, recommended defaults, family and hidden rows; presets and routing entries |
-| Presets / routing | presets · routing rows | draft-until-save editor; "Customize recommended presets"; "Map presets by kind" across the seven Pi thinking levels |
-| Advanced hub | `Configure advanced…` | re-scan all, family data update, diagnostics, storage path, command reference, per-source config entries |
+| Home dashboard | `/discover` | version header, paginated per-source health rows, scan status, compact actions (add, re-scan all, diagnostics, maintenance & help…) |
+| Source panel | pick a source | opens immediately from cache (models-first, paginated); explicit Re-scan (`r`) and Source settings… subpanel (rename, masked API key, clearable fallback ctx/max, arm-then-confirm remove) |
+| Model panel | model row | `Adaptive defaults` at top, effective engine tag, value + source for each field; reasoning, vision, family, `Visible in /model`, custom presets & aliases… |
+| Custom presets & aliases | model row → presets | base model is already adaptive; copy family defaults to edit, create custom presets with engine-aware field labels, optional adaptive alias (`@adaptive`) mapped across all seven Pi thinking levels |
+| Maintenance & Help | `Maintenance & Help…` | re-scan all, family data update, diagnostics, storage path, command reference |
 | Tool cards | `discover_models` | neutral per-state cards: `✓ registered`, `⊘ online · no models`, `✗ failed` — plus the next action |
 
 Parity rules (enforced by `tests/ui-parity.test.ts`): every panel row key maps to a nested `/discover` verb and an application method; secrets are accepted **only** through the masked field or `--key-from-env`, never inline; destructive rows require two presses in TUI and `--yes` headless; failure severity is read from authoritative `isError` flags, never from message text.
@@ -206,7 +206,7 @@ A native endpoint that is missing changes nothing. When a native call fails, eac
 - The **Vision** and **Reasoning** rows and the `vision` and `reasoning` verbs accept `on`, `off` and `auto`. `auto` deletes your setting.
 - A model that is not a chat model is hidden by default. Its kind is embedding, speech-to-text, text-to-speech, reranker or other. Pi does not register a hidden model.
 - The server model type decides the kind. With no server value, the model name decides (for example `embed`, `rerank`, `asr`, `tts`).
-- `/discover model <id> hidden off` or the row **Hidden from /model** registers a hidden model. `hidden on` hides a chat model.
+- `/discover model <id> hidden off` or the row **Visible in /model** registers a hidden model. `hidden on` hides a chat model.
 - The **Family** row and `/discover model <id> family <family>` set the family of a model with an unclear name. `auto` finds the family from the name again. `none` gives the model no family.
 
 ### Compatibility settings
@@ -307,16 +307,16 @@ Eleven families are bundled:
 A base model of a known family sends the recommended thinking values and sampling values at each Pi level. No stored preset is necessary. A model with a server thinking report and no family sends the thinking values only.
 
 - The footer shows `defaults: <family> · <preset>`, for example `defaults: Qwen 3.8 · thinking-medium`.
-- The row **Recommended defaults** or `/discover model <id> defaults off` turns the defaults off. The base model then sends the on/off switch only, with no effort and no sampling. A model with no switch then sends no thinking field.
+- The row **Adaptive defaults** or `/discover model <id> defaults off` turns the defaults off. The base model then sends the on/off switch only, with no effort and no sampling. A model with no switch then sends no thinking field.
 - `/discover model <id> defaults on` turns the defaults on again.
 
 Behaviour change from 0.10.0: the base Qwen 3.8 model on oMLX now sends `reasoning_effort` and sampling values. In 0.10.0 it sent the on/off switch only. Set `defaults off` to get the 0.10.0 behaviour.
 
 ### Customize the recommended presets
 
-The recommended presets are not in your config. To edit them, copy them first:
+The base model `<model>` is already adaptive with the family's recommended presets across every Pi thinking level — no `@adaptive` alias is needed unless you want to customize values. To edit them, copy them first:
 
-- Use the row **Customize recommended presets** in **Thinking & presets**, or
+- Use the row **Copy family defaults to edit** in **Custom presets & aliases…**, or
 - run `/discover preset defaults <source> <modelId>`.
 
 The action does this:

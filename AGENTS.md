@@ -33,7 +33,7 @@ npm pack --dry-run         # show the packed file list
 | --- | --- | --- |
 | Pi adapter | `extensions/index.ts` | The only file that calls the `pi` API. It holds all panel flows, the command handler and the tool. |
 | Application | `extensions/application.ts` | `createDiscoveryApplication(repository)`. All config mutations go through it. Tests give it an in-memory `DiscoveryRepository`. |
-| Domain | `providers.ts`, `profiles.ts`, `families.ts`, `family-store.ts`, `model-plan.ts`, `profile-rewrite.ts`, `schema-repair.ts`, `storage.ts`, `commands.ts` | Pure logic and file I/O. No `pi` API call. `config.ts` imports only `getAgentDir()`. |
+| Domain | `providers.ts`, `profiles.ts`, `families.ts`, `family-store.ts`, `model-plan.ts`, `profile-migration.ts`, `profile-rewrite.ts`, `schema-repair.ts`, `storage.ts`, `commands.ts` | Pure logic and file I/O. No `pi` API call. `config.ts` imports only `getAgentDir()`. |
 | Screens | `extensions/ui/*.ts`, `ui-model.ts` | Pure builders. Input data in, `PanelSnapshot` out. `index.ts` gives the snapshot to `SettingsPanel` of `@maheidem/pi-panel-kit`. |
 
 Tests import the domain, application and screen modules directly. Only `tests/index.test.ts` and `tests/offline.e2e.ts` load `index.ts`.

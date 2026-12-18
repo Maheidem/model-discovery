@@ -84,6 +84,7 @@ import {
 	errorMessage,
 	getStorageDiagnostic,
 	persistProfileRewrites,
+	persistV3Migration,
 	recordSkippedScan,
 	recordFailedScan,
 	recordSuccessfulScan,
@@ -92,6 +93,7 @@ import {
 	type ModelOverride,
 	type ProfileRewriteChange,
 } from "./storage.ts";
+import { migrateProvidersToV3, PROFILE_SCHEMA_VERSION } from "./profile-migration.ts";
 import { rewriteStoredProfiles, storedProfileRewrite } from "./profile-rewrite.ts";
 import {
 	availabilityLabel,
@@ -103,12 +105,11 @@ import {
 } from "./ui-model.ts";
 import {
 	buildEndpointSnapshot,
-	buildModelPickerSnapshot,
 	buildModelSnapshot,
 	buildPresetSnapshot,
 	buildPresetsSnapshot,
 	buildRoutingSnapshot,
-	buildSourcePickerSnapshot,
+	buildSourceSettingsSnapshot,
 	hiddenTag,
 	presetDefaultsKey,
 	presetFieldKey,
@@ -147,7 +148,7 @@ import {
 	type ToolCardLine,
 } from "@maheidem/pi-panel-kit";
 import { buildAdvancedSnapshot } from "./ui/advanced-panel.ts";
-import { buildHomeSnapshot, formatAge, type HomeSnapshotInput, type HomeSourceInput } from "./ui/home.ts";
+import { buildHomePanel, formatAge, type HomeSnapshotInput, type HomeSourceInput } from "./ui/home.ts";
 import { modelDiscoveryVersion } from "./version.ts";
 
 // ---------------------------------------------------------------------------
@@ -597,7 +598,7 @@ export default async function (pi: ExtensionAPI) {
 		if (live.models.length === 0) throw new Error("Endpoint is online but reports no models.");
 		const provider: DiscoveredProvider = existing
 			? { ...existing, baseUrl: url, apiKey: options.apiKey ?? existing.apiKey }
-			: { name: providerName, baseUrl: url, apiKey: options.apiKey };
+			: { name: providerName, baseUrl: url, apiKey: options.apiKey, profileSchemaVersion: PROFILE_SCHEMA_VERSION };
 		const verdict = judgeScan(provider, live.models);
 		let registered: Awaited<ReturnType<typeof registerProvider>>;
 		try {
@@ -625,6 +626,23 @@ export default async function (pi: ExtensionAPI) {
 	// Register saved providers at startup (concurrent — one dead endpoint can't block the others)
 	const providers = app.listSources();
 	if (providers.length > 0) {
+		const v3 = migrateProvidersToV3(providers, familyRegistry);
+		if (v3.changed) {
+			const persisted = persistV3Migration(providers, v3);
+			if (v3.removedData) {
+				const parts: string[] = [];
+				if (v3.migratedAliases.length > 0) {
+					parts.push(`cleaned ${v3.migratedAliases.length} redundant @adaptive copy(ies) (base models are now adaptive by default)`);
+				}
+				if (v3.prunedOrphans.length > 0) {
+					parts.push(`pruned ${v3.prunedOrphans.length} orphaned preset set(s)`);
+				}
+				if (persisted.settingsUpdated) {
+					parts.push("updated settings.json references to base models");
+				}
+				console.error(`[model-discovery] v3 migration: ${parts.join("; ")}.`);
+			}
+		}
 		const results = await Promise.allSettled(
 			providers.map(async (provider) => {
 				try {
@@ -835,8 +853,12 @@ export default async function (pi: ExtensionAPI) {
 
 	function modelDescription(resolved: ResolvedModel, source?: ModelPlanSource): string {
 		const override = source?.modelOverrides?.[resolved.config.id];
-		const ovMark = override && Object.keys(override).length > 0 ? " (edited)" : "";
-		return `ctx ${fmt(resolved.contextWindow)} · max ${fmt(resolved.maxTokens)} · ${resolved.config.source}${ovMark}`;
+		const ovMark = override && Object.keys(override).length > 0 ? " · edited" : "";
+		const adaptive =
+			!resolved.hidden && resolved.defaultsOn && resolved.defaults
+				? ` · adaptive${resolved.family ? ` (${resolved.family.label})` : ""}`
+				: "";
+		return `ctx ${fmt(resolved.contextWindow)}${adaptive}${ovMark}`;
 	}
 
 	/** One model row of a source panel or of a model picker. */
@@ -1317,42 +1339,27 @@ export default async function (pi: ExtensionAPI) {
 		await showReport(ctx, "Model family data", lines.join("\n"));
 	}
 
-	/** Host for `ui/advanced-panel.ts` — maintenance hub + per-source config entries. */
+	/** Host for `ui/advanced-panel.ts` — global maintenance & help hub. */
 	async function advancedPanel(ctx: ExtensionCommandContext): Promise<void> {
-		let page = 0;
 		for (;;) {
-			const sources = app.listSources().map((p) => ({
-				name: p.name,
-				serverType: p.serverType ?? "OpenAI-compatible",
-				hasApiKey: Boolean(p.apiKey),
-				cachedCount: p.cachedModels?.length ?? 0,
-			}));
 			const diagnostic = getStorageDiagnostic();
 			const rebuild = () =>
 				buildAdvancedSnapshot({
 					version: modelDiscoveryVersion(),
 					storagePath: STORAGE_PATH_DISPLAY,
-					sources,
-					page,
+					sourceCount: app.listSources().length,
 					notes: diagnostic ? [diagnostic.message] : undefined,
 				});
 			const result = await runPanel(ctx, (deps) =>
 				new SettingsPanel({
 					...deps,
 					snapshot: () => rebuild().snapshot,
-					apply: () => "Configuration fields live on each source panel — pick a source above.",
+					apply: () => "This screen has no editable fields.",
 					activate: (key): PanelActionResult => {
-						if (key === PAGE_NEXT_KEY) {
-							page = rebuild().page + 1 < rebuild().pages ? page + 1 : page;
-							return { kind: "updated" };
-						}
-						if (key === PAGE_PREV_KEY) {
-							page = Math.max(0, page - 1);
-							return { kind: "updated" };
-						}
 						if (key === BACK_KEY) return { kind: "close", action: "back" };
-						if (["rescan-all", "families-update", "doctor", "paths", "help-verbs"].includes(key)) return { kind: "close", action: key };
-						if (key.startsWith("cfg:source:") && key.endsWith(":advanced")) return { kind: "close", action: key };
+						if (["rescan-all", "families-update", "doctor", "paths", "help-verbs"].includes(key)) {
+							return { kind: "close", action: key };
+						}
 						return { kind: "none" };
 					},
 				}),
@@ -1377,12 +1384,6 @@ export default async function (pi: ExtensionAPI) {
 			}
 			if (action === "help-verbs") {
 				await showReport(ctx, "Command reference", DISCOVER_USAGE);
-				continue;
-			}
-			if (action.startsWith("cfg:source:") && action.endsWith(":advanced")) {
-				const name = action.slice("cfg:source:".length, -":advanced".length);
-				const provider = app.findSource(name);
-				if (provider) await endpointPanel(ctx, provider);
 				continue;
 			}
 			return;
@@ -1434,53 +1435,27 @@ export default async function (pi: ExtensionAPI) {
 		return routing.enabled ? `enabled as @${routing.aliasSlug}` : "disabled";
 	}
 
-	/** Host for `ui/endpoint-panel.ts`: scan header, model window, source mutations. */
-	async function endpointPanel(ctx: ExtensionCommandContext, provider: DiscoveredProvider): Promise<void> {
-		// The open of the panel is not a request to start an engine. A llama-swap
-		// member that does not run, or whose state is not known, shows its cached
-		// catalogue. The row "Re-scan source" starts it.
-		let live: ScannedCatalog | null = null;
-		const block = await scanBlockOf(provider);
-		if (block) {
-			recordSkippedScan(provider, block);
-		} else {
-			live = await runLoader(
-				ctx,
-				`Scanning ${provider.baseUrl}...`,
-				(signal) => fetchModels(provider.baseUrl, provider.apiKey, signal, { previous: provider.cachedModels }),
-				(error) => recordFailedScan(provider, error),
-			);
-			if (live && live.models.length === 0) {
-				const error = new Error("Endpoint reported no models; retaining the last known-good catalogue.");
-				recordFailedScan(provider, error);
-				ctx.ui.notify(error.message, "warning");
-				live = null;
-			} else if (live) {
-				const verdict = judgeScan(provider, live.models);
-				if (verdict.kind === "keep-cache") {
-					// The open of the panel registers nothing. The registered cache stays.
-					const error = new IncompleteScanError(provider.name, verdict.idCount);
-					recordFailedScan(provider, error);
-					ctx.ui.notify(error.message, "warning");
-					live = null;
-				} else {
-					recordSuccessfulScan(provider, live.models, live.serverType, true, live.enrichment);
-				}
-			}
-		}
-
-		let page = 0;
+	/**
+	 * Host for `ui/endpoint-panel.ts` source settings subpanel.
+	 * Returns `{ removed, live }` so the parent source panel knows whether to return home.
+	 */
+	async function sourceSettingsPanel(
+		ctx: ExtensionCommandContext,
+		provider: DiscoveredProvider,
+		live: ScannedCatalog | null,
+	): Promise<{ removed: boolean; live: ScannedCatalog | null }> {
 		const armed = new Set<string>();
-		let initialKey: string | undefined;
-
+		let currentLive = live;
 		for (;;) {
-			const input = endpointPanelInput(provider, live, page, [...armed]);
-			const built = buildEndpointSnapshot(input);
-			const rebuild = () => buildEndpointSnapshot(endpointPanelInput(provider, live, page, [...armed]));
+			const rebuild = () =>
+				buildSourceSettingsSnapshot({
+					version: modelDiscoveryVersion(),
+					source: endpointPanelInput(provider, currentLive, 0, [...armed]).source,
+					armed: [...armed],
+				});
 			const result = await runPanel(ctx, (deps) =>
 				new SettingsPanel({
 					...deps,
-					initialKey,
 					snapshot: () => rebuild().snapshot,
 					apply: (key, raw) => {
 						const m = key.match(/^cfg:source:(.+?):(name|defaultContextWindow|defaultMaxTokens)$/);
@@ -1495,25 +1470,31 @@ export default async function (pi: ExtensionAPI) {
 							const renamed = app.renameSource(provider, newName);
 							if (!renamed.ok) return `Cannot rename — "${newName}" already exists.`;
 							try {
-								// With no catalogue this is a background scan. A blocked scan registers nothing.
-								void registerProvider(provider, live ?? cachedCatalog(provider)).catch((error) =>
+								void registerProvider(provider, currentLive ?? cachedCatalog(provider)).catch((error) =>
 									ctx.ui.notify(`"${newName}" is not registered: ${errorMessage(error)}`, "warning"),
 								);
 								pi.unregisterProvider(renamed.oldName);
 								app.saveSource(provider);
-								ctx.ui.notify(`Renamed to "${newName}"${live ? "" : " using the cached catalogue"}.`, "info");
+								ctx.ui.notify(`Renamed to "${newName}"${currentLive ? "" : " using the cached catalogue"}.`, "info");
 							} catch (error) {
 								app.renameSource(provider, renamed.oldName);
 								return `Rename rolled back: ${errorMessage(error)}`;
 							}
 							return null;
 						}
+						if (!raw.trim()) {
+							if (m[2] === "defaultContextWindow") provider.defaultContextWindow = undefined;
+							else provider.defaultMaxTokens = undefined;
+							app.saveSource(provider);
+							void registerProviderSafe(ctx, provider, currentLive ?? cachedCatalog(provider), "Fallback cleared (automatic default in use)");
+							return null;
+						}
 						const n = positiveInt(raw);
-						if (n === null) return "Enter a positive whole number greater than zero.";
+						if (n === null) return "Enter a positive whole number, or leave blank for automatic defaults.";
 						if (m[2] === "defaultContextWindow") provider.defaultContextWindow = n;
 						else provider.defaultMaxTokens = n;
 						app.saveSource(provider);
-						void registerProviderSafe(ctx, provider, live ?? cachedCatalog(provider), "Defaults saved");
+						void registerProviderSafe(ctx, provider, currentLive ?? cachedCatalog(provider), "Fallback saved");
 						return null;
 					},
 					activate: (key): PanelActionResult => {
@@ -1526,7 +1507,7 @@ export default async function (pi: ExtensionAPI) {
 							}
 							armed.delete(key);
 							app.setCredential(provider, undefined);
-							void registerProviderSafe(ctx, provider, live ?? cachedCatalog(provider), "API key cleared");
+							void registerProviderSafe(ctx, provider, currentLive ?? cachedCatalog(provider), "API key cleared");
 							return { kind: "updated", message: "API key cleared; now anonymous." };
 						}
 						if (key === `source:${provider.name}:remove`) {
@@ -1540,63 +1521,16 @@ export default async function (pi: ExtensionAPI) {
 							pi.unregisterProvider(provider.name);
 							app.removeSource(provider.name);
 							ctx.ui.notify(`Removed "${provider.name}".`, "info");
-							return { kind: "close", action: "home" };
+							return { kind: "close", action: "removed" };
 						}
-						if (key === `source:${provider.name}:rescan`) {
-							// A scan that starts a llama-swap engine stops the engine that runs. It needs a second press.
-							const source = endpointPanelInput(provider, live, page, [...armed]).source;
-							if (rescanNeedsConfirm(source) && !armed.has(key)) {
-								armed.add(key);
-								return { kind: "updated", message: rescanConfirmMessage(source) };
-							}
-							armed.delete(key);
-							return { kind: "close", action: "rescan" };
-						}
-						if (key === BACK_KEY) return { kind: "close", action: "home" };
-						if (key === PAGE_PREV_KEY) {
-							page = Math.max(0, page - 1);
-							return { kind: "updated" };
-						}
-						if (key === PAGE_NEXT_KEY) {
-							page = Math.min(Math.max(0, built.pages - 1), page + 1);
-							return { kind: "updated" };
-						}
-						if (key.startsWith("model:")) return { kind: "close", action: key };
+						if (key === BACK_KEY) return { kind: "close", action: "back" };
 						return { kind: "none" };
 					},
 				}),
 			);
-			void built;
 			const action = result?.action;
-			initialKey = undefined;
-			if (!action || action === "home") return;
-			if (action === "rescan") {
-				const next = await runLoader(
-					ctx,
-					`Scanning ${provider.baseUrl}... ${engineStartNote(provider.baseUrl)}`.trim(),
-					(signal) => explicitScan(provider, signal),
-					(error) => recordFailedScan(provider, error),
-				);
-				const verdict = next ? judgeScan(provider, next.models) : undefined;
-				if (next && next.models.length === 0) {
-					const error = new Error("Endpoint reported no models; retaining the last known-good catalogue.");
-					recordFailedScan(provider, error);
-					ctx.ui.notify(error.message, "warning");
-					live = null;
-				} else if (next && verdict?.kind === "keep-cache") {
-					const error = new IncompleteScanError(provider.name, verdict.idCount);
-					recordFailedScan(provider, error);
-					ctx.ui.notify(error.message, "warning");
-					live = null;
-				} else if (next) {
-					recordSuccessfulScan(provider, next.models, next.serverType, true, next.enrichment);
-					live = next;
-					ctx.ui.notify(`Re-scan complete: ${next.serverType} · ${next.models.length} model(s).`, "info");
-				} else {
-					live = null;
-				}
-				continue;
-			}
+			if (!action || action === "back") return { removed: false, live: currentLive };
+			if (action === "removed") return { removed: true, live: currentLive };
 			if (action === "apikey") {
 				const startNote = upstreamMember(provider.baseUrl) ? " · the check starts the engine" : "";
 				const entered = await askSecretPanel(ctx, `API key for ${provider.name} — never displayed${startNote}`);
@@ -1618,21 +1552,22 @@ export default async function (pi: ExtensionAPI) {
 						await registerProvider(provider, checked);
 						recordSuccessfulScan(provider, checked.models, checked.serverType, false, checked.enrichment);
 						app.saveSource(provider);
-						live = checked;
+						currentLive = checked;
+						updateThinkingProfileStatus(ctx);
 						ctx.ui.notify(`Authentication saved and validated for ${provider.name}.`, "info");
 					} catch (error) {
 						if (error instanceof IncompleteScanError) {
 							await keepCachedCatalog(provider, error).catch(() => {});
-							live = null;
+							currentLive = null;
 							ctx.ui.notify(`Authentication saved. ${error.message}`, "warning");
 							continue;
 						}
 						recordFailedScan(provider, error);
-						live = null;
+						currentLive = null;
 						ctx.ui.notify(`Authentication saved, but registration failed: ${errorMessage(error)}`, "warning");
 					}
 				} else {
-					live = null;
+					currentLive = null;
 					if (provider.cachedModels?.length) {
 						try {
 							await registerProvider(provider, cachedCatalog(provider));
@@ -1644,12 +1579,107 @@ export default async function (pi: ExtensionAPI) {
 				}
 				continue;
 			}
+			return { removed: false, live: currentLive };
+		}
+	}
+
+	/** Host for `ui/endpoint-panel.ts`: opens instantaneously from cache; press r to re-scan live. */
+	async function endpointPanel(ctx: ExtensionCommandContext, provider: DiscoveredProvider): Promise<void> {
+		let live: ScannedCatalog | null = null;
+		let page = 0;
+		const armed = new Set<string>();
+		let initialKey: string | undefined;
+
+		for (;;) {
+			const rebuild = () => buildEndpointSnapshot(endpointPanelInput(provider, live, page, [...armed]));
+			const result = await runPanel(ctx, (deps) =>
+				new SettingsPanel({
+					...deps,
+					initialKey,
+					snapshot: () => rebuild().snapshot,
+					apply: () => "Edit source configuration in Source settings…",
+					activate: (key): PanelActionResult => {
+						if (key === `source:${provider.name}:settings`) return { kind: "close", action: "settings" };
+						if (key === `source:${provider.name}:rescan`) {
+							const source = endpointPanelInput(provider, live, page, [...armed]).source;
+							if (rescanNeedsConfirm(source) && !armed.has(key)) {
+								armed.add(key);
+								return { kind: "updated", message: rescanConfirmMessage(source) };
+							}
+							armed.delete(key);
+							return { kind: "close", action: "rescan" };
+						}
+						if (key === BACK_KEY) return { kind: "close", action: "home" };
+						if (key === PAGE_PREV_KEY) {
+							page = Math.max(0, page - 1);
+							return { kind: "updated" };
+						}
+						if (key === PAGE_NEXT_KEY) {
+							const pages = rebuild().pages;
+							page = Math.min(Math.max(0, pages - 1), page + 1);
+							return { kind: "updated" };
+						}
+						if (key.startsWith("model:")) return { kind: "close", action: key };
+						return { kind: "none" };
+					},
+				}),
+			);
+			const action = result?.action;
+			initialKey = undefined;
+			if (!action || action === "home") return;
+			if (action === "settings") {
+				const outcome = await sourceSettingsPanel(ctx, provider, live);
+				live = outcome.live;
+				if (outcome.removed) return;
+				initialKey = `source:${provider.name}:settings`;
+				continue;
+			}
+			if (action === "rescan") {
+				const next = await runLoader(
+					ctx,
+					`Scanning ${provider.baseUrl}... ${engineStartNote(provider.baseUrl)}`.trim(),
+					(signal) => explicitScan(provider, signal),
+					(error) => recordFailedScan(provider, error),
+				);
+				const verdict = next ? judgeScan(provider, next.models) : undefined;
+				if (next && next.models.length === 0) {
+					const error = new Error("Endpoint reported no models; retaining the last known-good catalogue.");
+					recordFailedScan(provider, error);
+					ctx.ui.notify(error.message, "warning");
+					live = null;
+				} else if (next && verdict?.kind === "keep-cache") {
+					const error = new IncompleteScanError(provider.name, verdict.idCount);
+					recordFailedScan(provider, error);
+					ctx.ui.notify(error.message, "warning");
+					live = null;
+				} else if (next) {
+					try {
+						const registered = await registerProvider(provider, next);
+						recordSuccessfulScan(provider, next.models, next.serverType, true, next.enrichment);
+						live = next;
+						updateThinkingProfileStatus(ctx);
+						ctx.ui.notify(
+							`Re-scan complete: ${next.serverType} · ${registered.models.length} model(s) registered.`,
+							"info",
+						);
+					} catch (error) {
+						recordFailedScan(provider, error);
+						live = null;
+						ctx.ui.notify(`Re-scan failed to register: ${errorMessage(error)}`, "warning");
+					}
+				} else {
+					live = null;
+				}
+				initialKey = `source:${provider.name}:rescan`;
+				continue;
+			}
 			if (action.startsWith("model:")) {
 				const id = action.slice("model:".length);
 				const configs = (live?.models ?? provider.cachedModels ?? []).map(extractModelConfig);
 				const config = configs.find((c) => c.id === id);
 				if (config) {
 					await modelPanel(ctx, provider, config, configs, live ?? cachedCatalog(provider) ?? { models: [], serverType: provider.serverType ?? "OpenAI-compatible" });
+					initialKey = action;
 				}
 				continue;
 			}
@@ -1712,8 +1742,18 @@ export default async function (pi: ExtensionAPI) {
 						const setting = key.match(/^model:(.+):(reasoning|vision|defaults|family|hidden)$/);
 						if (setting && setting[1] === config.id) {
 							const field = setting[2] as ModelSettingField;
-							// A toggle row gives the new value as "true" or "false". A cycle row gives the next choice.
-							const value = field === "defaults" || field === "hidden" ? (raw === "true" ? "on" : "off") : raw;
+							// Toggle rows: `defaults` is direct ("true" -> "on"); `hidden` displays as
+							// "Visible in /model" so "true" means visible (hidden = "off").
+							const value =
+								field === "defaults"
+									? raw === "true"
+										? "on"
+										: "off"
+									: field === "hidden"
+										? raw === "true"
+											? "off"
+											: "on"
+										: raw;
 							const result = modelSettingPatch(field, value, {
 								familyIds: familyRegistry.families.map((family) => family.id),
 								kind: resolved.kind,
@@ -1726,6 +1766,8 @@ export default async function (pi: ExtensionAPI) {
 					},
 					activate: (key): PanelActionResult => {
 						if (key === `model:${config.id}:clear`) {
+							const ov = provider.modelOverrides?.[config.id];
+							if (!ov || Object.keys(ov).length === 0) return { kind: "none" };
 							if (!armed.has(key)) {
 								armed.add(key);
 								return { kind: "updated", message: `Press enter again to clear overrides on "${config.id}".` };
@@ -1737,10 +1779,9 @@ export default async function (pi: ExtensionAPI) {
 							}
 							app.saveSource(provider);
 							void persistModelOverrideRegister(ctx, provider, prefetched, "Model overrides cleared");
-							return { kind: "updated", message: "Overrides cleared. The automatic values are in use again." };
+							return { kind: "updated", message: "Overrides cleared. Automatic values are in use again." };
 						}
 						if (key === `model:${config.id}:presets`) return { kind: "close", action: "presets" };
-						if (key === `routing:${config.id}`) return { kind: "close", action: "routing" };
 						if (key === BACK_KEY) return { kind: "close", action: "back" };
 						return { kind: "none" };
 					},
@@ -1768,6 +1809,7 @@ export default async function (pi: ExtensionAPI) {
 				model: {
 					id: config.id,
 					flags: modelFlags(resolved),
+					serverType: config.serverType ?? prefetched.serverType,
 					serverContextWindow: config.contextWindow,
 					serverMaxTokens: config.maxTokens,
 					contextWindow: resolved.contextWindow,
@@ -1874,17 +1916,29 @@ export default async function (pi: ExtensionAPI) {
 	}
 
 	function draftIssues(draft: PresetDraft, controls?: ThinkingControls): string[] {
-		const profile = flatToProfile(draft.handle, draft.fields, draft.exposeAsModel);
+		const profile = flatToProfile(draft.slug, draft.fields, draft.exposeAsModel);
 		const error = validateModelProfile(profile, controls);
 		return error ? [error] : [];
 	}
 
 	interface PresetDraft {
-		handle: string;
+		/** Immutable handle used for panel row keys during this editor session. */
+		editorKey: string;
+		/** Editable preset slug written on Save. */
+		slug: string;
 		fields: Record<PresetField, string>;
 		exposeAsModel: boolean;
 		isNew: boolean;
 		previousSlug?: string;
+	}
+
+	function nextFreePresetSlug(existing: readonly ModelProfile[], base = "custom"): string {
+		const used = new Set(existing.map((p) => p.slug));
+		if (!used.has(base)) return base;
+		for (let i = 2; ; i++) {
+			const candidate = `${base}-${i}`;
+			if (!used.has(candidate)) return candidate;
+		}
 	}
 
 	async function presetsPanel(
@@ -1910,7 +1964,6 @@ export default async function (pi: ExtensionAPI) {
 						if (key === defaultsKey) {
 							const defaults = presetDefaultsOf(provider, config, prefetched.serverType);
 							if (!defaults) return { kind: "error", message: "This model has no recommended presets." };
-							// The copy replaces stored presets: the first press arms the row.
 							if (defaults.panel.replaces.length && !armed.has(key)) {
 								armed.add(key);
 								const names = defaults.panel.replaces.map((slug) => `"${slug}"`).join(", ");
@@ -1930,7 +1983,9 @@ export default async function (pi: ExtensionAPI) {
 						}
 						if (key === BACK_KEY) return { kind: "close", action: "back" };
 						const prefix = `preset:${config.id}:`;
-						if (key.startsWith(prefix) && key !== `${prefix}add`) return { kind: "close", action: `edit:${key.slice(prefix.length)}` };
+						if (key.startsWith(prefix) && key !== `${prefix}add` && key !== `${prefix}empty`) {
+							return { kind: "close", action: `edit:${key.slice(prefix.length)}` };
+						}
 						return { kind: "none" };
 					},
 				}),
@@ -1942,12 +1997,23 @@ export default async function (pi: ExtensionAPI) {
 				continue;
 			}
 			if (action === "routing") {
+				if (app.profiles(provider, config.id).length === 0) {
+					const found = presetDefaultsOf(provider, config, prefetched.serverType);
+					if (found) {
+						await applyPresetDefaults(ctx, provider, config, prefetched);
+					} else {
+						ctx.ui.notify("Create at least one custom preset before configuring an adaptive alias.", "warning");
+						continue;
+					}
+				}
 				await routingPanel(ctx, provider, config, allConfigs, prefetched);
 				continue;
 			}
 			if (action === "add") {
+				const slug = nextFreePresetSlug(app.profiles(provider, config.id));
 				await presetEditor(ctx, provider, config, allConfigs, prefetched, {
-					handle: "thinking-medium",
+					editorKey: slug,
+					slug,
 					fields: { ...emptyPresetFields() },
 					exposeAsModel: true,
 					isNew: true,
@@ -1959,7 +2025,8 @@ export default async function (pi: ExtensionAPI) {
 				const existing = app.profiles(provider, config.id).find((p) => p.slug === slug);
 				if (existing) {
 					await presetEditor(ctx, provider, config, allConfigs, prefetched, {
-						handle: existing.slug,
+						editorKey: existing.slug,
+						slug: existing.slug,
 						fields: profileToFlat(existing),
 						exposeAsModel: existing.exposeAsModel !== false,
 						isNew: false,
@@ -2046,9 +2113,11 @@ export default async function (pi: ExtensionAPI) {
 	): Promise<void> {
 		const armed = new Set<string>();
 		let page = 0;
-		// The thinking values that this model accepts. Not set = no thinking profile: each known value is allowed.
+		const effectiveServerType = config.serverType ?? prefetched.serverType;
+		const resolvedThinking = resolveFor(provider, config, prefetched.serverType).thinking;
 		const controls = thinkingControlsOf(provider, config);
 		const efforts: readonly string[] = controls ? controls.efforts : KNOWN_REASONING_EFFORTS;
+		const handle = draft.editorKey;
 		for (;;) {
 			const built = buildEditor();
 			const result = await runPanel(ctx, (deps) =>
@@ -2056,19 +2125,19 @@ export default async function (pi: ExtensionAPI) {
 					...deps,
 					snapshot: () => buildEditor().snapshot,
 					apply: (key, raw) => {
-						const handle = draft.handle;
 						if (key === presetFieldKey(config.id, handle, "slug")) {
 							const slug = raw.trim();
 							const error = validateProfileSlug(slug);
 							if (error) return error;
 							const collision = app.profiles(provider, config.id).some((p) => p.slug === slug && p.slug !== draft.previousSlug);
 							if (collision) return `Preset name "${slug}" is already in use.`;
-							draft.handle = slug;
+							draft.slug = slug;
 							return null;
 						}
-						const fm = key.match(/^cfg:preset:(.+?):(.+?):(.+)$/);
-						if (fm && fm[1] === config.id && fm[2] === handle && (PRESET_FIELD_ORDER as readonly string[]).includes(fm[3])) {
-							const field = fm[3] as PresetField;
+						// Match field keys exactly (safe for model ids containing ":", such as Ollama tags).
+						const matchedField = PRESET_FIELD_ORDER.find((f) => key === presetFieldKey(config.id, handle, f));
+						if (matchedField) {
+							const field = matchedField;
 							const value = raw.trim();
 							if (field === "enable_thinking" || field === "preserve_thinking") {
 								if (!["", "true", "false"].includes(value)) return "Choose omitted, true, or false.";
@@ -2087,30 +2156,28 @@ export default async function (pi: ExtensionAPI) {
 							draft.fields[field] = value;
 							return null;
 						}
-						// A toggle row comes through `apply` with its new value.
-						if (key === `${presetKey(config.id, draft.handle)}:expose`) {
+						if (key === `${presetKey(config.id, handle)}:expose`) {
 							draft.exposeAsModel = raw === "true";
 							return null;
 						}
 						return `Unknown setting '${key}'.`;
 					},
 					activate: (key): PanelActionResult => {
-						const base = presetKey(config.id, draft.handle);
+						const base = presetKey(config.id, handle);
 						if (key === `${base}:save`) {
 							const issues = draftIssues(draft, controls);
 							if (issues.length) return { kind: "error", message: issues[0] ?? "Invalid draft." };
-							const profile = flatToProfile(draft.handle, draft.fields, draft.exposeAsModel);
+							const profile = flatToProfile(draft.slug, draft.fields, draft.exposeAsModel);
 							const validationError = validateProfileForProvider(provider, config, allConfigs, profile, draft.previousSlug);
 							if (validationError) return { kind: "error", message: validationError };
-							// Routing invalidation guard (wizard parity): first press arms.
 							const currentRouting = app.profileRouting(provider, config.id);
 							const profilesBefore = app.profiles(provider, config.id);
 							const prospective = profilesWithCandidate(provider, config.id, profile, draft.previousSlug);
 							const wasValid = currentRouting ? analyzeExplicitProfileRouting(currentRouting, profilesBefore).errors.length === 0 : false;
 							let nextRouting = currentRouting ? { ...currentRouting, levels: { ...currentRouting.levels } } : undefined;
-							if (nextRouting && draft.previousSlug && draft.previousSlug !== draft.handle) {
+							if (nextRouting && draft.previousSlug && draft.previousSlug !== draft.slug) {
 								nextRouting.levels = Object.fromEntries(
-									Object.entries(nextRouting.levels).map(([level, slug]) => [level, slug === draft.previousSlug ? draft.handle : slug]),
+									Object.entries(nextRouting.levels).map(([level, slug]) => [level, slug === draft.previousSlug ? draft.slug : slug]),
 								) as typeof nextRouting.levels;
 							}
 							const willBeValid = nextRouting ? analyzeExplicitProfileRouting(nextRouting, prospective).errors.length === 0 : false;
@@ -2121,17 +2188,17 @@ export default async function (pi: ExtensionAPI) {
 							return { kind: "close", action: "save" };
 						}
 						if (key === `${base}:clone`) {
-							const cloneHandle = `${draft.handle}-copy`;
-							draft.handle = cloneHandle;
+							const cloneSlug = nextFreePresetSlug(app.profiles(provider, config.id), `${draft.slug}-copy`);
+							draft.slug = cloneSlug;
 							draft.previousSlug = undefined;
 							draft.isNew = true;
-							return { kind: "updated", message: `Editing clone "${cloneHandle}" — save writes it as a new preset.` };
+							return { kind: "updated", message: `Editing clone "${cloneSlug}" — save writes it as a new preset.` };
 						}
 						if (key === `${base}:remove`) {
 							if (draft.isNew) return { kind: "close", action: "back" };
 							if (!armed.has(key)) {
 								armed.add(key);
-								return { kind: "updated", message: `Press enter again to remove "${draft.handle}" from "${config.id}".` };
+								return { kind: "updated", message: `Press enter again to remove "${draft.slug}" from "${config.id}".` };
 							}
 							return { kind: "close", action: "remove" };
 						}
@@ -2151,20 +2218,13 @@ export default async function (pi: ExtensionAPI) {
 			const action = result?.action;
 			if (!action || action === "back") return;
 			if (action === "save") {
-				const profile = flatToProfile(draft.handle, draft.fields, draft.exposeAsModel);
+				const profile = flatToProfile(draft.slug, draft.fields, draft.exposeAsModel);
 				const currentRouting = app.profileRouting(provider, config.id);
-				const profilesBefore = app.profiles(provider, config.id);
-				const prospective = profilesWithCandidate(provider, config.id, profile, draft.previousSlug);
-				const wasValid = currentRouting ? analyzeExplicitProfileRouting(currentRouting, profilesBefore).errors.length === 0 : false;
 				let nextRouting = currentRouting ? { ...currentRouting, levels: { ...currentRouting.levels } } : undefined;
-				if (nextRouting && draft.previousSlug && draft.previousSlug !== draft.handle) {
+				if (nextRouting && draft.previousSlug && draft.previousSlug !== draft.slug) {
 					nextRouting.levels = Object.fromEntries(
-						Object.entries(nextRouting.levels).map(([level, slug]) => [level, slug === draft.previousSlug ? draft.handle : slug]),
+						Object.entries(nextRouting.levels).map(([level, slug]) => [level, slug === draft.previousSlug ? draft.slug : slug]),
 					) as typeof nextRouting.levels;
-				}
-				const willBeValid = nextRouting ? analyzeExplicitProfileRouting(nextRouting, prospective).errors.length === 0 : false;
-				if (nextRouting?.enabled && wasValid && !willBeValid) {
-					// armed earlier in activate; proceeding means confirmed
 				}
 				app.saveProfile(provider, config.id, profile, draft.previousSlug);
 				if (nextRouting) app.saveRouting(provider, config.id, nextRouting);
@@ -2174,26 +2234,26 @@ export default async function (pi: ExtensionAPI) {
 						await refreshSelectedProfile(
 							ctx,
 							provider.name,
-							profileModelId(config.id, draft.previousSlug ?? draft.handle),
-							draft.exposeAsModel ? profileModelId(config.id, draft.handle) : config.id,
+							profileModelId(config.id, draft.previousSlug ?? draft.slug),
+							draft.exposeAsModel ? profileModelId(config.id, draft.slug) : config.id,
 						);
 					}
 					await refreshAdaptiveSelection(ctx, provider, config.id);
 					updateThinkingProfileStatus(ctx);
-					ctx.ui.notify(`${draft.isNew ? "Created" : "Updated"} preset "${draft.handle}".`, "info");
+					ctx.ui.notify(`${draft.isNew ? "Created" : "Updated"} preset "${draft.slug}".`, "info");
 					return;
 				}
-				// registration failed but storage saved; stay in editor for retry
 				continue;
 			}
 			if (action === "remove") {
-				app.removeProfile(provider, config.id, draft.handle);
+				const targetSlug = draft.previousSlug ?? draft.slug;
+				app.removeProfile(provider, config.id, targetSlug);
 				const registered = await persistProfileChange(ctx, provider, prefetched);
 				if (registered) {
-					await refreshSelectedProfile(ctx, provider.name, profileModelId(config.id, draft.handle), config.id);
+					await refreshSelectedProfile(ctx, provider.name, profileModelId(config.id, targetSlug), config.id);
 					await refreshAdaptiveSelection(ctx, provider, config.id);
 					updateThinkingProfileStatus(ctx);
-					ctx.ui.notify(`Deleted preset "${draft.handle}".`, "info");
+					ctx.ui.notify(`Deleted preset "${targetSlug}".`, "info");
 				}
 				return;
 			}
@@ -2205,14 +2265,17 @@ export default async function (pi: ExtensionAPI) {
 				version: modelDiscoveryVersion(),
 				sourceName: provider.name,
 				modelId: config.id,
-				handle: draft.handle,
+				handle,
+				slug: draft.slug,
 				fields: draft.fields,
-				aliasId: profileModelId(config.id, draft.handle),
+				aliasId: profileModelId(config.id, draft.slug),
 				exposeAsModel: draft.exposeAsModel,
 				issues: draftIssues(draft, controls),
 				isNew: draft.isNew,
+				serverType: effectiveServerType,
 				effortChoices: controls?.efforts,
 				hasToggle: controls?.toggle,
+				supportsPreserve: resolvedThinking ? resolvedThinking.preserveThinking : undefined,
 				armed: [...armed],
 				page,
 			});
@@ -2364,102 +2427,6 @@ export default async function (pi: ExtensionAPI) {
 		}
 	}
 
-	/** Source picker for browse/presets/routing entries (panel-native replacement of the old tree root). */
-	async function sourcePickerPanel(ctx: ExtensionCommandContext, purpose: string): Promise<string | undefined> {
-		let page = 0;
-		for (;;) {
-			const built = buildPicker();
-			const result = await runPanel(ctx, (deps) =>
-				new SettingsPanel({
-					...deps,
-					snapshot: () => buildPicker().snapshot,
-					apply: () => "This screen has no editable fields.",
-					activate: (key): PanelActionResult => {
-						if (key === PAGE_PREV_KEY) {
-							page = Math.max(0, page - 1);
-							return { kind: "updated" };
-						}
-						if (key === PAGE_NEXT_KEY) {
-							page = page + 1;
-							return { kind: "updated" };
-						}
-						if (key === "source:add") return { kind: "close", action: "source:add" };
-						if (key === BACK_KEY) return { kind: "close", action: "home" };
-						if (key.startsWith("source:")) return { kind: "close", action: key };
-						return { kind: "none" };
-					},
-				}),
-			);
-			const action = result?.action;
-			if (!action || action === "home") return undefined;
-			if (action === "source:add") return "source:add";
-			if (action.startsWith("source:")) return action.slice("source:".length);
-			return undefined;
-		}
-
-		function buildPicker() {
-			return buildSourcePickerSnapshot({
-				version: modelDiscoveryVersion(),
-				purpose,
-				page,
-				sources: app.listSources().map((p) => ({
-					name: p.name,
-					baseUrl: p.baseUrl,
-					serverType: p.serverType ?? "unknown server",
-					modelCount: p.cachedModels?.length ?? 0,
-					availability: availabilityLabel(sourceAvailability(p)),
-					presetCount: Object.values(p.modelProfiles ?? {}).reduce((n, list) => n + list.length, 0),
-				})),
-			});
-		}
-	}
-
-	/** Model picker inside a source (for presets/routing entry points). */
-	async function modelPickerPanel(ctx: ExtensionCommandContext, provider: DiscoveredProvider, purpose: string): Promise<ModelConfig | undefined> {
-		const configs = (provider.cachedModels ?? []).map(extractModelConfig);
-		let page = 0;
-		for (;;) {
-			const built = buildPicker();
-			const result = await runPanel(ctx, (deps) =>
-				new SettingsPanel({
-					...deps,
-					snapshot: () => buildPicker().snapshot,
-					apply: () => "This screen has no editable fields.",
-					activate: (key): PanelActionResult => {
-						if (key === PAGE_PREV_KEY) {
-							page = Math.max(0, page - 1);
-							return { kind: "updated" };
-						}
-						if (key === PAGE_NEXT_KEY) {
-							page = page + 1;
-							return { kind: "updated" };
-						}
-						if (key === BACK_KEY) return { kind: "close", action: "home" };
-						if (key.startsWith("model:")) return { kind: "close", action: key };
-						return { kind: "none" };
-					},
-				}),
-			);
-			const action = result?.action;
-			if (!action || action === "home") return undefined;
-			if (action.startsWith("model:")) {
-				const id = action.slice("model:".length);
-				return configs.find((c) => c.id === id);
-			}
-			return undefined;
-		}
-
-		function buildPicker() {
-			return buildModelPickerSnapshot({
-				version: modelDiscoveryVersion(),
-				sourceName: provider.name,
-				purpose,
-				page,
-				models: configs.map((config) => modelRow(provider, config, provider.serverType)),
-			});
-		}
-	}
-
 	/** Panel-native add flow (form → probe → review → register). */
 	async function addSourcePanel(ctx: ExtensionCommandContext, presetUrl?: string, presetName?: string): Promise<void> {
 		const draft = {
@@ -2477,17 +2444,24 @@ export default async function (pi: ExtensionAPI) {
 		const toAddModels = (): { id: string; flags: string; summary: string; unreported: boolean }[] =>
 			(live?.models ?? []).map((raw) => {
 				const c = extractModelConfig(raw);
-				const ov = overridesOf(draft, c.id);
+				const resolved = resolveFor(
+					{
+						defaultContextWindow: draft.defaultContextWindow ?? undefined,
+						defaultMaxTokens: draft.defaultMaxTokens ?? undefined,
+						modelOverrides: Object.fromEntries(perModel),
+					},
+					c,
+					live?.serverType,
+				);
 				return {
 					id: c.id,
-					flags: addFlags(c),
-					summary: `ctx ${fmt(ov?.contextWindow ?? c.contextWindow ?? draft.defaultContextWindow ?? null)} · max ${fmt(ov?.maxTokens ?? c.maxTokens ?? draft.defaultMaxTokens ?? null)}`,
-					unreported: (ov?.contextWindow ?? c.contextWindow) === null || (ov?.maxTokens ?? c.maxTokens) === null,
+					flags: `${modelFlags(resolved)}${hiddenTag({ hiddenKind: resolved.hidden ? resolved.kind : undefined })}`,
+					summary: `ctx ${fmt(resolved.contextWindow)} (${resolved.contextWindowSource}) · max ${fmt(resolved.maxTokens)}`,
+					unreported: !resolved.hidden && resolved.contextWindowSource === "default",
 				};
 			});
 		const perModel = new Map<string, ModelOverride>();
 
-		/** The flags of a probed model, with the draft values of this screen. */
 		function addFlags(config: ModelConfig): string {
 			const resolved = resolveFor(
 				{
@@ -2671,21 +2645,11 @@ export default async function (pi: ExtensionAPI) {
 			if (action === "register") {
 				if (!live) continue;
 				const name = draft.name || suggested();
-				const configs = live.models.map(extractModelConfig);
-				const stillMissingCtx = configs.some((c) => (overridesOf(draft, c.id)?.contextWindow ?? c.contextWindow) === null);
-				const stillMissingMax = configs.some((c) => (overridesOf(draft, c.id)?.maxTokens ?? c.maxTokens) === null);
-				if (stillMissingCtx && draft.defaultContextWindow === null) {
-					ctx.ui.notify("Some models never reported a context window — set the fallback row first.", "warning");
-					continue;
-				}
-				if (stillMissingMax && draft.defaultMaxTokens === null) {
-					ctx.ui.notify("Some models never reported max output — set the fallback row first.", "warning");
-					continue;
-				}
 				const provider: DiscoveredProvider = {
 					name,
 					baseUrl: draft.url,
 					apiKey: draft.apiKey,
+					profileSchemaVersion: PROFILE_SCHEMA_VERSION,
 					...(draft.defaultContextWindow !== null ? { defaultContextWindow: draft.defaultContextWindow } : {}),
 					...(draft.defaultMaxTokens !== null ? { defaultMaxTokens: draft.defaultMaxTokens } : {}),
 					...(perModel.size ? { modelOverrides: Object.fromEntries(perModel) } : {}),
@@ -2696,7 +2660,7 @@ export default async function (pi: ExtensionAPI) {
 					recordSuccessfulScan(provider, live.models, live.serverType, false, live.enrichment);
 					app.saveSource(provider);
 					if (verdict.kind === "no-visible-model") ctx.ui.notify(noVisibleModelMessage(name, verdict.idCount), "warning");
-					else ctx.ui.notify(`Registered ${configs.length} model(s) from ${live.serverType} as "${name}". Use /model to select.`, "info");
+					else ctx.ui.notify(`Registered ${live.models.length} model(s) from ${live.serverType} as "${name}". Use /model to select.`, "info");
 					return;
 				} catch (err) {
 					ctx.ui.notify(`Failed to register: ${err instanceof Error ? err.message : String(err)}`, "error");
@@ -2760,22 +2724,32 @@ export default async function (pi: ExtensionAPI) {
 		}
 	}
 
-	/** Home dashboard (slice 1b): canonical SettingsPanel; every deep key is panel-native. */
+	/** Home dashboard: compact 4-action hub + paginated sources list. */
 	async function showMainScreen(ctx: ExtensionCommandContext): Promise<void> {
 		let initialKey: string | undefined;
+		let page = 0;
 		for (;;) {
+			const rebuild = () => buildHomePanel({ ...buildHomeInput(), page });
 			const result = await runPanel(ctx, (deps) =>
 				new SettingsPanel({
 					...deps,
 					initialKey,
-					snapshot: () => buildHomeSnapshot(buildHomeInput()),
-					apply: (key) =>
-						/^cfg:/.test(key)
-							? "Advanced config is wired in slice 3 of this migration — `/discover doctor` shows effective state."
-							: `Unknown setting '${key}'.`,
-						activate: (key): PanelActionResult => ({ kind: "close", action: key }),
-					}),
-				);
+					snapshot: () => rebuild().snapshot,
+					apply: () => "Select a source or action above.",
+					activate: (key): PanelActionResult => {
+						if (key === PAGE_PREV_KEY) {
+							page = Math.max(0, page - 1);
+							return { kind: "updated" };
+						}
+						if (key === PAGE_NEXT_KEY) {
+							const pages = rebuild().pages;
+							page = Math.min(Math.max(0, pages - 1), page + 1);
+							return { kind: "updated" };
+						}
+						return { kind: "close", action: key };
+					},
+				}),
+			);
 			const action = typeof result === "string" ? result : result?.action;
 			if (!action || action === "close" || action === "quit") return;
 			initialKey = action;
@@ -2787,51 +2761,12 @@ export default async function (pi: ExtensionAPI) {
 				await addSourcePanel(ctx);
 				continue;
 			}
-			if (action === "browse") {
-				const picked = await sourcePickerPanel(ctx, "to browse");
-				if (picked === "source:add") {
-					await addSourcePanel(ctx);
-				} else if (picked) {
-					const provider = app.findSource(picked);
-					if (provider) await endpointPanel(ctx, provider);
-				}
-				continue;
-			}
-			if (action === "presets" || action === "routing") {
-				const picked = await sourcePickerPanel(ctx, action === "presets" ? "for presets" : "for adaptive routing");
-				if (picked === "source:add") {
-					await addSourcePanel(ctx);
-					continue;
-			}
-				if (!picked) continue;
-				const provider = app.findSource(picked);
-				if (!provider) continue;
-				const config = await modelPickerPanel(ctx, provider, action === "presets" ? "for presets" : "for adaptive routing");
-				if (!config) continue;
-				const configs = (provider.cachedModels ?? []).map(extractModelConfig);
-				const catalog = cachedCatalog(provider) ?? { models: [], serverType: provider.serverType ?? "OpenAI-compatible" };
-				if (action === "presets") await presetsPanel(ctx, provider, config, configs, catalog);
-				else await routingPanel(ctx, provider, config, configs, catalog);
-				continue;
-			}
 			if (action === "configure-advanced") {
 				await advancedPanel(ctx);
 				continue;
 			}
 			if (action === "doctor") {
 				await showReport(ctx, "Model Discovery diagnostics", diagnosticsLines().join("\n"));
-				continue;
-			}
-			if (action === "status") {
-				await showReport(ctx, "Model Discovery status", formatDiscoveryStatus(app.listSources()));
-				continue;
-			}
-			if (action === "paths") {
-				await showReport(ctx, "Model Discovery paths", `Configuration: ${CONFIG_PATH}`);
-				continue;
-			}
-			if (action === "help") {
-				await showReport(ctx, "Model Discovery help", DISCOVER_USAGE);
 				continue;
 			}
 			if (action.startsWith("source:")) {

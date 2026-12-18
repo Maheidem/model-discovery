@@ -1,46 +1,29 @@
 /**
- * ui/home.ts — home dashboard snapshot model (slice 1a, `.planning/ui-alignment-2026-09-08` §5).
+ * ui/home.ts — home dashboard snapshot model.
  *
  * Pure derivation: domain state goes in, `PanelSnapshot` comes out. No storage
- * reads, no network, no `index.ts` imports — the host (`index.ts`) hands this
- * module an already-loaded slice of state, so the shape is testable without a
+ * reads, no network, no `index.ts` imports — every screen is testable without a
  * TTY and without touching `$HOME`.
  *
- * ---------------------------------------------------------------------------
- * RENDER CONTRACT (copied from the kit panel, `SettingsPanel` of `@maheidem/pi-panel-kit`
- * `render()` — the frame height is the SUM of these blocks, in this order):
- *
- *   1  top border                       `╭─ Model Discovery ─…╮`
- *   2  summaryLines                    one row each (status dim)
- *   3  sections                       `1 header + N rows` per section
- *   4  detailLines                    one row each (dim)
- *   5  messageLine                   ALWAYS present (flash, edit hint, idle)
- *   6  shortcutLine                  present iff `shortcuts.length`
- *   7  navigationLine               ALWAYS present (`↑↓/jk move · enter …`)
- *   8  bottom border
- *
- * The vendored panel never pads and never wraps the shortcut footer, and it
- * is byte-identical canonical kit (guarded by `scripts/check-vendored.mjs`)
- * — so the FIXED-HEIGHT contract is this module's job:
- *   • `HOME_PANEL_ROWS = 23` is the frame budget (OPERATIONAL §1: fixed
- *     frame, growing content *window*);
- *   • the Sources section is the elastic window — newest-first, overflow
- *     collapsed into a non-selectable `+N more` info row counted INSIDE the
- *     budget, so adding a provider never grows the frame nor cuts the footer;
- *   • any leftover rows are blank-padded through `detailLines`, which the
- *     renderer draws as ordinary in-frame rows. Padding is therefore inside
- *     the border, and the frame is exactly `HOME_PANEL_ROWS` tall at every
- *     width (borders/padding stay UNSTYLED per the kit; only text is tinted).
- *
- * SHORTCUT FOOTER BUDGET: the footer is a single unwrapped line, so it
- * carries only the five keys that fit the narrowest supported width (62 cols
- * ⇒ 60 visible): `d discover · b browse · p presets · a add · q close`.
- * `doctor` cannot share `d` with `discover` (collision) — it is reached as a
- * row, not a letter. `r`/`x`/`i`/`s` were the other candidates and are
- * deliberately NOT advertised here; their rows stay selectable.
+ * Fixed-height contract (`HOME_PANEL_ROWS = 23`):
+ *   - `HOME_ACTION_ROWS` stays compact (4 global actions), leaving up to 9–10
+ *     visible source rows directly on the home screen.
+ *   - Overflowing sources paginate cleanly with the kit's `pageRows` controls
+ *     (`page:prev` / `page:next`), so the frame never grows and never hides
+ *     sources behind a dead "+N more" row.
+ *   - Blank padding stays inside the border via `padToFrame`.
  */
 
-import type { PanelRow, PanelSection, PanelShortcut, PanelSnapshot, PanelValueStyle } from "@maheidem/pi-panel-kit";
+import {
+	pageRows,
+	padToFrame,
+	type PanelRow,
+	type PanelSection,
+	type PanelShortcut,
+	type PanelSnapshot,
+	type PanelValueStyle,
+	type RowPage,
+} from "@maheidem/pi-panel-kit";
 
 /** Fixed frame height for the home dashboard (rows, including both borders). */
 export const HOME_PANEL_ROWS = 23;
@@ -68,13 +51,21 @@ export interface HomeSnapshotInput {
 	storageLine: string;
 	/** e.g. `last scan 12m ago` / `never scanned`. */
 	scanLine: string;
-	/** Adaptive/preset line; omitted when the state is not reachable. */
+	/** Optional summary line (for example active custom presets count). */
 	adaptiveLine?: string;
 	/** Storage warning from `getStorageDiagnostic()`, if any. */
 	diagnostic?: string;
+	/** 0-based page for the Sources window. */
+	page?: number;
 }
 
-/** Glyph + word pairs: status is never colour-alone (UX-STANDARD §2). */
+export interface BuiltHomePanel {
+	snapshot: PanelSnapshot;
+	page: number;
+	pages: number;
+}
+
+/** Glyph + word pairs: status is never colour-alone. */
 const AVAILABILITY: Record<HomeAvailability, { glyph: string; style: PanelValueStyle; label?: string }> = {
 	standby: { glyph: "◌", style: "muted", label: "engine not running" },
 	unknown: { glyph: "?", style: "warning", label: "engine state unknown" },
@@ -84,34 +75,19 @@ const AVAILABILITY: Record<HomeAvailability, { glyph: string; style: PanelValueS
 	unscanned: { glyph: "○", style: "muted" },
 };
 
-/** Non-selectable overflow marker for the Sources window (not an action key). */
-export const HOME_OVERFLOW_KEY = "source:more";
-
-/**
- * The Actions section, in canonical order. Every key is the inventory key
- * (`tests/fixtures/discover-actions.ts`): `browse`/`presets`/`routing`/
- * `configure-advanced` are TRANSITIONAL in slice 1a — they close the panel and
- * run the pre-alignment flow, then the host reopens the home panel.
- */
+/** Global actions on Home — kept compact so Sources get most of the 23-row frame. */
 export const HOME_ACTION_ROWS: readonly PanelRow[] = [
-	{ key: "discover", label: "Discover now (all sources)", value: "↻", kind: "action" },
-	{ key: "browse", label: "Browse tree…", value: "›", kind: "action" },
-	{ key: "presets", label: "Presets…", value: "›", kind: "action" },
-	{ key: "routing", label: "Routing…", value: "›", kind: "action" },
-	{ key: "source:add", label: "Add provider…", value: "+", kind: "action" },
-	{ key: "configure-advanced", label: "Configure advanced…", value: "›", kind: "action" },
-	{ key: "doctor", label: "Doctor", value: "", kind: "action" },
-	{ key: "status", label: "Status", value: "", kind: "action" },
-	{ key: "paths", label: "Paths", value: "", kind: "action" },
-	{ key: "help", label: "Help", value: "", kind: "action" },
+	{ key: "source:add", label: "Add source…", value: "+ endpoint URL", kind: "action" },
+	{ key: "discover", label: "Re-scan all sources", value: "↻ refresh online sources", kind: "action" },
+	{ key: "doctor", label: "Diagnostics (Doctor)", value: "health & warnings ›", kind: "action" },
+	{ key: "configure-advanced", label: "Maintenance & Help…", value: "families, paths, CLI ›", kind: "action" },
 ];
 
-/** Shortcut footer — five keys, fits the 62-column minimum width. */
+/** Shortcut footer — fits the narrowest supported width (62 cols). */
 export const HOME_SHORTCUTS: readonly PanelShortcut[] = [
-	{ key: "d", label: "discover", action: "discover" },
-	{ key: "b", label: "browse", action: "browse" },
-	{ key: "p", label: "presets", action: "presets" },
+	{ key: "r", label: "rescan", action: "discover" },
 	{ key: "a", label: "add", action: "source:add" },
+	{ key: "d", label: "doctor", action: "doctor" },
 	{ key: "q", label: "close", action: "close" },
 ];
 
@@ -138,7 +114,7 @@ export function sourceRow(source: HomeSourceInput): PanelRow {
 	};
 }
 
-/** Rows consumed by everything except the Sources window and the padding. */
+/** Rows consumed by everything except the Sources window and inside-border padding. */
 export function homeChromeRows(input: HomeSnapshotInput): number {
 	const summaryCount = 2 + (input.diagnostic ? 1 : 0);
 	const detailCount = input.adaptiveLine ? 1 : 0;
@@ -156,84 +132,85 @@ export function homeChromeRows(input: HomeSnapshotInput): number {
 	);
 }
 
-/** Rows left for the Sources window inside the fixed frame. */
+/** Rows available for the Sources window inside the fixed 23-row frame. */
 export function homeSourceWindow(input: HomeSnapshotInput, rows = HOME_PANEL_ROWS): number {
 	return Math.max(1, rows - homeChromeRows(input));
 }
 
-/**
- * Newest-first window of source rows, `+N more` counted INSIDE the budget:
- * when the providers do not all fit, the last visible slot becomes the
- * overflow marker, so the window never costs more than `budget` rows.
- */
-export function homeSourceRows(sources: readonly HomeSourceInput[], budget: number): PanelRow[] {
-	if (budget <= 0) return [];
-	if (sources.length <= budget) return sources.map(sourceRow);
-	const visible = Math.max(0, budget - 1);
-	return [...sources.slice(0, visible).map(sourceRow), overflowRow(sources.length - visible)];
-}
-
-function overflowRow(hidden: number): PanelRow {
-	return {
-		key: HOME_OVERFLOW_KEY,
-		label: `+${hidden} more source${hidden === 1 ? "" : "s"}`,
-		value: "b browse",
-		kind: "info",
-		valueStyle: "muted",
+function healthIdleMessage(sources: readonly HomeSourceInput[]): string {
+	if (!sources.length) return "no sources configured · press a to add one";
+	const counts = {
+		ready: 0,
+		degraded: 0,
+		unavailable: 0,
+		unscanned: 0,
+		standby: 0,
+		unknown: 0,
 	};
+	for (const s of sources) counts[s.availability]++;
+	const parts: string[] = [];
+	if (counts.ready) parts.push(`${counts.ready} ready`);
+	if (counts.degraded) parts.push(`${counts.degraded} cached`);
+	if (counts.unavailable) parts.push(`${counts.unavailable} unavailable`);
+	if (counts.unscanned) parts.push(`${counts.unscanned} not scanned`);
+	if (counts.standby) parts.push(`${counts.standby} engine not running`);
+	if (counts.unknown) parts.push(`${counts.unknown} engine state unknown`);
+	return parts.join(" · ");
 }
 
-/**
- * The home dashboard snapshot. Frame height is always exactly
- * `HOME_PANEL_ROWS`; the Sources window shrinks before the frame grows.
- */
-export function buildHomeSnapshot(input: HomeSnapshotInput): PanelSnapshot {
-	const ready = input.sources.filter((s) => s.availability === "ready").length;
-	const degraded = input.sources.filter((s) => s.availability === "degraded").length;
-	const unavailable = input.sources.filter((s) => s.availability === "unavailable").length;
-	const unscanned = input.sources.filter((s) => s.availability === "unscanned").length;
-	const standby = input.sources.filter((s) => s.availability === "standby").length;
-	const unknown = input.sources.filter((s) => s.availability === "unknown").length;
+/** Home dashboard builder returning both the fixed-height snapshot and pagination metadata. */
+export function buildHomePanel(input: HomeSnapshotInput): BuiltHomePanel {
 	const models = input.sources.reduce((total, s) => total + s.modelCount, 0);
-
 	const summaryLines = [
-		`Model Discovery v${input.version} · ${input.sources.length} provider${
+		`Model Discovery v${input.version} · ${input.sources.length} source${
 			input.sources.length === 1 ? "" : "s"
 		} · ${models} model${models === 1 ? "" : "s"}`,
 		`${input.storageLine} · ${input.scanLine}`,
 		...(input.diagnostic ? [`⚠ ${input.diagnostic}`] : []),
 	];
 
-	const sources: PanelSection = { title: "Sources", rows: [] };
+	const budget = homeSourceWindow(input);
+	let window: RowPage;
+	const sourceSection: PanelSection = {
+		title: input.sources.length ? `Sources (${input.sources.length})` : "Sources",
+		rows: [],
+	};
 	if (!input.sources.length) {
-		sources.rows.push({
+		window = { rows: [], page: 0, pages: 1, hidden: 0 };
+		sourceSection.rows.push({
 			key: "source:none",
-			label: "No providers configured",
-			value: "a add",
+			label: "No sources configured",
+			value: "press a to add one",
 			kind: "info",
 			valueStyle: "muted",
 		});
 	} else {
-		sources.rows.push(...homeSourceRows(input.sources, homeSourceWindow(input)));
+		window = pageRows(input.sources.map(sourceRow), budget, input.page ?? 0);
+		sourceSection.rows.push(...window.rows);
 	}
 
-	const sections: PanelSection[] = [sources, { title: "Actions", rows: HOME_ACTION_ROWS.map((row) => ({ ...row })) }];
+	const sections: PanelSection[] = [
+		sourceSection,
+		{ title: "Actions", rows: HOME_ACTION_ROWS.map((row) => ({ ...row })) },
+	];
+	const pageSuffix = window.pages > 1 ? ` · page ${window.page + 1}/${window.pages}` : "";
+	const snapshot = padToFrame(
+		{
+			title: "Model Discovery",
+			summaryLines,
+			sections,
+			detailLines: input.adaptiveLine ? [input.adaptiveLine] : [],
+			idleMessage: `${healthIdleMessage(input.sources)}${pageSuffix}`,
+			shortcuts: HOME_SHORTCUTS.map((shortcut) => ({ ...shortcut })),
+		},
+		HOME_PANEL_ROWS,
+	);
+	return { snapshot, page: window.page, pages: window.pages };
+}
 
-	// Health in words as well as colour, so the frame reads without colour.
-	const snapshot: PanelSnapshot = {
-		title: "Model Discovery",
-		summaryLines,
-		sections,
-		detailLines: [],
-		idleMessage: `${ready} ready · ${degraded} cached · ${unavailable} unavailable · ${unscanned} not scanned${standby ? ` · ${standby} engine not running` : ""}${unknown ? ` · ${unknown} engine state unknown` : ""}`,
-		shortcuts: HOME_SHORTCUTS.map((shortcut) => ({ ...shortcut })),
-	};
-
-	// Blank-pad INSIDE the frame: pad = budget − (chrome + window + adaptive).
-	const natural = homeChromeRows(input) + sources.rows.length;
-	const pad = Math.max(0, HOME_PANEL_ROWS - natural);
-	snapshot.detailLines = [...(input.adaptiveLine ? [input.adaptiveLine] : []), ...Array.from({ length: pad }, () => "")];
-	return snapshot;
+/** Convenience wrapper returning only the fixed-height `PanelSnapshot`. */
+export function buildHomeSnapshot(input: HomeSnapshotInput): PanelSnapshot {
+	return buildHomePanel(input).snapshot;
 }
 
 /** Natural rendered height for a snapshot — the fixed-height invariant under test. */

@@ -6,6 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { loadBundledFamilies } from "../extensions/family-store.ts";
+import { resolveModel } from "../extensions/model-plan.ts";
+import { extractModelConfig } from "../extensions/providers.ts";
 
 const extensionPath = fileURLToPath(new URL("../extensions/index.ts", import.meta.url));
 const model = { id: "Qwen3.8-27B", owned_by: "omlx", context_window: 262144, max_tokens: 32768 };
@@ -713,7 +716,7 @@ test("reduced profile: no request has an effort that the server does not report"
 		{
 			name: "reduced",
 			baseUrl: mock.baseUrl,
-			profileSchemaVersion: 2,
+			profileSchemaVersion: 3,
 			modelProfiles: {
 				[model.id]: [
 					{ slug: "deep", chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "xhigh" }, sampling: { temperature: 1 }, exposeAsModel: true },
@@ -1550,6 +1553,84 @@ test("llama-swap cold metadata (issue #264): registers 1M+vision+Basalt wire key
 		await runInference(fixture.home, "swap-cold", "my-plain-chat@plain", "off");
 		assert.deepEqual(controlled(mock.lastChat()), {
 			repeat_penalty: 1.06,
+		});
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("v2 -> v3 startup migration: cleans redundant @adaptive + orphans, updates settings.json with backups, keeps base adaptive", { concurrency: false }, async () => {
+	const rawModel = { id: "qwen4-35b-a3b", owned_by: "omlx", context_window: 262144, max_tokens: 32768 };
+	const mock = await startFakeServer({ models: [rawModel] });
+	const registry = loadBundledFamilies();
+	const resolved = resolveModel({}, extractModelConfig(rawModel), registry, "oMLX");
+	assert.ok(resolved.defaults, "expected bundled defaults for qwen4-35b-a3b");
+
+	const fixture = makeHome([
+		{
+			name: "v2-omlx",
+			baseUrl: mock.baseUrl,
+			serverType: "oMLX",
+			cachedModels: [rawModel],
+			modelProfiles: {
+				"qwen4-35b-a3b": structuredClone(resolved.defaults.presets),
+				"Ghost-Model": [{ slug: "old", exposeAsModel: false, sampling: { temperature: 0.7 } }],
+			},
+			modelProfileRouting: {
+				"qwen4-35b-a3b": structuredClone(resolved.defaults.routing),
+				"Ghost-Model": {
+					enabled: true,
+					aliasSlug: "adaptive",
+					levels: { off: "old", minimal: "old", low: "old", medium: "old", high: "old", xhigh: "old", max: "old" },
+				},
+			},
+			modelProfileFamily: {
+				"qwen4-35b-a3b": "qwen4",
+				"Ghost-Model": "qwen3.5",
+			},
+		},
+	]);
+	const agentDir = join(fixture.home, ".pi", "agent");
+	const settingsPath = join(agentDir, "settings.json");
+	writeFileSync(
+		settingsPath,
+		JSON.stringify(
+			{
+				defaultProvider: "v2-omlx",
+				defaultModel: "qwen4-35b-a3b@adaptive",
+				enabledModels: ["v2-omlx/qwen4-35b-a3b@adaptive"],
+			},
+			null,
+			2,
+		) + "\n",
+	);
+	try {
+		const listed = await runPi(fixture.home, "v2-omlx");
+		assert.match(listed.stderr, /v3 migration/);
+		assert.ok(listedColumns(listed.stdout, "v2-omlx", "qwen4-35b-a3b"), `expected base model in:\n${listed.stdout}`);
+		assert.equal(listedColumns(listed.stdout, "v2-omlx", "qwen4-35b-a3b@adaptive"), undefined);
+
+		const files = readdirSync(agentDir);
+		assert.ok(files.some((f) => f.startsWith("model-discovery.json.bak-")), `expected config backup in ${files.join(", ")}`);
+		assert.ok(files.some((f) => f.startsWith("settings.json.bak-")), `expected settings backup in ${files.join(", ")}`);
+
+		const savedProviders = JSON.parse(readFileSync(fixture.configPath, "utf8")) as Array<Record<string, unknown>>;
+		assert.equal(savedProviders[0].profileSchemaVersion, 3);
+		assert.equal(savedProviders[0].modelProfiles, undefined);
+		assert.equal(savedProviders[0].modelProfileRouting, undefined);
+		assert.equal(savedProviders[0].modelProfileFamily, undefined);
+
+		const savedSettings = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+		assert.equal(savedSettings.defaultModel, "qwen4-35b-a3b");
+		assert.deepEqual(savedSettings.enabledModels, ["v2-omlx/qwen4-35b-a3b"]);
+
+		// Base model still sends full adaptive Qwen 4 defaults without needing @adaptive.
+		await runInference(fixture.home, "v2-omlx", "qwen4-35b-a3b", "medium");
+		assert.deepEqual(controlled(mock.lastChat()).chat_template_kwargs, {
+			enable_thinking: true,
+			reasoning_effort: "high",
+			preserve_thinking: true,
 		});
 	} finally {
 		await mock.close();

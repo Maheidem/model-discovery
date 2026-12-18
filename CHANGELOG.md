@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.16.0] - 2026-12-18
+
+### Added
+
+- **Base-model-first adaptive UX & automatic v2 → v3 migration** (`extensions/profile-migration.ts`, `extensions/storage.ts`):
+  - Every base model `<model>` is now presented and used directly as the adaptive model by default (zero-click, no `@adaptive` alias required unless you customize values).
+  - One-time startup migration (`profileSchemaVersion: 2 → 3`) automatically cleans redundant `@adaptive` copies identical to bundled family defaults and prunes orphaned preset sets for models no longer in `cachedModels`, while preserving all customized presets, explicit `preserve_thinking: false`, custom alias slugs, and exposed fixed aliases (`exposeAsModel !== false`).
+  - Rewrites matching `@adaptive` references in Pi's `settings.json` (`defaultModel`, `enabledModels`, `modelThinkingLevels`) to their base model id, creating `0600` timestamped `.bak-*` backups of both `model-discovery.json` and `settings.json` before any removal.
+- **Redesigned TUI panels (strict 23-row fixed frames across every screen):**
+  - **Home (`extensions/ui/home.ts`):** compact 4 global actions, paginated Sources list (up to 10 sources per page), zero-free health status line.
+  - **Source panel (`extensions/ui/endpoint-panel.ts`):** opens instantaneously from cache (models-first, up to 10 models per page, explicit `Re-scan source` `r`) with a dedicated **Source settings…** subpanel (`buildSourceSettingsSnapshot`: rename, masked API key, clearable fallback ctx/max, arm-then-confirm remove).
+  - **Model panel:** `Adaptive defaults` promoted to top, effective engine tag per model, inverted `Visible in /model` label, unified `Custom presets & aliases…`, disabled `Reset overrides` when clean.
+  - **Preset editor:** engine-aware field labels (`preserve_reasoning` on Basalt, `repeat_penalty` on llama.cpp/LM Studio, disabled unsupported Ollama OpenAI-layer fields `top_k`/`min_p`/`repetition_penalty` and disabled `preserve_thinking` when unsupported by the engine).
+  - **Maintenance & Help (`extensions/ui/advanced-panel.ts`):** focused global hub (removed duplicated source list; fixed 88-column clipping of `--key-from-env`).
+
+### Fixed
+
+- `Re-scan source` now immediately re-registers the provider and refreshes the footer thinking status after saving the live catalogue.
+- Routing panel compacted to fit all 7 Pi thinking levels + 5 actions inside the exact 23-row fixed frame (eliminates 25-row overflow).
+- Preset editor now separates immutable `handle` from editable `slug` (no cursor jump on rename) and matches field keys cleanly for Ollama model ids containing `:` (e.g. `qwen3.8-27b:latest`).
+- `Create custom preset` allocates a unique free slug (`nextFreePresetSlug`) instead of colliding on repeated creates.
+- Opening `Adaptive alias (@adaptive)…` with zero presets auto-copies bundled family defaults when available.
+- `Clear API key` armed state renders with error styling (`...armCell`).
+- Add-source registration gate no longer blocks hidden or family-covered models.
+- Removed dead transitional picker panels and obsolete `"slice 3"` copy.
+
 ## [0.15.2] - 2026-12-18
 
 ### Added

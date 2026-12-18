@@ -1,71 +1,42 @@
 /**
- * ui/endpoint-panel.ts — panel-native snapshots for the source → model →
- * preset → routing drill-down (slice 1b, `.planning/ui-alignment-2026-09-08`
- * §5/§7). Decision D1 retired `ui/wizard-shell.ts`, so these builders plus
- * `ui/home.ts` are the whole visual grammar of this extension.
+ * ui/endpoint-panel.ts — panel-native snapshots for the clean 3-level drill-down:
  *
- * CONTRACT — every builder here is PURE:
- *   • no storage reads, no network, no `index.ts` import, no `ctx`;
- *   • the host (`index.ts`) hands in already-loaded domain state, so every
- *     screen is testable without a TTY and without touching `$HOME`;
- *   • every frame is FIXED HEIGHT at every width (`*_PANEL_ROWS`), padded
- *     INSIDE the border by `padToFrame` and windowed by `pageRows`: a growing
- *     catalogue shrinks the window, never the frame, never the footer;
- *   • builders return `BuiltPanel` so the host can page without re-deriving
- *     the arithmetic (one source of truth for the window, still in this file);
- *   • destructive rows are ARM-THEN-CONFIRM and always NAME the affected
- *     object (source name / preset slug / model id) — never a bare "remove";
- *   • secrets render as `configured`/`anonymous`/`••••`, never as a value, and
- *     are typed only in the kit `SecretField` (a panel `input` row echoes).
+ *   Home → Source (models list, instant from cache)
+ *            ├─ Source settings (rename, API key, fallbacks, remove)
+ *            └─ Model (adaptive defaults + per-model settings)
+ *                 └─ Custom presets & aliases (optional customization)
+ *                      ├─ Preset editor (engine-aware fields, stable handle)
+ *                      └─ Adaptive alias routing (7 Pi levels, exact 23 rows)
  *
- * ROW KEY GRAMMAR (mirrors `tests/fixtures/discover-actions.ts`; `<…>` is
- * substituted at render):
- *   `source:<name>`                       open the source panel
- *   `source:<name>:rescan`              refetch + re-register (arm when it starts a llama-swap engine that does not run)
- *   `cfg:source:<name>:name`            input  → renameSource
- *   `cfg:source:<name>:apiKey`          masked field → setCredential
- *   `cfg:source:<name>:apiKey:clear`    arm    → setCredential(undefined)
- *   `cfg:source:<name>:defaultContextWindow|defaultMaxTokens` input → saveSource
- *   `source:<name>:remove`              arm    → removeSource
- *   `model:<id>`                        open model detail (also the picker key)
- *   `model:<id>:contextWindow|maxTokens`  input  → saveSource override
- *   `model:<id>:reasoning|vision`      cycle on → off → auto → saveSource override
- *   `model:<id>:defaults|hidden`       toggle → saveSource override
- *   `model:<id>:family`                cycle  → saveSource override
- *   `preset:<modelId>:defaults`        copy the recommended presets (arm when it replaces a preset)
- *   `model:<id>:clear`                 arm     → drop the overrides of <id>
- *   `model:<id>:presets`               preset list for <id>
- *   `preset:<modelId>:<slug>`          preset editor — storage reality is
- *                                      `provider.modelProfiles[modelId][]`, so a slug
- *                                      is never addressable without its model
- *   `cfg:preset:<modelId>:<handle>:<field>` · `preset:<modelId>:<handle>:save|clone|remove`
- *   `routing:<modelId>:level:<level>` cycle · `cfg:routing:<modelId>:alias` input ·
- *   `routing:<modelId>:enabled|conventional|save|remove`
- *   `back` · `page:prev` / `page:next`
- *
- * `<handle>` is the slug a preset had WHEN THE EDITOR OPENED. Renaming a draft
- * must not repaint every row key under the cursor, so the editor keys stay
- * stable and only the Save row writes the new slug.
+ * Pure builders only: no storage reads, no network, no `index.ts` imports.
+ * Every screen strictly satisfies `frameHeight(snapshot) === 23`.
  */
 
 import { formatAge } from "./home.ts";
 import { KNOWN_REASONING_EFFORTS } from "../profiles.ts";
-import { BACK_KEY, pageRows, padToFrame, type PanelRow, type PanelShortcut, type PanelSnapshot, type PanelValueStyle, type RowPage } from "@maheidem/pi-panel-kit";
+import {
+	BACK_KEY,
+	pageRows,
+	padToFrame,
+	type PanelRow,
+	type PanelShortcut,
+	type PanelSnapshot,
+	type PanelValueStyle,
+	type RowPage,
+} from "@maheidem/pi-panel-kit";
 import { upstreamMember } from "../providers.ts";
 
-/** Fixed frame height — source detail. */
+/** Fixed frame height — source models screen. */
 export const ENDPOINT_PANEL_ROWS = 23;
+/** Fixed frame height — source settings subpanel. */
+export const SOURCE_SETTINGS_PANEL_ROWS = 23;
 /** Fixed frame height — model detail. */
 export const MODEL_PANEL_ROWS = 23;
-/** Fixed frame height — source picker (browse / "pick a source"). */
-export const SOURCE_PICKER_PANEL_ROWS = 23;
-/** Fixed frame height — model picker ("pick a model" before presets/routing). */
-export const MODEL_PICKER_PANEL_ROWS = 23;
-/** Fixed frame height — preset list. */
+/** Fixed frame height — custom presets & aliases list. */
 export const PRESETS_PANEL_ROWS = 23;
 /** Fixed frame height — preset editor. */
 export const PRESET_PANEL_ROWS = 23;
-/** Fixed frame height — adaptive routing editor. */
+/** Fixed frame height — adaptive alias routing editor. */
 export const ROUTING_PANEL_ROWS = 23;
 
 /** A rendered snapshot plus the window facts the host needs to page it. */
@@ -84,10 +55,10 @@ function num(value: number | null | undefined): string {
 }
 
 /** Arm-then-confirm wording: the second press must name the object it destroys. */
-export function armCell(key: string, object: string, armed: readonly string[]): { value: string; style: PanelValueStyle } {
+export function armCell(key: string, object: string, armed: readonly string[]): { value: string; valueStyle: PanelValueStyle } {
 	return armed.includes(key)
-		? { value: `⚠ press again · ${object}`, style: "error" }
-		: { value: `arm… · ${object}`, style: "warning" };
+		? { value: `⚠ press again · ${object}`, valueStyle: "error" }
+		: { value: `arm… · ${object}`, valueStyle: "warning" };
 }
 
 /** Rows the host must arm before the second press is allowed to write. */
@@ -99,106 +70,7 @@ export function isDestructiveKey(key: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// source picker (home `browse`, and the first step of presets/routing)
-// ---------------------------------------------------------------------------
-
-export interface SourcePickerInput {
-	version: string;
-	sources: readonly { name: string; baseUrl: string; serverType: string; modelCount: number; availability: string; presetCount: number }[];
-	/** What the user is picking, shown in the subtitle: "to browse", "for presets"… */
-	purpose: string;
-	page?: number;
-}
-
-export function buildSourcePickerSnapshot(input: SourcePickerInput): BuiltPanel {
-	const shortcuts: PanelShortcut[] = [
-		{ key: "a", label: "add source", action: "source:add" },
-		{ key: "q", label: "back", action: BACK_KEY },
-	];
-	const actions: PanelRow[] = [
-		{ key: "source:add", label: "Add provider…", value: "+ OpenAI-compatible endpoint", kind: "action" },
-		{ key: BACK_KEY, label: "Back to Model Discovery", value: "esc", kind: "action", valueStyle: "muted" },
-	];
-	const chrome = 1 + 2 + 2 + actions.length + 1 + (shortcuts.length ? 1 : 0) + 1 + 1;
-	const window: RowPage = pageRows(
-		input.sources.map((source): PanelRow => ({
-			key: `source:${source.name}`,
-			label: source.name,
-			value: `${source.availability} · ${source.serverType} · ${source.modelCount} model(s) · ${source.presetCount} preset(s) ›`,
-			kind: "action",
-			valueStyle: source.availability === "unavailable" ? "error" : source.availability === "degraded" ? "warning" : "muted",
-		})),
-		Math.max(1, SOURCE_PICKER_PANEL_ROWS - chrome),
-		input.page ?? 0,
-	);
-	return {
-		snapshot: padToFrame(
-			{
-				title: `Sources · ${input.purpose}`,
-				summaryLines: [`Model Discovery v${input.version}`, `${input.sources.length} configured source(s) · ${input.purpose}`],
-				sections: [
-					{ title: `Sources (${input.sources.length})`, rows: window.rows },
-					{ title: "Actions", rows: actions },
-				],
-				detailLines: ["newest scan first · enter opens", `page ${window.page + 1}/${window.pages}`],
-				idleMessage: input.sources.length ? `pick a source ${input.purpose}` : "no sources yet · a adds one",
-				shortcuts,
-			},
-			SOURCE_PICKER_PANEL_ROWS,
-		),
-		page: window.page,
-		pages: window.pages,
-	};
-}
-
-// ---------------------------------------------------------------------------
-// model picker (second step of presets/routing)
-// ---------------------------------------------------------------------------
-
-export interface ModelPickerInput {
-	version: string;
-	sourceName: string;
-	purpose: string;
-	models: readonly { id: string; flags: string; summary: string; presetCount: number; routingSummary: string; hiddenKind?: string }[];
-	page?: number;
-}
-
-export function buildModelPickerSnapshot(input: ModelPickerInput): BuiltPanel {
-	const actions: PanelRow[] = [{ key: BACK_KEY, label: "Back to sources", value: "esc", kind: "action", valueStyle: "muted" }];
-	const chrome = 1 + 2 + 2 + actions.length + 1 + 1 + 1 + 1;
-	const window: RowPage = pageRows(
-		orderHiddenLast(input.models).map((model): PanelRow => ({
-			key: `model:${model.id}`,
-			label: `${model.id}${model.flags}${hiddenTag(model)}`,
-			value: `${model.summary} · ${model.presetCount} preset(s) · ${model.routingSummary} ›`,
-			kind: "action",
-			valueStyle: "muted",
-		})),
-		Math.max(1, MODEL_PICKER_PANEL_ROWS - chrome),
-		input.page ?? 0,
-	);
-	return {
-		snapshot: padToFrame(
-			{
-				title: `Models · ${input.purpose}`,
-				summaryLines: [`Model Discovery v${input.version} · source ${input.sourceName}`, `${input.models.length} model(s) · ${input.purpose}`],
-				sections: [
-					{ title: `Models (${input.models.length})`, rows: window.rows },
-					{ title: "Actions", rows: actions },
-				],
-				detailLines: [`page ${window.page + 1}/${window.pages}`, "the base model is never changed by a preset or a route"],
-				idleMessage: `pick a model ${input.purpose}`,
-				shortcuts: [{ key: "q", label: "back", action: BACK_KEY }],
-			},
-			MODEL_PICKER_PANEL_ROWS,
-		),
-		page: window.page,
-		pages: window.pages,
-	};
-}
-
-// ---------------------------------------------------------------------------
-// source panel
+// source panel (models-first, instant from cache) + source settings subpanel
 // ---------------------------------------------------------------------------
 
 /** Flattened source header. The host reads storage; this module derives rows. */
@@ -207,7 +79,7 @@ export interface EndpointPanelSource {
 	baseUrl: string;
 	serverType: string;
 	online: boolean;
-	/** Models offered right now (live when online, cached otherwise). */
+	/** Models offered right now (live when freshly scanned, cached otherwise). */
 	modelCount: number;
 	/** Models retained from the last known-good scan. */
 	cachedCount: number;
@@ -254,9 +126,7 @@ export interface EndpointPanelInput {
 /**
  * True when the row "Re-scan source" needs two presses in the TUI. That is a
  * llama-swap member whose engine does not run, or whose state is not known:
- * the scan starts that engine and stops the engine that runs. The panel uses
- * the state of its last check (`engineNotRunning`, `engineStateUnknown`) and
- * sends no request for this decision.
+ * the scan starts that engine and stops the engine that runs.
  */
 export function rescanNeedsConfirm(source: EndpointPanelSource): boolean {
 	if (source.online || upstreamMember(source.baseUrl) === null) return false;
@@ -269,26 +139,116 @@ export function rescanConfirmMessage(source: EndpointPanelSource): string {
 	return `Press enter again to start the engine "${member}" of "${source.name}" — the engine that runs now stops.`;
 }
 
-/** Source actions: rescan · rename · API key (masked) · clear key · fallbacks · remove · back. */
-export function endpointActionRows(source: EndpointPanelSource, armed: readonly string[] = []): PanelRow[] {
-	const rescanKey = `source:${source.name}:rescan`;
-	const clearKey = `cfg:source:${source.name}:apiKey:clear`;
-	const removeKey = `source:${source.name}:remove`;
-	// A scan of a llama-swap member starts that engine and stops the engine that runs.
-	const upstream = upstreamMember(source.baseUrl);
-	const rescanCell = !upstream
-		? { value: "↻ refetch + re-register" }
-		: rescanNeedsConfirm(source)
-			? armCell(rescanKey, `start the engine "${upstream.member}" · stops the engine that runs`, armed)
-			: { value: `↻ starts the engine "${upstream.member}" · stops the engine that runs`, style: "warning" as const };
-	return [
+function sourceStatusBadge(s: EndpointPanelSource): string {
+	if (s.online) return "live";
+	if (s.engineNotRunning) return "engine not running";
+	if (s.engineStateUnknown) return "engine state unknown";
+	if (s.lastScanError) return s.cachedCount ? "cached (last scan failed)" : "offline";
+	if (s.lastScanned) return "cached";
+	return "not scanned";
+}
+
+/** Source models screen: up to 10 models per page + 3 compact actions. */
+export function buildEndpointSnapshot(input: EndpointPanelInput): BuiltPanel {
+	const armed = input.armed ?? [];
+	const s = input.source;
+	const rescanKey = `source:${s.name}:rescan`;
+	const settingsKey = `source:${s.name}:settings`;
+	const upstream = upstreamMember(s.baseUrl);
+	const rescanRow: PanelRow = !upstream
+		? { key: rescanKey, label: "Re-scan source", value: "↻ refetch + re-register", kind: "action" }
+		: rescanNeedsConfirm(s)
+			? {
+					key: rescanKey,
+					label: "Re-scan source",
+					...armCell(rescanKey, `start "${upstream.member}" · stops active engine`, armed),
+					kind: "action",
+				}
+			: {
+					key: rescanKey,
+					label: "Re-scan source",
+					value: `↻ starts "${upstream.member}" · stops active engine`,
+					valueStyle: "warning",
+					kind: "action",
+				};
+
+	const actions: PanelRow[] = [
+		rescanRow,
 		{
-			key: rescanKey,
-			label: "Re-scan source",
-			value: rescanCell.value,
-			...("style" in rescanCell ? { valueStyle: rescanCell.style } : {}),
+			key: settingsKey,
+			label: "Source settings…",
+			value: `rename, ${s.hasApiKey ? "key ••••" : "API key"}, fallbacks, remove ›`,
 			kind: "action",
 		},
+		{ key: BACK_KEY, label: "Back to Model Discovery", value: "esc", kind: "action", valueStyle: "muted" },
+	];
+
+	const hiddenCount = input.models.filter((m) => Boolean(m.hiddenKind)).length;
+	const visibleCount = input.models.length - hiddenCount;
+	const countSummary = hiddenCount > 0 ? `${visibleCount} chat, ${hiddenCount} hidden` : `${input.models.length} model(s)`;
+	const summaryLines = [
+		`v${input.version} · ${s.serverType} · ${sourceStatusBadge(s)} · scanned ${formatAge(s.lastScanned)}`,
+		`${s.baseUrl} · ${countSummary} · ${s.hasApiKey ? "key ••••" : "anonymous"}`,
+	];
+
+	const detailLine = s.engineNotRunning
+		? "engine not running: using cached catalogue · Re-scan source starts it"
+		: s.engineStateUnknown
+			? "⚠ llama-swap did not answer /running · Re-scan source starts the engine"
+			: s.lastScanError
+				? `⚠ ${s.lastScanError}`
+				: "opened from cache · press r to refresh from server · enter opens a model";
+
+	const shortcuts: PanelShortcut[] = [
+		{ key: "r", label: "rescan", action: rescanKey },
+		{ key: "s", label: "settings", action: settingsKey },
+		{ key: "q", label: "back", action: BACK_KEY },
+	];
+
+	// 1 top + 2 summary + 2 section headers + 3 actions + 1 detail + 1 msg + 1 shortcuts + 1 nav + 1 bottom = 13 → 10 model rows.
+	const chrome = 1 + summaryLines.length + 2 + actions.length + 1 + 1 + (shortcuts.length ? 1 : 0) + 1 + 1;
+	const modelRows = orderHiddenLast(input.models).map(
+		(model): PanelRow => ({
+			key: `model:${model.id}`,
+			label: `${model.id}${model.flags}${hiddenTag(model)}`,
+			value: `${model.summary}${model.presetCount ? ` · ${model.presetCount} custom` : ""} ›`,
+			kind: "action",
+			valueStyle: model.hiddenKind ? "muted" : "text",
+		}),
+	);
+	const window: RowPage = pageRows(modelRows, Math.max(1, ENDPOINT_PANEL_ROWS - chrome), input.page ?? 0);
+	const pageNote = window.pages > 1 ? `page ${window.page + 1}/${window.pages} · ` : "";
+	return {
+		snapshot: padToFrame(
+			{
+				title: `Source: ${s.name}`,
+				summaryLines,
+				sections: [
+					{ title: `Models (${input.models.length})`, rows: window.rows },
+					{ title: "Actions", rows: actions },
+				],
+				detailLines: [detailLine],
+				idleMessage: `${pageNote}enter opens a model · r rescan · s settings`,
+				shortcuts,
+			},
+			ENDPOINT_PANEL_ROWS,
+		),
+		page: window.page,
+		pages: window.pages,
+	};
+}
+
+export interface SourceSettingsPanelInput {
+	version: string;
+	source: EndpointPanelSource;
+	armed?: readonly string[];
+}
+
+/** Source administrative settings subpanel: rename, API key, fallbacks, remove. */
+export function endpointActionRows(source: EndpointPanelSource, armed: readonly string[] = []): PanelRow[] {
+	const clearKey = `cfg:source:${source.name}:apiKey:clear`;
+	const removeKey = `source:${source.name}:remove`;
+	return [
 		{
 			key: `cfg:source:${source.name}:name`,
 			label: "Rename source",
@@ -300,92 +260,86 @@ export function endpointActionRows(source: EndpointPanelSource, armed: readonly 
 		{
 			key: `cfg:source:${source.name}:apiKey`,
 			label: "API key",
-			value: source.hasApiKey ? "•••• configured" : "enter a key (masked)",
+			value: source.hasApiKey ? "•••• configured (replace)" : "enter a key (masked)",
 			valueStyle: source.hasApiKey ? "success" : "muted",
 			kind: "action",
 		},
-		{
-			key: clearKey,
-			label: "Clear API key",
-			value: source.hasApiKey ? armCell(clearKey, `the key on "${source.name}"`, armed).value : "anonymous · nothing to clear",
-			valueStyle: source.hasApiKey ? "warning" : "muted",
-			kind: source.hasApiKey ? "action" : "info",
-			disabled: !source.hasApiKey,
-		},
+		source.hasApiKey
+			? {
+					key: clearKey,
+					label: "Clear API key",
+					...armCell(clearKey, `clear key on "${source.name}"`, armed),
+					kind: "action",
+				}
+			: {
+					key: clearKey,
+					label: "Clear API key",
+					value: "anonymous · nothing to clear",
+					valueStyle: "muted",
+					kind: "info",
+					disabled: true,
+				},
 		{
 			key: `cfg:source:${source.name}:defaultContextWindow`,
 			label: "Fallback context window",
-			value: num(source.defaultContextWindow),
+			value: source.defaultContextWindow == null ? "auto (family or 128,000)" : num(source.defaultContextWindow),
 			rawValue: source.defaultContextWindow == null ? "" : String(source.defaultContextWindow),
 			kind: "input",
-			inputHint: `Fallback for source "${source.name}" when the server reports nothing · whole number > 0`,
+			valueStyle: source.defaultContextWindow == null ? "muted" : "text",
+			inputHint: `Fallback when server reports nothing · leave blank to use family/default · Esc cancels`,
 		},
 		{
 			key: `cfg:source:${source.name}:defaultMaxTokens`,
 			label: "Fallback max output",
-			value: num(source.defaultMaxTokens),
+			value: source.defaultMaxTokens == null ? "auto (16,384)" : num(source.defaultMaxTokens),
 			rawValue: source.defaultMaxTokens == null ? "" : String(source.defaultMaxTokens),
 			kind: "input",
-			inputHint: `Fallback for source "${source.name}" when the server reports nothing · whole number > 0`,
+			valueStyle: source.defaultMaxTokens == null ? "muted" : "text",
+			inputHint: `Fallback when server reports nothing · leave blank for 16,384 · Esc cancels`,
 		},
-		{ key: removeKey, label: "Remove source", ...armCell(removeKey, `remove "${source.name}"`, armed), kind: "action" },
-		{ key: BACK_KEY, label: "Back to Model Discovery", value: "esc", kind: "action", valueStyle: "muted" },
+		{
+			key: removeKey,
+			label: "Remove source",
+			...armCell(removeKey, `remove "${source.name}"`, armed),
+			kind: "action",
+		},
+		{ key: BACK_KEY, label: `Back to ${source.name}`, value: "esc", kind: "action", valueStyle: "muted" },
 	];
 }
 
-export function buildEndpointSnapshot(input: EndpointPanelInput): BuiltPanel {
+export function buildSourceSettingsSnapshot(input: SourceSettingsPanelInput): BuiltPanel {
 	const armed = input.armed ?? [];
 	const s = input.source;
-	const summaryLines = [
-		`Model Discovery v${input.version} · ${s.online ? "online" : s.engineNotRunning ? "engine not running" : s.engineStateUnknown ? "engine state unknown" : "OFFLINE"}`,
-		`${s.baseUrl} · ${s.online ? `${s.modelCount} live model(s)` : `${s.cachedCount} cached model(s)`}`,
-		`authentication: ${s.hasApiKey ? "API key configured (never shown)" : "anonymous"}`,
-	];
-	const detailLines = [
-		`last scan ${formatAge(s.lastScanned)} · presets and the last known-good catalogue stay saved`,
-		s.online
-			? "catalogue is live"
-			: s.engineNotRunning
-				? "the engine does not run: no scan was made · Re-scan source starts it"
-				: s.engineStateUnknown
-					? "⚠ llama-swap did not answer /running: no scan was made · Re-scan source starts the engine"
-					: `⚠ ${s.lastScanError ?? "no live scan succeeded"}`,
-	];
-	const actions = endpointActionRows(s, armed);
+	const rows = endpointActionRows(s, armed);
+	const configRows = rows.slice(0, 5);
+	const dangerRows = rows.slice(5);
 	const shortcuts: PanelShortcut[] = [
-		{ key: "r", label: "rescan", action: `source:${s.name}:rescan` },
 		{ key: "a", label: "API key", action: `cfg:source:${s.name}:apiKey` },
 		{ key: "q", label: "back", action: BACK_KEY },
 	];
-	const chrome = 1 + summaryLines.length + 2 + actions.length + detailLines.length + 1 + (shortcuts.length ? 1 : 0) + 1 + 1;
-	const window: RowPage = pageRows(
-		orderHiddenLast(input.models).map((model): PanelRow => ({
-			key: `model:${model.id}`,
-			label: `${model.id}${model.flags}${hiddenTag(model)}`,
-			value: `${model.summary}${model.presetCount ? ` · ${model.presetCount} preset(s)` : ""} ›`,
-			kind: "action",
-			valueStyle: "muted",
-		})),
-		Math.max(1, ENDPOINT_PANEL_ROWS - chrome),
-		input.page ?? 0,
-	);
 	return {
 		snapshot: padToFrame(
 			{
-				title: `Source: ${s.name}`,
-				summaryLines,
-				sections: [
-					{ title: `Models · ${s.online ? "live" : "cached"} ${s.modelCount}`, rows: window.rows },
-					{ title: "Source", rows: actions },
+				title: `Settings: ${s.name}`,
+				summaryLines: [
+					`v${input.version} · ${s.serverType} · ${s.baseUrl}`,
+					`authentication: ${s.hasApiKey ? "API key configured (never shown)" : "anonymous"} · scanned ${formatAge(s.lastScanned)}`,
 				],
-				detailLines,
-				idleMessage: `page ${window.page + 1}/${window.pages} · enter opens a model`,
+				sections: [
+					{ title: "Configuration", rows: configRows },
+					{ title: "Danger zone", rows: dangerRows },
+				],
+				detailLines: [
+					"leave Fallback context/max blank to use automatic family and built-in defaults",
+					"destructive actions need two presses · secrets are never shown",
+				],
+				idleMessage: `edits save and re-register "${s.name}" immediately`,
 				shortcuts,
 			},
-			ENDPOINT_PANEL_ROWS,
+			SOURCE_SETTINGS_PANEL_ROWS,
 		),
-		page: window.page,
-		pages: window.pages,
+		page: 0,
+		pages: 1,
 	};
 }
 
@@ -405,8 +359,6 @@ export interface ModelPanelThinking {
  * One line for the thinking controls of a model. Examples:
  * `switch + efforts low, medium, xhigh · preserve · from server`,
  * `switch only · from family`, `efforts none…max · from server`, `none`.
- * A profile with no switch and no effort (the engine reports no thinking
- * control) gives `none · from server`.
  */
 export function describeThinkingProfile(thinking: ModelPanelThinking | undefined): string {
 	if (!thinking) return "none";
@@ -426,6 +378,8 @@ export const MODEL_TRI_STATE_CHOICES: readonly ModelTriState[] = ["on", "off", "
 export interface ModelPanelModel {
 	id: string;
 	flags: string;
+	/** Effective engine for this model (for example "Basalt" or "llama.cpp" inside a mixed llama-swap source). */
+	serverType?: string;
 	serverContextWindow: number | null;
 	serverMaxTokens: number | null;
 	contextWindow: number;
@@ -451,9 +405,9 @@ export interface ModelPanelModel {
 	/** Information from the family. The extension does not use it. */
 	audio?: boolean;
 	tools?: boolean;
-	/** The base model sends the recommended defaults. */
+	/** The base model sends the recommended defaults (adaptive across Pi thinking levels). */
 	defaultsOn: boolean;
-	/** The model has recommended defaults (it has a thinking control). */
+	/** The model has recommended defaults (it has a thinking control or family sampling). */
 	hasDefaults: boolean;
 	/** The model is not registered with pi. */
 	hidden: boolean;
@@ -483,14 +437,43 @@ export function describeModelFamily(model: Pick<ModelPanelModel, "familyLabel" |
 export function modelOverrideRows(model: ModelPanelModel): PanelRow[] {
 	const defaultsLabel = model.familyLabel ?? "server profile";
 	const noControl = model.thinking !== undefined && !model.thinking.toggle && model.thinking.efforts.length === 0;
+	const levelSummary =
+		model.thinking && model.thinking.efforts.length > 0
+			? ` (${model.thinking.toggle ? "off, " : ""}${model.thinking.efforts.join(", ")})`
+			: model.thinking?.toggle
+				? " (off, on)"
+				: "";
 	return [
+		model.hasDefaults
+			? {
+					key: `model:${model.id}:defaults`,
+					label: "Adaptive defaults",
+					value: model.defaultsOn
+						? `on · ${defaultsLabel}${levelSummary}`
+						: noControl
+							? "off · base model sends no sampling"
+							: "off · base model sends switch only",
+					valueStyle: model.defaultsOn ? "success" : "muted",
+					rawValue: String(model.defaultsOn),
+					kind: "toggle",
+				}
+			: {
+					key: `model:${model.id}:defaults`,
+					label: "Adaptive defaults",
+					value: noControl
+						? "not available · no thinking control and no family sampling"
+						: "not available · no thinking control",
+					valueStyle: "muted",
+					kind: "info",
+					disabled: true,
+				},
 		{
 			key: `model:${model.id}:contextWindow`,
 			label: "Context window",
 			value: `${num(model.contextWindow)} (${model.contextWindowSource}) · server ${num(model.serverContextWindow)}`,
 			rawValue: String(model.contextWindow),
 			kind: "input",
-			inputHint: `Override the context window of model "${model.id}" · whole number > 0 · Esc cancels`,
+			inputHint: `Override context window of "${model.id}" · blank restores automatic value · Esc cancels`,
 		},
 		{
 			key: `model:${model.id}:maxTokens`,
@@ -498,7 +481,7 @@ export function modelOverrideRows(model: ModelPanelModel): PanelRow[] {
 			value: `${num(model.maxTokens)} (${model.maxTokensSource}) · server ${num(model.serverMaxTokens)}`,
 			rawValue: String(model.maxTokens),
 			kind: "input",
-			inputHint: `Override the max output of model "${model.id}" · whole number > 0 · Esc cancels`,
+			inputHint: `Override max output of "${model.id}" · blank restores automatic value · Esc cancels`,
 		},
 		{
 			key: `model:${model.id}:reasoning`,
@@ -516,28 +499,6 @@ export function modelOverrideRows(model: ModelPanelModel): PanelRow[] {
 			choices: [...MODEL_TRI_STATE_CHOICES],
 			kind: "cycle",
 		},
-		model.hasDefaults
-			? {
-					key: `model:${model.id}:defaults`,
-					label: "Recommended defaults",
-					value: model.defaultsOn
-						? `on · ${defaultsLabel}`
-						: noControl
-							? "off · the base model sends no sampling"
-							: "off · the base model sends the switch only",
-					rawValue: String(model.defaultsOn),
-					kind: "toggle",
-				}
-			: {
-					key: `model:${model.id}:defaults`,
-					label: "Recommended defaults",
-					value: noControl
-						? "not available · no thinking control on this engine and no family sampling"
-						: "not available · this model has no thinking control",
-					valueStyle: "muted",
-					kind: "info",
-					disabled: true,
-				},
 		{
 			key: `model:${model.id}:family`,
 			label: "Family",
@@ -548,12 +509,24 @@ export function modelOverrideRows(model: ModelPanelModel): PanelRow[] {
 		},
 		{
 			key: `model:${model.id}:hidden`,
-			label: "Hidden from /model",
-			value: `${model.hidden ? "yes" : "no"} · kind ${model.kind}`,
-			rawValue: String(model.hidden),
+			label: "Visible in /model",
+			value: model.hidden ? `no · hidden (${model.kind})` : `yes · ${model.kind}`,
+			valueStyle: model.hidden ? "muted" : "text",
+			rawValue: String(!model.hidden),
 			kind: "toggle",
 		},
 	];
+}
+
+function customizeSummary(m: ModelPanelModel): string {
+	const hasRouting = m.routingSummary && m.routingSummary !== "not configured";
+	if (m.presetCount === 0 && !hasRouting) {
+		return m.hasDefaults && m.defaultsOn ? "using adaptive defaults (0 custom) ›" : "none (0 custom) ›";
+	}
+	const parts: string[] = [];
+	if (m.presetCount > 0) parts.push(`${m.presetCount} custom`);
+	if (hasRouting) parts.push(m.routingSummary);
+	return `${parts.join(" · ")} ›`;
 }
 
 export function buildModelSnapshot(input: ModelPanelInput): BuiltPanel {
@@ -562,15 +535,21 @@ export function buildModelSnapshot(input: ModelPanelInput): BuiltPanel {
 	const clearKey = `model:${m.id}:clear`;
 	const overrides = modelOverrideRows(m);
 	const actions: PanelRow[] = [
-		{ key: `model:${m.id}:presets`, label: "Thinking & presets", value: `${m.presetCount} preset(s) ›`, kind: "action" },
-		{ key: `routing:${m.id}`, label: "Adaptive routing", value: `${m.routingSummary} ›`, kind: "action" },
-		{ key: clearKey, label: "Clear overrides", ...armCell(clearKey, `overrides on "${m.id}"`, armed), kind: "action" },
-		{ key: BACK_KEY, label: "Back to source", value: "esc", kind: "action", valueStyle: "muted" },
+		{
+			key: `model:${m.id}:presets`,
+			label: "Custom presets & aliases…",
+			value: customizeSummary(m),
+			kind: "action",
+		},
+		m.overridden
+			? { key: clearKey, label: "Reset overrides", ...armCell(clearKey, `overrides on "${m.id}"`, armed), kind: "action" }
+			: { key: clearKey, label: "Reset overrides", value: "using automatic values", valueStyle: "muted", kind: "info", disabled: true },
+		{ key: BACK_KEY, label: `Back to ${input.sourceName}`, value: "esc", kind: "action", valueStyle: "muted" },
 	];
 	const information = [m.audio ? "[audio]" : "", m.tools ? "[tools]" : ""].filter(Boolean).join(" ");
+	const engineTag = m.serverType ? ` (${m.serverType})` : "";
 	const summaryLines = [
-		`Model Discovery v${input.version} · source ${input.sourceName}`,
-		`family: ${describeModelFamily(m)}${information ? ` ${information}` : ""}`,
+		`v${input.version} · source ${input.sourceName}${engineTag} · family: ${describeModelFamily(m)}${information ? ` ${information}` : ""}`,
 		`thinking: ${describeThinkingProfile(m.thinking)}`,
 	];
 	const shortcuts: PanelShortcut[] = [
@@ -585,17 +564,19 @@ export function buildModelSnapshot(input: ModelPanelInput): BuiltPanel {
 				summaryLines,
 				sections: [
 					{ title: "Settings", rows: overrides },
-					{ title: "Actions", rows: actions },
+					{ title: "Customize", rows: actions },
 				],
 				detailLines: [
 					`server reports: ctx ${num(m.serverContextWindow)} · max ${num(m.serverMaxTokens)} · ${m.reportSource}`,
 					m.hidden
-						? `this model is hidden: pi does not register it${m.overridden ? " · you changed a setting" : ""}`
+						? `hidden from /model: pi does not register this model${m.overridden ? " · custom override" : ""}`
 						: m.contextWarning
-						? `⚠ ${m.contextWarning}`
-						: `each row shows the value in use and its source${m.overridden ? " · you changed a setting" : ""}`,
+							? `⚠ ${m.contextWarning}`
+							: m.hasDefaults && m.defaultsOn
+								? "base model adapts automatically on Shift-Tab · no @adaptive alias needed"
+								: `each row shows the effective value and its source${m.overridden ? " · custom override" : ""}`,
 				],
-				idleMessage: `edits save immediately for model "${m.id}"`,
+				idleMessage: `edits save and re-register immediately for "${m.id}"`,
 				shortcuts,
 			},
 			MODEL_PANEL_ROWS,
@@ -606,7 +587,7 @@ export function buildModelSnapshot(input: ModelPanelInput): BuiltPanel {
 }
 
 // ---------------------------------------------------------------------------
-// presets list
+// custom presets & aliases list
 // ---------------------------------------------------------------------------
 
 export interface PresetsPanelInput {
@@ -635,14 +616,14 @@ export function presetDefaultsKey(modelId: string): string {
 	return `preset:${modelId}:defaults`;
 }
 
-/** What the row "Customize recommended presets" does. */
+/** What the row "Copy family defaults to edit" does. */
 export function describePresetDefaults(defaults: PresetsPanelDefaults): string {
-	return `Copy the recommended presets of ${defaults.label} into your config and turn on the @${defaults.aliasSlug} alias. You can then edit them.`;
+	return `Copy ${defaults.presetCount} preset(s) of ${defaults.label} to customize and enable @${defaults.aliasSlug}.`;
 }
 
 export function presetDefaultsRow(modelId: string, defaults: PresetsPanelDefaults | undefined, armed: readonly string[] = []): PanelRow {
 	const key = presetDefaultsKey(modelId);
-	const label = "Customize recommended presets";
+	const label = "Copy family defaults to edit";
 	if (!defaults) {
 		return { key, label, value: "not available · this model has no thinking control", valueStyle: "muted", kind: "info", disabled: true };
 	}
@@ -654,46 +635,61 @@ export function presetDefaultsRow(modelId: string, defaults: PresetsPanelDefault
 }
 
 export function buildPresetsSnapshot(input: PresetsPanelInput): BuiltPanel {
+	const routingValue =
+		input.presets.length === 0 && input.defaults
+			? `optional · copy defaults & configure @${input.defaults.aliasSlug} ›`
+			: `${input.routingSummary} ›`;
 	const actions: PanelRow[] = [
-		{ key: `preset:${input.modelId}:add`, label: "Create preset", value: "new thinking/sampling bundle", kind: "action" },
+		{ key: `preset:${input.modelId}:add`, label: "Create custom preset", value: "+ new fixed or routed preset", kind: "action" },
 		presetDefaultsRow(input.modelId, input.defaults, input.armed),
-		{ key: `routing:${input.modelId}`, label: "Adaptive routing", value: `${input.routingSummary} ›`, kind: "action" },
+		{ key: `routing:${input.modelId}`, label: "Adaptive alias (@adaptive)…", value: routingValue, kind: "action" },
 		{ key: BACK_KEY, label: "Back to model", value: "esc", kind: "action", valueStyle: "muted" },
 	];
 	const shortcuts: PanelShortcut[] = [
-		{ key: "n", label: "new preset", action: `preset:${input.modelId}:add` },
+		{ key: "n", label: "new", action: `preset:${input.modelId}:add` },
 		{ key: "r", label: "routing", action: `routing:${input.modelId}` },
 		{ key: "q", label: "back", action: BACK_KEY },
 	];
+	// 1 top + 2 summary + 2 headers + 4 actions + 2 detail + 1 msg + 1 shortcuts + 1 nav + 1 bottom = 15 → 8 preset rows.
 	const chrome = 1 + 2 + 2 + actions.length + 2 + 1 + (shortcuts.length ? 1 : 0) + 1 + 1;
-	const window: RowPage = pageRows(
-		input.presets.map((preset): PanelRow => ({
-			key: `preset:${input.modelId}:${preset.slug}`,
-			label: preset.slug,
-			value: `${preset.summary} ›`,
-			kind: "action",
-			valueStyle: "muted",
-		})),
-		Math.max(1, PRESETS_PANEL_ROWS - chrome),
-		input.page ?? 0,
-	);
+	const rows = input.presets.length
+		? input.presets.map(
+				(preset): PanelRow => ({
+					key: `preset:${input.modelId}:${preset.slug}`,
+					label: preset.slug,
+					value: `${preset.summary} ›`,
+					kind: "action",
+					valueStyle: "muted",
+				}),
+			)
+		: [
+				{
+					key: `preset:${input.modelId}:empty`,
+					label: "No custom presets",
+					value: "base model already uses adaptive defaults",
+					kind: "info",
+					valueStyle: "muted",
+				} satisfies PanelRow,
+			];
+	const window: RowPage = pageRows(rows, Math.max(1, PRESETS_PANEL_ROWS - chrome), input.page ?? 0);
+	const pageNote = window.pages > 1 ? ` · page ${window.page + 1}/${window.pages}` : "";
 	return {
 		snapshot: padToFrame(
 			{
-				title: `Presets: ${input.modelId}`,
+				title: `Custom presets: ${input.modelId}`,
 				summaryLines: [
-					`Model Discovery v${input.version} · source ${input.sourceName}`,
-					`${input.presets.length} preset(s) on model "${input.modelId}" · a preset never changes the base model`,
+					`v${input.version} · source ${input.sourceName} · ${input.presets.length} custom preset(s)`,
+					"base model is already adaptive · add presets here only for custom tuning or fixed aliases",
 				],
 				sections: [
-					{ title: `Presets (${input.presets.length})`, rows: window.rows },
+					{ title: `Custom presets (${input.presets.length})`, rows: window.rows },
 					{ title: "Actions", rows: actions },
 				],
 				detailLines: [
-					input.defaults ? describePresetDefaults(input.defaults) : `routing: ${input.routingSummary}`,
-					`page ${window.page + 1}/${window.pages}`,
+					input.defaults ? describePresetDefaults(input.defaults) : `adaptive alias: ${input.routingSummary}`,
+					`adaptive alias: ${input.routingSummary}${pageNote}`,
 				],
-				idleMessage: "enter edits a preset · n creates · r routing",
+				idleMessage: "enter edits a preset · n creates · r adaptive alias · esc back",
 				shortcuts,
 			},
 			PRESETS_PANEL_ROWS,
@@ -704,7 +700,7 @@ export function buildPresetsSnapshot(input: PresetsPanelInput): BuiltPanel {
 }
 
 // ---------------------------------------------------------------------------
-// preset editor
+// preset editor (stable handle + engine-aware labels + 7 fields/page)
 // ---------------------------------------------------------------------------
 
 /** The editable knobs of a preset, in the order the editor shows them. */
@@ -740,11 +736,12 @@ export const PRESET_CHOICES: Partial<Record<PresetField, string[]>> = {
 export function presetFieldChoices(
 	field: PresetField,
 	raw: string,
-	controls: Pick<PresetPanelInput, "effortChoices" | "hasToggle"> = {},
+	controls: Pick<PresetPanelInput, "effortChoices" | "hasToggle" | "supportsPreserve"> = {},
 ): string[] | undefined {
 	let choices = PRESET_CHOICES[field];
 	if (field === "reasoning_effort" && controls.effortChoices) choices = ["", ...controls.effortChoices];
 	if (field === "enable_thinking" && controls.hasToggle === false) choices = [""];
+	if (field === "preserve_thinking" && controls.supportsPreserve === false) choices = [""];
 	if (!choices) return undefined;
 	return raw !== "" && !choices.includes(raw) ? [...choices, raw] : [...choices];
 }
@@ -753,20 +750,26 @@ export interface PresetPanelInput {
 	version: string;
 	sourceName: string;
 	modelId: string;
-	/** Slug the editor was opened with; the row-key handle (stable while editing). */
+	/** Immutable handle for row keys during this editor session (prevents cursor jump on rename). */
 	handle: string;
+	/** Current draft slug shown in the UI and written on Save. Defaults to `handle`. */
+	slug?: string;
 	/** Draft values shown on the rows; `""` = omitted (server/model default). */
 	fields: Record<PresetField, string>;
-	/** Model alias this preset registers, e.g. `qwen3:thinking-medium`. */
+	/** Model alias this preset registers, e.g. `qwen4-35b@fast`. */
 	aliasId: string;
 	exposeAsModel: boolean;
 	/** Human-readable problems with the draft; empty means valid. */
 	issues: readonly string[];
 	isNew: boolean;
+	/** Effective engine name for engine-aware field labels (for example "Basalt", "llama.cpp", "Ollama"). */
+	serverType?: string;
 	/** The efforts that the model accepts. Not set = the model has no thinking profile: all known efforts. */
 	effortChoices?: readonly string[];
 	/** `false` = the model has no `enable_thinking` switch. */
 	hasToggle?: boolean;
+	/** `false` = the model does not read `preserve_thinking` / `preserve_reasoning`. */
+	supportsPreserve?: boolean;
 	armed?: readonly string[];
 	page?: number;
 }
@@ -779,15 +782,23 @@ export function presetFieldKey(modelId: string, handle: string, field: PresetFie
 	return `cfg:preset:${modelId}:${handle}:${field}`;
 }
 
+const OLLAMA_UNSUPPORTED_SAMPLING: ReadonlySet<PresetField> = new Set(["top_k", "min_p", "repetition_penalty"]);
+
+function presetFieldLabel(field: PresetField, serverType?: string): string {
+	if (field === "preserve_thinking" && serverType === "Basalt") return "preserve_reasoning";
+	if (field === "repetition_penalty" && (serverType === "llama.cpp" || serverType === "LM Studio")) return "repeat_penalty";
+	return field;
+}
+
 export function presetFieldRows(input: PresetPanelInput): PanelRow[] {
 	return PRESET_FIELD_ORDER.map((field): PanelRow => {
 		const raw = input.fields[field] ?? "";
+		const label = presetFieldLabel(field, input.serverType);
 		const choices = presetFieldChoices(field, raw, input);
 		if (choices && choices.length === 1) {
-			// The model does not read this value, and the draft does not set it.
 			return {
 				key: presetFieldKey(input.modelId, input.handle, field),
-				label: field,
+				label,
 				value: "not read by this model",
 				rawValue: "",
 				valueStyle: "muted",
@@ -795,73 +806,95 @@ export function presetFieldRows(input: PresetPanelInput): PanelRow[] {
 				disabled: true,
 			};
 		}
+		if (input.serverType === "Ollama" && OLLAMA_UNSUPPORTED_SAMPLING.has(field)) {
+			return {
+				key: presetFieldKey(input.modelId, input.handle, field),
+				label,
+				value: raw === "" ? "not sent on Ollama (OpenAI layer)" : `${raw} (ignored on Ollama)`,
+				rawValue: raw,
+				valueStyle: "muted",
+				kind: raw === "" ? "info" : "input",
+				disabled: raw === "",
+				inputHint: `${label}: Ollama OpenAI layer ignores this field · submit blank to clear · Esc cancels`,
+			};
+		}
 		return {
 			key: presetFieldKey(input.modelId, input.handle, field),
-			label: field,
+			label,
 			value: raw === "" ? "omitted (server/model default)" : raw,
 			rawValue: raw,
 			valueStyle: raw === "" ? "muted" : "text",
 			choices: choices ? [...choices] : undefined,
 			kind: choices ? "cycle" : "input",
 			inputHint: choices
-				? `${field}: enter cycles omitted → value · Esc cancels`
-				: `${field}: submit blank to keep it omitted · Esc cancels`,
+				? `${label}: enter cycles omitted → value · Esc cancels`
+				: `${label}: submit blank to omit · Esc cancels`,
 		};
 	});
 }
 
 export function buildPresetSnapshot(input: PresetPanelInput): BuiltPanel {
 	const armed = input.armed ?? [];
+	const displaySlug = input.slug ?? input.handle;
 	const base = presetKey(input.modelId, input.handle);
 	const saveKey = `${base}:save`;
 	const actions: PanelRow[] = [
 		{
 			key: saveKey,
 			label: "Save preset",
-			value: input.issues.length ? `⚠ ${input.issues.length} issue(s) · blocked` : `save "${input.handle}"`,
+			value: input.issues.length ? `⚠ ${input.issues.length} issue(s) · blocked` : `save "${displaySlug}"`,
 			valueStyle: input.issues.length ? "warning" : "accent",
 			kind: "action",
 		},
 		{
 			key: presetFieldKey(input.modelId, input.handle, "slug"),
 			label: "Preset name",
-			value: input.handle,
-			rawValue: input.handle,
+			value: displaySlug,
+			rawValue: displaySlug,
 			kind: "input",
-			inputHint: `Rename preset "${input.handle}" of model "${input.modelId}" · lower-case slug · Esc cancels`,
+			inputHint: `Slug for preset of "${input.modelId}" · lower-case letters/digits/-/_ · Esc cancels`,
 		},
 		{
 			key: `${base}:expose`,
 			label: "Show as fixed model in /model",
-			value: input.exposeAsModel ? "visible" : "hidden (routing only)",
+			value: input.exposeAsModel ? `visible (${input.aliasId})` : "hidden (routing only)",
 			rawValue: String(input.exposeAsModel),
 			kind: "toggle",
 		},
-		{ key: `${base}:clone`, label: "Clone preset", value: `"${input.handle}-copy" ›`, kind: "action", valueStyle: "muted" },
-		{ key: `${base}:remove`, label: "Remove preset", ...armCell(`${base}:remove`, `remove "${input.handle}" from "${input.modelId}"`, armed), kind: "action" },
-		{ key: BACK_KEY, label: "Back to presets", value: "esc", kind: "action", valueStyle: "muted" },
+		{ key: `${base}:clone`, label: "Clone preset", value: `"${displaySlug}-copy" ›`, kind: "action", valueStyle: "muted" },
+		{
+			key: `${base}:remove`,
+			label: "Remove preset",
+			...armCell(`${base}:remove`, `remove "${displaySlug}" from "${input.modelId}"`, armed),
+			kind: "action",
+		},
 	];
 	const shortcuts: PanelShortcut[] = [
 		{ key: "s", label: "save", action: saveKey },
 		{ key: "q", label: "back", action: BACK_KEY },
 	];
-	const chrome = 1 + 3 + 2 + actions.length + 2 + 1 + (shortcuts.length ? 1 : 0) + 1 + 1;
+	// 1 top + 2 summary + 2 headers + 5 actions + 1 detail + 1 msg + 1 shortcuts + 1 nav + 1 bottom = 15 → 8 fields/page (2 pages).
+	const chrome = 1 + 2 + 2 + actions.length + 1 + 1 + (shortcuts.length ? 1 : 0) + 1 + 1;
 	const fields: RowPage = pageRows(presetFieldRows(input), Math.max(1, PRESET_PANEL_ROWS - chrome), input.page ?? 0);
+	const engineSuffix = input.serverType ? ` (${input.serverType})` : "";
 	return {
 		snapshot: padToFrame(
 			{
-				title: `Preset: ${input.handle}${input.isNew ? " · new" : ""}`,
+				title: `Preset: ${displaySlug}${input.isNew ? " · new" : ""}`,
 				summaryLines: [
-					`Model Discovery v${input.version} · ${input.aliasId} → ${input.modelId}`,
-					`model "${input.modelId}" · source ${input.sourceName}`,
-					"edits stay a draft until Save · omitted values use the server/model default",
+					`v${input.version} · ${input.aliasId} → ${input.modelId}${engineSuffix}`,
+					`source ${input.sourceName} · draft until Save · esc cancels`,
 				],
 				sections: [
-					{ title: `Thinking + sampling (${Object.keys(input.fields).length})`, rows: fields.rows },
+					{ title: `Thinking + sampling (${PRESET_FIELD_ORDER.length})`, rows: fields.rows },
 					{ title: "Actions", rows: actions },
 				],
-				detailLines: [input.issues.length ? `⚠ ${input.issues[0] ?? "invalid draft"}` : "draft is valid", `page ${fields.page + 1}/${fields.pages}`],
-				idleMessage: input.issues.length ? "Save is blocked until every issue is fixed" : `Save writes preset "${input.handle}" on model "${input.modelId}"`,
+				detailLines: [
+					`${input.issues.length ? `⚠ ${input.issues[0] ?? "invalid draft"}` : "draft is valid"} · page ${fields.page + 1}/${fields.pages}`,
+				],
+				idleMessage: input.issues.length
+					? "fix the issue above before saving"
+					: `s saves "${displaySlug}" · esc returns without saving`,
 				shortcuts,
 			},
 			PRESET_PANEL_ROWS,
@@ -872,7 +905,7 @@ export function buildPresetSnapshot(input: PresetPanelInput): BuiltPanel {
 }
 
 // ---------------------------------------------------------------------------
-// routing editor
+// adaptive alias routing editor (all 7 Pi levels in exact 23-row frame)
 // ---------------------------------------------------------------------------
 
 export interface RoutingPanelInput {
@@ -887,7 +920,7 @@ export interface RoutingPanelInput {
 	/** Preset slugs a level may cycle through, in display order. */
 	choices: readonly string[];
 	issues: readonly string[];
-	/** The preset kinds that the conventional layout needs, for example off, low, medium, xhigh. */
+	/** The preset kinds that the conventional layout needs, for example off, low, high, max. */
 	conventionalKinds?: readonly string[];
 	armed?: readonly string[];
 	page?: number;
@@ -914,18 +947,18 @@ export function buildRoutingSnapshot(input: RoutingPanelInput): BuiltPanel {
 	const actions: PanelRow[] = [
 		{
 			key: `routing:${input.modelId}:enabled`,
-			label: "Adaptive routing",
-			value: input.enabled ? "enabled" : "disabled · mapping retained",
+			label: "Adaptive alias",
+			value: input.enabled ? `enabled (@${input.aliasSlug})` : "disabled · mapping retained",
 			rawValue: String(input.enabled),
 			kind: "toggle",
 		},
 		{
 			key: `cfg:routing:${input.modelId}:alias`,
-			label: "Adaptive alias",
+			label: "Alias name",
 			value: input.aliasSlug,
 			rawValue: input.aliasSlug,
 			kind: "input",
-			inputHint: `Rename the adaptive alias of model "${input.modelId}" · Esc cancels`,
+			inputHint: `Alias name for "${input.modelId}" · Esc cancels`,
 		},
 		{
 			key: `routing:${input.modelId}:conventional`,
@@ -940,29 +973,35 @@ export function buildRoutingSnapshot(input: RoutingPanelInput): BuiltPanel {
 			valueStyle: input.issues.length ? "warning" : "accent",
 			kind: "action",
 		},
-		{ key: removeKey, label: "Remove adaptive routing", ...armCell(removeKey, `remove "${input.aliasId}" on "${input.modelId}"`, armed), kind: "action" },
-		{ key: BACK_KEY, label: "Back to presets", value: "esc", kind: "action", valueStyle: "muted" },
+		{
+			key: removeKey,
+			label: "Remove adaptive alias",
+			...armCell(removeKey, `remove "${input.aliasId}"`, armed),
+			kind: "action",
+		},
 	];
 	const shortcuts: PanelShortcut[] = [
-		{ key: "c", label: "conventional", action: `routing:${input.modelId}:conventional` },
+		{ key: "c", label: "map", action: `routing:${input.modelId}:conventional` },
 		{ key: "s", label: "save", action: saveKey },
 		{ key: "q", label: "back", action: BACK_KEY },
 	];
-	const chrome = 1 + 3 + 2 + actions.length + 2 + 1 + (shortcuts.length ? 1 : 0) + 1 + 1;
+	// 1 top + 2 summary + 2 headers + 7 levels + 5 actions + 1 detail + 1 msg + 1 shortcuts + 1 nav + 1 bottom = 22 → padded to exact 23!
+	const statusLine = input.issues.length
+		? `⚠ ${input.issues[0] ?? "invalid mapping"}`
+		: `${input.enabled ? `enabled as @${input.aliasSlug}` : "disabled"} · base model stays unchanged`;
 	return {
 		snapshot: padToFrame(
 			{
-				title: `Adaptive routing: ${input.aliasSlug}`,
+				title: `Adaptive alias: ${input.aliasSlug}`,
 				summaryLines: [
-					`Model Discovery v${input.version} · ${input.aliasId} → ${input.modelId}`,
-					`adaptive Shift-Tab routing: ${input.enabled ? `enabled as @${input.aliasSlug}` : "disabled · mapping retained"}`,
-					input.issues.length ? `⚠ ${input.issues[0] ?? "invalid mapping"}` : "only this alias changes presets · base + fixed aliases stay",
+					`v${input.version} · ${input.aliasId} → ${input.modelId} (${input.sourceName})`,
+					statusLine,
 				],
 				sections: [
-					{ title: `Mapping · ${Object.keys(input.levels).length} Pi levels`, rows: levels.map((row) => ({ ...row })) },
+					{ title: `Pi levels (${levels.length})`, rows: levels.map((row) => ({ ...row })) },
 					{ title: "Actions", rows: actions },
 				],
-				detailLines: [`source ${input.sourceName}`, "enter cycles a level through the available presets; Save writes the map"],
+				detailLines: ["enter cycles a level · c maps by kind · s saves · esc back"],
 				idleMessage: input.choices.length
 					? `enter cycles each level through ${input.choices.length} preset(s)`
 					: "create at least one preset before mapping levels",
