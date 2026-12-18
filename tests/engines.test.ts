@@ -16,6 +16,7 @@ import {
 	ENRICH_KEY,
 	enrichModels,
 	extractModelConfig,
+	fetchDoctorCacheTelemetry,
 	fetchModels,
 	fetchRunningMembers,
 	normalizeEndpointUrl,
@@ -1349,4 +1350,397 @@ test("llama-swap cold metadata (issue #264): reads meta.llamaswap for unloaded m
 			assert.equal(plain.contextWindow, 65536);
 		},
 	);
+});
+
+// ---------------------------------------------------------------------------
+// Passive cache enrichment (Ollama, LM Studio, Basalt, restoreEnrichment)
+// ---------------------------------------------------------------------------
+
+test("Ollama /api/ps passive cache enrichment extracts sizeBytes, sizeVramBytes, expiresAt with zero extra requests", async () => {
+	await withServer(ollamaRoutes("ollama-api-ps-after-qwen.json"), async (server) => {
+		const scan = await fetchModels(server.url);
+		assert.deepEqual(server.requests.sort(), ["GET /api/ps", "GET /api/tags", "GET /v1/models"]);
+		const qwen = configOf(scan.models, QWEN_OLLAMA);
+		assert.deepEqual(qwen.cache, {
+			sizeBytes: 18968865668,
+			sizeVramBytes: 18968865668,
+			expiresAt: "2026-11-27T18:28:25.666094292-03:00",
+		});
+		// Unloaded model has no /api/ps cache entry.
+		assert.equal(configOf(scan.models, "gemma4-e4b:latest").cache, undefined);
+	});
+});
+
+test("LM Studio /api/v1/models loaded_instances[] passive cache enrichment extracts KV & TTL config", async () => {
+	const routes: Routes = { "/api/v1/models": fixture("lmstudio-api-v1-models-qwen-loaded.json") };
+	const models = (fixture("lmstudio-v1-models.json").data as Json[]).map((model) => ({ ...model }));
+	await withServer(routes, async (server) => {
+		assert.equal(await enrichModels(server.url, undefined, "LM Studio", models), "ok");
+		assert.deepEqual(server.requests.sort(), ["GET /api/v0/models", "GET /api/v1/models"]);
+	});
+	const qwen = configOf(models, QWEN_LMSTUDIO);
+	assert.deepEqual(qwen.cache, {
+		kvOffloadToGpu: true,
+		flashAttention: true,
+		parallel: 4,
+		contextCheckpoints: 32,
+		remainingTtlSeconds: 3600,
+		loadedEngine: "llama.cpp",
+	});
+	assert.equal(configOf(models, "gemma-4-e4b-it@q4_k_xl").cache, undefined);
+});
+
+test("restoreEnrichment merges nested cache fields additively on failed native calls", async () => {
+	// Direct unit check: new scan cache field wins, untouched old cache fields survive.
+	const previous: Json[] = [
+		{
+			id: "qwen4-35b",
+			[ENRICH_KEY]: {
+				contextWindow: 1000000,
+				loaded: true,
+				cache: { kvFormat: "int8", totalSlots: 1, engineVersion: "0.8.0" },
+			} satisfies ModelEnrichment,
+		},
+	];
+	const current: Json[] = [
+		{
+			id: "qwen4-35b",
+			[ENRICH_KEY]: {
+				cache: { kvFormat: "nvfp4", kvSupported: ["fp16", "int8", "nvfp4"] },
+			} satisfies ModelEnrichment,
+		},
+	];
+	restoreEnrichment(current, previous);
+	assert.deepEqual((current[0][ENRICH_KEY] as ModelEnrichment).cache, {
+		kvFormat: "nvfp4",
+		kvSupported: ["fp16", "int8", "nvfp4"],
+		totalSlots: 1,
+		engineVersion: "0.8.0",
+	});
+
+	// End-to-end Basalt boot 503 preserves /props cache fields (totalSlots, engineVersion) from earlier scan.
+	const initial = await withServer(
+		{
+			"/v1/models": fixture("basalt-v1-models.json"),
+			"/props": fixture("basalt-props.json"),
+		},
+		(server) => fetchModels(server.url),
+	);
+	assert.deepEqual(configOf(initial.models, "qwen4-35b").cache, {
+		kvFormat: "int8",
+		kvSupported: ["fp16", "int8", "nvfp4", "k8v4", "k8v5"],
+		totalSlots: 1,
+		engineVersion: "0.8.0",
+	});
+	await withServer(
+		{
+			"/v1/models": fixture("basalt-starting-v1-models.json"),
+			"/props": 503,
+		},
+		async (server) => {
+			const duringBoot = await fetchModels(server.url, undefined, undefined, { previous: initial.models });
+			assert.equal(duringBoot.enrichment, "failed");
+			assert.deepEqual(configOf(duringBoot.models, "qwen4-35b").cache, {
+				kvFormat: "int8",
+				kvSupported: ["fp16", "int8", "nvfp4", "k8v4", "k8v5"],
+				totalSlots: 1,
+				engineVersion: "0.8.0",
+			});
+		},
+	);
+});
+
+// ---------------------------------------------------------------------------
+// fetchDoctorCacheTelemetry (read-only, fail-closed L019)
+// ---------------------------------------------------------------------------
+
+test("fetchDoctorCacheTelemetry: oMLX probes /api/status with Bearer auth and NEVER calls /admin/api/stats", async () => {
+	const seen: { path: string; auth?: string }[] = [];
+	const server = createServer((req, res) => {
+		seen.push({ path: req.url ?? "", auth: req.headers.authorization });
+		if (req.url === "/api/status") {
+			if (req.headers.authorization !== "Bearer omlx-secret-token") {
+				res.writeHead(401, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: "unauthorized" }));
+				return;
+			}
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					status: "ok",
+					cache_efficiency: 96.7,
+					total_cached_tokens: 118_100_000,
+					total_prompt_tokens: 122_100_000,
+					avg_prefill_tps: 764.9,
+				}),
+			);
+			return;
+		}
+		res.writeHead(500, { "content-type": "application/json" });
+		res.end(JSON.stringify({ error: "forbidden endpoint" }));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const { port } = server.address() as AddressInfo;
+	try {
+		const telemetry = await fetchDoctorCacheTelemetry({
+			name: "mac-m3",
+			baseUrl: `http://127.0.0.1:${port}`,
+			apiKey: "omlx-secret-token",
+			serverType: "oMLX",
+		});
+		assert.deepEqual(telemetry, {
+			engine: "oMLX",
+			cacheEfficiency: 96.7,
+			cachedTokens: 118_100_000,
+			promptTokens: 122_100_000,
+			avgPrefillTps: 764.9,
+		});
+		assert.deepEqual(seen, [{ path: "/api/status", auth: "Bearer omlx-secret-token" }]);
+		assert.equal(seen.some((r) => r.path.includes("/admin")), false);
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+});
+
+test("fetchDoctorCacheTelemetry: Basalt direct probes /v1/status", async () => {
+	await withServer(
+		{
+			"/v1/status": {
+				context: { elastic_kv_ceiling: 1_000_000 },
+				concurrency: { serving: 1, preemptions: 2 },
+				last_timings: { cache_n: 24576 },
+			},
+		},
+		async (server) => {
+			const telemetry = await fetchDoctorCacheTelemetry({
+				name: "basalt",
+				baseUrl: server.url,
+				serverType: "Basalt",
+			});
+			assert.deepEqual(telemetry, {
+				engine: "Basalt",
+				elasticKvCeiling: 1_000_000,
+				serving: 1,
+				preemptions: 2,
+				lastCacheN: 24576,
+			});
+			assert.deepEqual(server.requests, ["GET /v1/status"]);
+		},
+	);
+});
+
+test("fetchDoctorCacheTelemetry: llama.cpp probes /slots ONLY when endpointSlots === true", async () => {
+	await withServer(
+		{
+			"/slots": [
+				{ id: 0, is_processing: false, n_prompt_tokens_cache: 12000 },
+				{ id: 1, is_processing: true, n_prompt_tokens_cache: 6432 },
+			] as unknown as Json,
+		},
+		async (server) => {
+			// Without endpointSlots=true -> ZERO requests.
+			const skipped = await fetchDoctorCacheTelemetry({
+				name: "llama",
+				baseUrl: server.url,
+				serverType: "llama.cpp",
+				cachedModels: [{ id: "qwen", [ENRICH_KEY]: { cache: { totalSlots: 2, endpointSlots: false } } }],
+			});
+			assert.equal(skipped, undefined);
+			assert.deepEqual(server.requests, []);
+
+			// With endpointSlots=true -> probes GET /slots.
+			const live = await fetchDoctorCacheTelemetry({
+				name: "llama",
+				baseUrl: server.url,
+				serverType: "llama.cpp",
+				cachedModels: [{ id: "qwen", [ENRICH_KEY]: { cache: { totalSlots: 2, endpointSlots: true } } }],
+			});
+			assert.deepEqual(live, {
+				engine: "llama.cpp",
+				slotCount: 2,
+				busySlots: 1,
+				cachedTokens: 18432,
+			});
+			assert.deepEqual(server.requests, ["GET /slots"]);
+		},
+	);
+});
+
+test("fetchDoctorCacheTelemetry: STRICT L019 fail-closed for /upstream/<member> URLs", async () => {
+	// 1. Idle member -> ZERO requests to /upstream/*.
+	await withServer(
+		{
+			"/running": fixture("llamaswap-running.json"), // only llamacpp ready
+			"/upstream/basalt-qwen4/v1/status": { context: { elastic_kv_ceiling: 1_000_000 } },
+		},
+		async (server) => {
+			const res = await fetchDoctorCacheTelemetry({
+				name: "desk-basalt",
+				baseUrl: `${server.url}/upstream/basalt-qwen4`,
+				serverType: "Basalt",
+			});
+			assert.equal(res, undefined);
+			assert.deepEqual(server.requests, ["GET /running"]);
+		},
+	);
+
+	// 2. Failing /running -> fail closed, ZERO requests to /upstream/*.
+	await withServer(
+		{
+			"/running": 500,
+			"/upstream/basalt-qwen4/v1/status": { context: { elastic_kv_ceiling: 1_000_000 } },
+		},
+		async (server) => {
+			const res = await fetchDoctorCacheTelemetry({
+				name: "desk-basalt",
+				baseUrl: `${server.url}/upstream/basalt-qwen4`,
+				serverType: "Basalt",
+			});
+			assert.equal(res, undefined);
+			assert.deepEqual(server.requests, ["GET /running"]);
+		},
+	);
+
+	// 3. Ready member -> probes /upstream/basalt-qwen4/v1/status.
+	await withServer(
+		{
+			"/running": fixture("llamaswap-running-basalt.json"),
+			"/upstream/basalt-qwen4/v1/status": {
+				context: { elastic_kv_ceiling: 1_000_000 },
+				concurrency: { serving: 0, preemptions: 0 },
+				last_timings: { cache_n: 8192 },
+			},
+		},
+		async (server) => {
+			const res = await fetchDoctorCacheTelemetry({
+				name: "desk-basalt",
+				baseUrl: `${server.url}/upstream/basalt-qwen4`,
+				serverType: "Basalt",
+			});
+			assert.deepEqual(res, {
+				engine: "Basalt",
+				elasticKvCeiling: 1_000_000,
+				serving: 0,
+				preemptions: 0,
+				lastCacheN: 8192,
+			});
+			assert.deepEqual(server.requests, ["GET /running", "GET /upstream/basalt-qwen4/v1/status"]);
+		},
+	);
+});
+
+test("fetchDoctorCacheTelemetry: STRICT L019 fail-closed for mixed llama-swap sources", async () => {
+	const cachedModels: Json[] = [
+		{
+			id: "qwen4-35b",
+			owned_by: "llama-swap",
+			meta: { llamaswap: { modelID: "basalt-qwen4", type: "alias" } },
+			[ENRICH_KEY]: { serverType: "Basalt" },
+		},
+		{
+			id: "qwen3.8-27b",
+			owned_by: "llama-swap",
+			meta: { llamaswap: { modelID: "llamacpp", type: "alias" } },
+			[ENRICH_KEY]: { serverType: "llama.cpp", cache: { endpointSlots: true } },
+		},
+	];
+
+	// 1. Only basalt-qwen4 is ready -> probes ONLY basalt-qwen4/v1/status, NEVER llamacpp/slots.
+	await withServer(
+		{
+			"/running": fixture("llamaswap-running-basalt.json"),
+			"/upstream/basalt-qwen4/v1/status": {
+				context: { elastic_kv_ceiling: 1_000_000 },
+				concurrency: { serving: 0, preemptions: 1 },
+				last_timings: { cache_n: 4096 },
+			},
+			"/upstream/llamacpp/slots": 500,
+		},
+		async (server) => {
+			const res = await fetchDoctorCacheTelemetry({
+				name: "Desktop",
+				baseUrl: server.url,
+				serverType: "llama-swap",
+				cachedModels,
+			});
+			assert.deepEqual(res, {
+				engine: "Basalt",
+				member: "basalt-qwen4",
+				elasticKvCeiling: 1_000_000,
+				serving: 0,
+				preemptions: 1,
+				lastCacheN: 4096,
+			});
+			assert.deepEqual(server.requests, ["GET /running", "GET /upstream/basalt-qwen4/v1/status"]);
+		},
+	);
+
+	// 2. Only llamacpp is ready (endpointSlots=true) -> probes ONLY llamacpp/slots, NEVER basalt-qwen4.
+	await withServer(
+		{
+			"/running": fixture("llamaswap-running.json"),
+			"/upstream/llamacpp/slots": [{ id: 0, is_processing: false, n_prompt_tokens_cache: 9000 }] as unknown as Json,
+			"/upstream/basalt-qwen4/v1/status": 500,
+		},
+		async (server) => {
+			const res = await fetchDoctorCacheTelemetry({
+				name: "Desktop",
+				baseUrl: server.url,
+				serverType: "llama-swap",
+				cachedModels,
+			});
+			assert.deepEqual(res, {
+				engine: "llama.cpp",
+				member: "llamacpp",
+				slotCount: 1,
+				busySlots: 0,
+				cachedTokens: 9000,
+			});
+			assert.deepEqual(server.requests, ["GET /running", "GET /upstream/llamacpp/slots"]);
+		},
+	);
+
+	// 3. Nothing running -> ZERO /upstream/* calls.
+	await withServer(
+		{
+			"/running": { running: [] },
+			"/upstream/basalt-qwen4/v1/status": 500,
+			"/upstream/llamacpp/slots": 500,
+		},
+		async (server) => {
+			const res = await fetchDoctorCacheTelemetry({
+				name: "Desktop",
+				baseUrl: server.url,
+				serverType: "llama-swap",
+				cachedModels,
+			});
+			assert.equal(res, undefined);
+			assert.deepEqual(server.requests, ["GET /running"]);
+		},
+	);
+});
+
+test("fetchDoctorCacheTelemetry: never throws on timeout, network error or HTTP 500", async () => {
+	assert.equal(
+		await fetchDoctorCacheTelemetry({ name: "down", baseUrl: "http://127.0.0.1:1", serverType: "oMLX" }),
+		undefined,
+	);
+	await withServer({ "/api/status": 500 }, async (server) => {
+		assert.equal(
+			await fetchDoctorCacheTelemetry({ name: "err", baseUrl: server.url, serverType: "oMLX" }),
+			undefined,
+		);
+	});
+	const silent = await silentServer();
+	try {
+		assert.equal(
+			await fetchDoctorCacheTelemetry(
+				{ name: "slow", baseUrl: silent.url, serverType: "Basalt" },
+				{ timeoutMs: 50 },
+			),
+			undefined,
+		);
+	} finally {
+		await silent.close();
+	}
 });

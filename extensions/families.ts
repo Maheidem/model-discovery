@@ -430,7 +430,7 @@ export function parseTemplateThinking(template: string): {
 	efforts: string[] | null;
 } {
 	const toggle = template.includes("enable_thinking");
-	const readsPreserve = template.includes("preserve_thinking");
+	const readsPreserve = template.includes("preserve_thinking") || template.includes("preserve_reasoning");
 	if (!template.includes("reasoning_effort")) return { toggle, readsPreserve, efforts: null };
 	const found = new Set<string>();
 	for (const statement of template.matchAll(/\{%([\s\S]*?)%\}/g)) {

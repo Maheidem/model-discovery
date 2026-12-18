@@ -69,7 +69,7 @@ From the dashboard you can:
 - **Manage presets** — create, clone, edit, rename, route, or delete named variants, or copy the recommended presets
 - **Rename source** — change the provider name shown by `/model`
 - **Authentication** — add, replace, validate, or clear a bearer credential through masked input
-- **Diagnostics** — inspect storage, source health, authentication state, and cached catalogue state without exposing secrets
+- **Diagnostics** — inspect storage, source health, authentication state, adapter policies, passive cache health warnings, and read-only live cache telemetry (`/api/status` on oMLX, `/v1/status` on Basalt, `/slots` on llama.cpp when enabled; fail-closed on llama-swap) without exposing secrets
 - **Remove source** — unregister it and delete its saved configuration after confirmation
 
 The same root command has a scriptable surface. Bare `/discover` prints status outside TUI instead of silently doing nothing:
@@ -211,9 +211,14 @@ A native endpoint that is missing changes nothing. When a native call fails, eac
 
 ### Compatibility settings
 
-The extension attaches `compat` to each registered model, because Pi does not merge provider-level `compat` into models.
+The extension attaches engine-aware `compat` to each registered model, because Pi does not merge provider-level `compat` into models (including per-model engine separation inside a mixed `llama-swap` source).
 
-A model whose thinking values come from this extension gets `thinkingFormat: "chat-template"`, `chatTemplateKwargs: {}` and `supportsReasoningEffort: false`. Thus Pi adds no thinking field of its own, and the extension controls each thinking field of the request.
+- **All local engines** disable cloud-only fields (`supportsStore: false`, `supportsLongCacheRetention: false`, `promptCacheKeyMode: "disabled"`) so Pi never leaks `store`, `prompt_cache_key`, or `prompt_cache_retention` even when `PI_CACHE_RETENTION=long` is set.
+- **oMLX** enables `supportsMidConvoSystemMessages: true`.
+- **Basalt** enables `sendSessionAffinityHeaders: true` with `sessionAffinityFormat: "openrouter"` (`x-session-id` header).
+- Explicit keys in `provider.compat` take precedence over engine defaults.
+- A model whose thinking values come from this extension also gets `thinkingFormat: "chat-template"`, `chatTemplateKwargs: {}` and `supportsReasoningEffort: false`. Thus Pi adds no thinking field of its own, and the extension controls each thinking field of the request.
+- Outgoing requests to local providers also apply deterministic schema repair to both `tools` and `response_format.json_schema.schema` (hoisting/inlining nested `$defs`/`$ref` and working around the nested `maxLength: 2000` grammar limit) while leaving clean and cloud payloads untouched.
 
 ### Model list display
 

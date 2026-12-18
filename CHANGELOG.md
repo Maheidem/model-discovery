@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.17.0] - 2026-12-18
+
+### Added
+
+- **Per-model local caching & compatibility adapter (`localModelCompat`, `describeLocalModelCompat` in `extensions/profiles.ts`, wired in `extensions/index.ts`):**
+  - Suppresses cloud-only OpenAI fields across all local engines (`supportsStore: false`, `supportsLongCacheRetention: false`, `promptCacheKeyMode: "disabled"`, `sendSessionAffinityHeaders: false`, `supportsMidConvoSystemMessages: false`, `supportsMidConvoToolAdditions: false`) — stops `store: false` noise and prevents `PI_CACHE_RETENTION=long` from leaking `prompt_cache_key` / `prompt_cache_retention: "24h"` (eliminating LM Studio `[WARN]` spam `#3997`).
+  - Enables `supportsMidConvoSystemMessages: true` (keeping `supportsMidConvoToolAdditions: false`) exclusively for **oMLX** models to preserve token-0 prefix KV cache on mid-conversation system updates (`preserve_mid_system_cache` + Splash `later_system`).
+  - Enables `sendSessionAffinityHeaders: true` + `sessionAffinityFormat: "openrouter"` (sending `x-session-id` only, auto-suppressed on Pi compaction `cacheRetention: "none"`) per model for **Basalt** — isolated cleanly even inside mixed `llama-swap` sources and inherited by fixed/adaptive aliases, while always allowing explicit `provider.compat` overrides.
+- **Zero-extra-request passive cache enrichment (`extensions/providers.ts`):**
+  - Captures additive optional `ModelCacheInfo` (`cache`) from already-fetched native endpoints across all 5 engines (oMLX `external_engine`/`pinned`; Basalt `basalt.kv`/`kv.supported`/`total_slots`/`basalt.version`; llama.cpp `total_slots`/`endpoint_slots`/`is_sleeping` + router `parallel`/`cacheRam`/`cacheDisk`/`swaFull`/`noContextShift`/`sleepIdleSeconds`; Ollama `size`/`size_vram`/`expires_at`; LM Studio `offload_kv_cache_to_gpu`/`flash_attention`/`parallel`/`context_checkpoints`/`remaining_ttl_seconds`/`engine`), preserved additively by `restoreEnrichment`.
+- **On-demand `/discover doctor` live cache telemetry & health diagnostics (`fetchDoctorCacheTelemetry` in `extensions/providers.ts`, `buildDiagnosticsLines` in `extensions/ui-model.ts`):**
+  - Strictly fail-closed (`L019`, 2s timeout, never wakes idle `llama-swap` members, never calls `/admin/api/stats`): queries `GET /api/status` on oMLX (live `cache_efficiency` %, cached/prompt tokens, avg prefill t/s), `GET /v1/status` on active Basalt (`elastic_kv_ceiling`, `serving`, `preemptions`, `last cache_n`), and `GET /slots` on active llama.cpp when `endpoint_slots` is enabled.
+  - Surfaces active per-engine adapter policy, passive cache health warnings (single-slot contention, Basalt `< 0.9.0`, `cache-ram === 0`, missing `--cache-disk`, Ollama CPU spill, LM Studio GPU offload/flash-attn), and a token-0 thinking-level switch cache note.
+- **`response_format.json_schema.schema` deterministic schema repair (`extensions/schema-repair.ts`):** extends `repairRequestToolSchemas` to apply `$defs`/`$ref` hoisting and `maxLength: 2000 → 2001` repair to `response_format.json_schema.schema` on local providers while preserving object identity on clean payloads.
+
+### Fixed
+
+- `filterChatTemplateKwargs` (`extensions/profiles.ts`) now strips `preserve_thinking` and `preserve_reasoning` whenever `controls.preserveThinking === false` (protects Gemma 4 `L011` even on hand-edited presets).
+- `parseTemplateThinking` (`extensions/families.ts`) now detects both `preserve_thinking` and `preserve_reasoning` in raw Jinja templates.
+
 ## [0.16.0] - 2026-12-18
 
 ### Added

@@ -688,3 +688,223 @@ test("llama.cpp single-model server: does NOT probe GET /models", async () => {
 		await close();
 	}
 });
+
+// ---------------------------------------------------------------------------
+// Passive cache metadata enrichment (zero extra requests)
+// ---------------------------------------------------------------------------
+
+test("oMLX passive cache enrichment: extracts external_engine and pinned from /v1/models/status", async () => {
+	const seen: string[] = [];
+	const { url, close } = await jsonServer({
+		"/v1/models/status": (req: IncomingMessage) => {
+			seen.push(req.url ?? "");
+			return {
+				models: [
+					{
+						id: "Qwen4-35B-A3B-UD-Q8_K_XL",
+						model_alias: "main",
+						max_context_window: 262144,
+						loaded: true,
+						external_engine: "splash",
+						pinned: true,
+					},
+					{
+						id: "Qwen3.8-27B",
+						max_context_window: 131072,
+						loaded: false,
+						external_engine: null,
+						pinned: false,
+					},
+				],
+			};
+		},
+	});
+	try {
+		const models = [{ id: "main" }, { id: "Qwen3.8-27B" }];
+		const res = await enrichModels(url, undefined, "oMLX", models);
+		assert.equal(res, "ok");
+		assert.deepEqual(seen, ["/v1/models/status"]);
+
+		const splash = extractModelConfig(models[0]);
+		assert.deepEqual(splash.cache, { externalEngine: "splash", pinned: true });
+
+		const nativeMlx = extractModelConfig(models[1]);
+		assert.deepEqual(nativeMlx.cache, { externalEngine: null, pinned: false });
+	} finally {
+		await close();
+	}
+});
+
+test("Basalt passive cache enrichment: extracts kvFormat, kvSupported, totalSlots, engineVersion", async () => {
+	const seen: string[] = [];
+	const { url, close } = await jsonServer({
+		"/v1/models": (req: IncomingMessage) => {
+			seen.push(req.url ?? "");
+			return {
+				object: "list",
+				data: [
+					{
+						id: "qwen4-35b",
+						owned_by: "basalt",
+						status: { value: "loaded" },
+						kv: { supported: ["fp16", "int8", "nvfp4"] },
+						basalt: { gpus: 1, kv: "int8" },
+					},
+				],
+			};
+		},
+		"/props": (req: IncomingMessage) => {
+			seen.push(req.url ?? "");
+			return {
+				default_generation_settings: { n_ctx: 1000000 },
+				model_alias: "qwen4-35b",
+				total_slots: 1,
+				basalt: { version: "0.8.0" },
+			};
+		},
+	});
+	try {
+		const scan = await fetchModels(url);
+		assert.deepEqual(seen, ["/v1/models", "/props"]);
+		const cfg = extractModelConfig(scan.models[0]);
+		assert.deepEqual(cfg.cache, {
+			kvFormat: "int8",
+			kvSupported: ["fp16", "int8", "nvfp4"],
+			totalSlots: 1,
+			engineVersion: "0.8.0",
+		});
+	} finally {
+		await close();
+	}
+});
+
+test("llama.cpp single-model /props passive cache enrichment: extracts totalSlots, endpointSlots, isSleeping", async () => {
+	const seen: string[] = [];
+	const { url, close } = await jsonServer({
+		"/props": (req: IncomingMessage) => {
+			seen.push(req.url ?? "");
+			return {
+				default_generation_settings: { n_ctx: 65536 },
+				modalities: { vision: false },
+				total_slots: 2,
+				endpoint_slots: true,
+				is_sleeping: false,
+			};
+		},
+	});
+	try {
+		const models = [{ id: "qwen3.8-27b" }];
+		const result = await enrichModels(url, undefined, "llama.cpp", models);
+		assert.equal(result, "ok");
+		assert.deepEqual(seen, ["/props"]);
+		assert.deepEqual(extractModelConfig(models[0]).cache, {
+			totalSlots: 2,
+			endpointSlots: true,
+			isSleeping: false,
+		});
+	} finally {
+		await close();
+	}
+});
+
+test("llama.cpp router /models passive cache enrichment: parses status.args and status.preset flags", async () => {
+	const seen: string[] = [];
+	const { url, close } = await jsonServer({
+		"/props": (req: IncomingMessage) => {
+			seen.push(req.url ?? "");
+			return { role: "router", endpoint_slots: true };
+		},
+		"/models": (req: IncomingMessage) => {
+			seen.push(req.url ?? "");
+			return {
+				object: "list",
+				data: [
+					{
+						id: "args-model",
+						owned_by: "llamacpp",
+						status: {
+							value: "loaded",
+							args: [
+								"llama-server",
+								"-np",
+								"3",
+								"--cache-ram",
+								"32768",
+								"--cache-disk",
+								"/nvme/llama-cache",
+								"--swa-full",
+								"--no-context-shift",
+								"--sleep-idle-seconds",
+								"-1",
+							],
+						},
+					},
+					{
+						id: "preset-model",
+						owned_by: "llamacpp",
+						status: {
+							value: "sleeping",
+							preset: [
+								"ctx-size = 204800",
+								"parallel = 1",
+								"cache-ram = 0",
+								"cache-disk = false",
+								"swa-full = false",
+								"context-shift = false",
+								"sleep-idle-seconds = 300",
+							].join("\n"),
+						},
+					},
+					{
+						id: "bool-disk-model",
+						owned_by: "llamacpp",
+						status: {
+							value: "unloaded",
+							args: ["llama-server", "--parallel=2", "-cram=8192", "--cache-disk", "--no-swa-full", "--context-shift"],
+						},
+					},
+				],
+			};
+		},
+	});
+	try {
+		const models: Record<string, unknown>[] = [];
+		const result = await enrichModels(url, undefined, "llama.cpp", models);
+		assert.equal(result, "ok");
+		assert.deepEqual(seen, ["/props", "/models"]);
+
+		const byId = new Map(models.map((m) => [String(m.id), extractModelConfig(m)]));
+		assert.deepEqual(byId.get("args-model")?.cache, {
+			routerMode: true,
+			endpointSlots: true,
+			parallel: 3,
+			cacheRam: 32768,
+			cacheDisk: "/nvme/llama-cache",
+			swaFull: true,
+			noContextShift: true,
+			sleepIdleSeconds: -1,
+		});
+		assert.deepEqual(byId.get("preset-model")?.cache, {
+			routerMode: true,
+			endpointSlots: true,
+			isSleeping: true,
+			parallel: 1,
+			cacheRam: 0,
+			cacheDisk: false,
+			swaFull: false,
+			noContextShift: true,
+			sleepIdleSeconds: 300,
+		});
+		assert.deepEqual(byId.get("bool-disk-model")?.cache, {
+			routerMode: true,
+			endpointSlots: true,
+			parallel: 2,
+			cacheRam: 8192,
+			cacheDisk: true,
+			swaFull: false,
+			noContextShift: false,
+		});
+	} finally {
+		await close();
+	}
+});

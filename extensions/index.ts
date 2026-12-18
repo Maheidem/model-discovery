@@ -30,12 +30,14 @@ import {
 	analyzeThinkingProfileRoutes,
 	buildProfileSamplingParams,
 	describeChatTemplateKwargs,
+	describeLocalModelCompat,
 	describeProfileSampling,
 	expandAdaptiveProfileRouters,
 	expandModelProfiles,
 	extensionThinkingCompat,
 	KNOWN_REASONING_EFFORTS,
 	LEGACY_LEVEL_KINDS,
+	localModelCompat,
 	profileModelId,
 	repetitionPenaltyKeyForServer,
 	routingLevelsFromProfiles,
@@ -58,10 +60,12 @@ import {
 	backgroundScanBlock,
 	EXPLICIT_SCAN_TIMEOUT_MS,
 	extractModelConfig,
+	fetchDoctorCacheTelemetry,
 	fetchModels,
 	normalizeEndpointUrl,
 	redactSecret,
 	upstreamMember,
+	type DoctorCacheTelemetry,
 	type EnrichmentResult,
 	type ModelConfig,
 	type ScanBlock,
@@ -447,13 +451,13 @@ export default async function (pi: ExtensionAPI) {
 				if (key.startsWith(routePrefix)) labels.delete(key);
 			}
 		}
-		const compat: Record<string, unknown> = { ...provider.compat };
 		if (shouldRepairToolSchemas(provider, serverType)) schemaRepairProviders.add(provider.name);
 		else schemaRepairProviders.delete(provider.name);
 
 		// NOTE: Pi's applyExtension() spreads model definitions but does NOT merge
-		// provider-level compat into individual models. So we must attach compat
-		// to each model directly.
+		// provider-level compat into individual models. So we must attach per-model
+		// compat directly (important for mixed llama-swap where Basalt and llama.cpp
+		// models share one source).
 
 		const repetitionPenaltyKey = repetitionPenaltyKeyForServer(serverType);
 		const configs = models.map(extractModelConfig);
@@ -483,6 +487,7 @@ export default async function (pi: ExtensionAPI) {
 				});
 				repetitionPenaltyKeyByModel.set(config.id, modelRepetitionPenaltyKey);
 			}
+			const modelCompat = localModelCompat(modelServerType, provider.compat);
 			const base: RegisteredBaseModel = {
 				id: config.id,
 				name: config.name,
@@ -491,11 +496,10 @@ export default async function (pi: ExtensionAPI) {
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: resolved.contextWindow,
 				maxTokens: resolved.maxTokens,
-				compat,
+				compat: resolved.baseLevelParams ? extensionThinkingCompat(modelCompat) : modelCompat,
 			};
 			if (resolved.baseLevelParams) {
 				// The thinking values and the sampling values of each level come from this extension.
-				base.compat = extensionThinkingCompat(compat);
 				base.thinkingLevelMap = resolved.baseThinkingLevelMap;
 				base.samplingParamsByThinkingLevel = resolved.baseLevelParams;
 			}
@@ -746,7 +750,7 @@ export default async function (pi: ExtensionAPI) {
 		let payload: unknown = event.payload;
 		let touched = false;
 
-		// Repair local tool schemas so llama.cpp-style grammar converters accept them.
+		// Repair local tool and response_format schemas so llama.cpp-style grammar converters accept them.
 		const providerName = ctx.model?.provider;
 		if (providerName && schemaRepairProviders.has(providerName)) {
 			const repaired = repairRequestToolSchemas(payload);
@@ -1298,8 +1302,56 @@ export default async function (pi: ExtensionAPI) {
 		emitText(ctx, "Authentication saved but could not be validated; the last known-good catalogue was retained.", "warning");
 	}
 
-	function diagnosticsLines(): string[] {
-		return buildDiagnosticsLines(app.listSources(), describeFamilyRegistry(familyRegistry));
+	function adapterNoteForProvider(provider: DiscoveredProvider): string {
+		if (provider.serverType === "llama-swap" && provider.cachedModels?.length) {
+			const distinct: string[] = [];
+			for (const raw of provider.cachedModels) {
+				const st = extractModelConfig(raw).serverType;
+				if (st && !distinct.includes(st)) distinct.push(st);
+			}
+			if (distinct.length > 0) {
+				return distinct
+					.map((st) => `${st}: ${describeLocalModelCompat(st, provider.compat)}`)
+					.join("; ");
+			}
+		}
+		return describeLocalModelCompat(provider.serverType, provider.compat);
+	}
+
+	function diagnosticsLines(telemetryByProvider?: Record<string, DoctorCacheTelemetry>): string[] {
+		const providers = app.listSources();
+		const adapterNotesByProvider: Record<string, string> = {};
+		for (const provider of providers) {
+			adapterNotesByProvider[provider.name] = adapterNoteForProvider(provider);
+		}
+		return buildDiagnosticsLines(providers, describeFamilyRegistry(familyRegistry), {
+			adapterNotesByProvider,
+			telemetryByProvider,
+		});
+	}
+
+	async function collectDoctorDiagnostics(ctx: ExtensionCommandContext): Promise<string[] | null> {
+		const providers = app.listSources();
+		if (providers.length === 0) return diagnosticsLines();
+		const fetchAll = async (signal?: AbortSignal): Promise<Record<string, DoctorCacheTelemetry>> => {
+			const entries = await Promise.all(
+				providers.map(async (provider): Promise<[string, DoctorCacheTelemetry | undefined]> => [
+					provider.name,
+					await fetchDoctorCacheTelemetry(provider, { timeoutMs: 2_000, signal }),
+				]),
+			);
+			const map: Record<string, DoctorCacheTelemetry> = {};
+			for (const [name, telemetry] of entries) {
+				if (telemetry) map[name] = telemetry;
+			}
+			return map;
+		};
+		if (ctx.mode === "tui") {
+			const telemetry = await runLoader(ctx, "Collecting source diagnostics...", (signal) => fetchAll(signal));
+			if (telemetry === null) return null;
+			return diagnosticsLines(telemetry);
+		}
+		return diagnosticsLines(await fetchAll());
 	}
 
 	/**
@@ -1375,7 +1427,8 @@ export default async function (pi: ExtensionAPI) {
 				continue;
 			}
 			if (action === "doctor") {
-				await showReport(ctx, "Model Discovery diagnostics", diagnosticsLines().join("\n"));
+				const lines = await collectDoctorDiagnostics(ctx);
+				if (lines) await showReport(ctx, "Model Discovery diagnostics", lines.join("\n"));
 				continue;
 			}
 			if (action === "paths") {
@@ -2766,7 +2819,8 @@ export default async function (pi: ExtensionAPI) {
 				continue;
 			}
 			if (action === "doctor") {
-				await showReport(ctx, "Model Discovery diagnostics", diagnosticsLines().join("\n"));
+				const lines = await collectDoctorDiagnostics(ctx);
+				if (lines) await showReport(ctx, "Model Discovery diagnostics", lines.join("\n"));
 				continue;
 			}
 			if (action.startsWith("source:")) {
@@ -2829,7 +2883,8 @@ export default async function (pi: ExtensionAPI) {
 					await showReport(ctx, "Model Discovery status", formatDiscoveryStatus(app.listSources()));
 					return;
 				case "doctor": {
-					const lines = diagnosticsLines();
+					const lines = await collectDoctorDiagnostics(ctx);
+					if (!lines) return;
 					lines.push(
 						"",
 						"Actions",

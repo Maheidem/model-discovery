@@ -145,9 +145,10 @@ Verified live on `2026-12-17`:
 - Standard `response_format: { type: "json_schema", ... }` returns valid JSON (HTTP 200).
 - `tools` with nested `$defs` / root-relative `$ref` and `maxLength: 2000` (with `tool_choice: "required"`) returned a valid tool call (HTTP 200).
 - `response_format` `json_schema` with nested `$defs` / root-relative `$ref` and `maxLength: 2000` returned HTTP 400 (`grammar: schema: JSON schema conversion failed:`).
-- `"Basalt"` is included in `LOCAL_ENGINES` for local tool-schema repair so nested `$defs`/`$ref` schemas are normalized before reaching the server.
+- `"Basalt"` is included in `LOCAL_ENGINES` for local schema repair so nested `$defs`/`$ref` and `maxLength: 2000` in both `tools` and `response_format.json_schema.schema` are normalized deterministically before reaching the server.
 
-## Support status (`0.15.x`)
+## Support status (`0.17.x`)
 
 - **Direct Basalt standalone (`http://host:8084` or `/upstream/<member>`):** detected as `"Basalt"`, enriched via `GET /props` (single-model) or `GET /props?model=<id>` (`--config` multi-model) plus `/v1/models` `reasoning.supported_efforts`. Supports `--lazy` (`unloaded` / `is_sleeping: true`) and boot `starting`/`503` without corrupting cached metadata.
-- **Mixed `llama-swap` root (`http://host`):** detected as `"llama-swap"`, reads `GET /running` fail-closed, probes only ready members, reads official `meta.llamaswap` cold metadata (`server_type`, `context_length`, `n_ctx`, `architecture`, `reasoning`) for unloaded members without waking them, and tags each model with its engine so Basalt models send `repetition_penalty` + `preserve_reasoning` while `llama.cpp` models on the same source send `repeat_penalty` + `preserve_thinking`.
+- **Mixed `llama-swap` root (`http://host`):** detected as `"llama-swap"`, reads `GET /running` fail-closed, probes only ready members, reads official `meta.llamaswap` cold metadata (`server_type`, `context_length`, `n_ctx`, `architecture`, `reasoning`) for unloaded members without waking them, and tags each model with its engine so Basalt models send `repetition_penalty`, `preserve_reasoning`, and the `x-session-id` header while `llama.cpp` models on the same source send `repeat_penalty`, `preserve_thinking`, and no session-affinity header.
+- **Adapter `compat` and `/discover doctor` telemetry:** Basalt models disable cloud cache fields (`store`, `prompt_cache_key`, `prompt_cache_retention`) and enable `x-session-id` session affinity (`sessionAffinityFormat: "openrouter"`). Passive scans record `kv`, `total_slots`, and `basalt.version`; `/discover doctor` probes read-only `GET /v1/status` (only for direct or ready `llama-swap` members) for elastic KV ceiling, concurrency, and `last_timings.cache_n`.

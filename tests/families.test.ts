@@ -315,6 +315,36 @@ test("parseTemplateThinking reads the controls from the template text", () => {
 		efforts: null,
 	});
 	assert.deepEqual(parseTemplateThinking("{%- set effort = reasoning_effort | float %}").efforts, []);
+	// Templates that read preserve_reasoning directly (e.g. llama.cpp / Basalt Jinja templates).
+	assert.deepEqual(
+		parseTemplateThinking(
+			"{%- if enable_thinking %}{%- if preserve_reasoning %}{{ message.reasoning_content }}{%- endif %}{%- endif %}",
+		),
+		{
+			toggle: true,
+			readsPreserve: true,
+			efforts: null,
+		},
+	);
+});
+
+test("resolveThinkingProfile respects preserve_reasoning in raw templates and family sendPreserve", () => {
+	const template = "{%- if enable_thinking %}{%- if preserve_reasoning %}{{ message.reasoning_content }}{%- endif %}{%- endif %}";
+	assert.deepEqual(resolveThinkingProfile({ chatTemplate: template }, undefined), {
+		toggle: true,
+		efforts: [],
+		preserveThinking: true,
+		defaultOn: true,
+		source: "template",
+	});
+	// Gemma 4 family disables sendPreserve even when the template reads preserve_reasoning.
+	assert.deepEqual(resolveThinkingProfile({ chatTemplate: template }, family("gemma4")), {
+		toggle: true,
+		efforts: [],
+		preserveThinking: false,
+		defaultOn: false,
+		source: "template",
+	});
 });
 
 test("the server report makes the profile of each live model", () => {

@@ -34,6 +34,7 @@ function harness() {
 	const commands = new Map<string, CommandRegistration>();
 	const tools: ToolRegistration[] = [];
 	const events: Array<string> = [];
+	const eventHandlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
 	const providers: Array<string> = [];
 	const unregistered: string[] = [];
 	/** The last model list that the extension gave to pi for each provider. */
@@ -41,7 +42,14 @@ function harness() {
 	const api = {
 		registerCommand: (name: string, command: CommandRegistration) => commands.set(name, command),
 		registerTool: (tool: ToolRegistration) => tools.push(tool),
-		on: (event: string) => { events.push(event); },
+		on: (event: string, handler?: (event: unknown, ctx: unknown) => unknown) => {
+			events.push(event);
+			if (handler) {
+				const list = eventHandlers.get(event) ?? [];
+				list.push(handler);
+				eventHandlers.set(event, list);
+			}
+		},
 		registerProvider: (name: string, config?: { models?: Array<Record<string, unknown>> }) => {
 			providers.push(name);
 			registered.set(name, config?.models ?? []);
@@ -49,7 +57,7 @@ function harness() {
 		unregisterProvider: (name: string) => { unregistered.push(name); },
 		setModel: async () => {},
 	} as unknown as ExtensionAPI;
-	return { api, commands, tools, events, providers, unregistered, registered };
+	return { api, commands, tools, events, eventHandlers, providers, unregistered, registered };
 }
 
 function context(
@@ -1278,4 +1286,403 @@ test("TUI: preset editor edits fields on Ollama models with ':' in id and keeps 
 		await swap.close();
 		saveProviders([]);
 	}
+});
+
+// ---------------------------------------------------------------------------
+// Tier 1 & Tier 2 integration: per-engine compat, doctor telemetry, schema repair
+// ---------------------------------------------------------------------------
+
+test("registerProvider attaches engine-specific localModelCompat per model across all engines and mixed llama-swap", { concurrency: false }, async () => {
+	const engineCases: Array<{
+		name: string;
+		serverType: string;
+		model: Record<string, unknown>;
+		expected: Record<string, unknown>;
+	}> = [
+		{
+			name: "omlx-src",
+			serverType: "oMLX",
+			model: { id: "Qwen3.8-27B", owned_by: "omlx", context_window: 262144, max_tokens: 32768 },
+			expected: {
+				supportsStore: false,
+				supportsLongCacheRetention: false,
+				promptCacheKeyMode: "disabled",
+				sendSessionAffinityHeaders: false,
+				supportsMidConvoSystemMessages: true,
+				supportsMidConvoToolAdditions: false,
+			},
+		},
+		{
+			name: "basalt-src",
+			serverType: "Basalt",
+			model: { id: "qwen4-35b", owned_by: "basalt", context_length: 1_000_000 },
+			expected: {
+				supportsStore: false,
+				supportsLongCacheRetention: false,
+				promptCacheKeyMode: "disabled",
+				sendSessionAffinityHeaders: true,
+				sessionAffinityFormat: "openrouter",
+				supportsMidConvoSystemMessages: false,
+				supportsMidConvoToolAdditions: false,
+			},
+		},
+		{
+			name: "llama-src",
+			serverType: "llama.cpp",
+			model: { id: "qwen3.8-27b", owned_by: "llamacpp", context_length: 131072 },
+			expected: {
+				supportsStore: false,
+				supportsLongCacheRetention: false,
+				promptCacheKeyMode: "disabled",
+				sendSessionAffinityHeaders: false,
+				supportsMidConvoSystemMessages: false,
+				supportsMidConvoToolAdditions: false,
+			},
+		},
+		{
+			name: "ollama-src",
+			serverType: "Ollama",
+			model: { id: "qwen3.8:27b", owned_by: "library" },
+			expected: {
+				supportsStore: false,
+				supportsLongCacheRetention: false,
+				promptCacheKeyMode: "disabled",
+				sendSessionAffinityHeaders: false,
+				supportsMidConvoSystemMessages: false,
+				supportsMidConvoToolAdditions: false,
+			},
+		},
+		{
+			name: "lms-src",
+			serverType: "LM Studio",
+			model: { id: "qwen3.8-27b", owned_by: "organization_owner" },
+			expected: {
+				supportsStore: false,
+				supportsLongCacheRetention: false,
+				promptCacheKeyMode: "disabled",
+				sendSessionAffinityHeaders: false,
+				supportsMidConvoSystemMessages: false,
+				supportsMidConvoToolAdditions: false,
+			},
+		},
+	];
+
+	for (const tc of engineCases) {
+		await withSource(
+			offlineSource({
+				name: tc.name,
+				serverType: tc.serverType,
+				cachedModels: [tc.model],
+				profileSchemaVersion: 3,
+			}),
+			async (h) => {
+				const reg = h.registered.get(tc.name)?.find((m) => m.id === tc.model.id);
+				assert.ok(reg, `expected registered model for ${tc.serverType}`);
+				const compat = reg.compat as Record<string, unknown>;
+				for (const [key, value] of Object.entries(tc.expected)) {
+					assert.equal(compat[key], value, `${tc.serverType} compat.${key}`);
+				}
+				assert.equal(compat.thinkingFormat, "chat-template", `${tc.serverType} extension thinking compat preserved`);
+				assert.equal(compat.supportsReasoningEffort, false);
+			},
+		);
+	}
+
+	// Mixed llama-swap: Basalt and llama.cpp side by side, plus fixed & adaptive aliases inheriting exact per-model compat.
+	const basaltModel = {
+		id: "qwen4-35b",
+		owned_by: "llama-swap",
+		__md: {
+			serverType: "Basalt",
+			contextWindow: 1_000_000,
+			vision: true,
+			hasThinkingReport: true,
+			thinkingDefault: true,
+			preserveThinkingDefault: true,
+			reasoningEfforts: ["low", "high", "max"],
+		},
+	};
+	const llamaModel = {
+		id: "qwen3.8-27b",
+		owned_by: "llama-swap",
+		__md: {
+			serverType: "llama.cpp",
+			contextWindow: 131072,
+		},
+	};
+	const tunedProfile = {
+		slug: "tuned",
+		chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "low" },
+		sampling: { temperature: 0.6 },
+		exposeAsModel: true,
+	};
+	const routing = {
+		enabled: true,
+		aliasSlug: "adaptive",
+		levels: { off: "tuned", minimal: "tuned", low: "tuned", medium: "tuned", high: "tuned", xhigh: "tuned", max: "tuned" },
+	};
+	await withSource(
+		offlineSource({
+			name: "desktop-swap",
+			serverType: "llama-swap",
+			cachedModels: [basaltModel, llamaModel],
+			modelProfiles: { "qwen4-35b": [tunedProfile], "qwen3.8-27b": [tunedProfile] },
+			modelProfileRouting: { "qwen4-35b": routing, "qwen3.8-27b": routing },
+			modelProfileFamily: { "qwen4-35b": "qwen4", "qwen3.8-27b": "qwen3.8" },
+			profileSchemaVersion: 3,
+		}),
+		async (h) => {
+			const models = h.registered.get("desktop-swap") ?? [];
+			const byId = (id: string) => models.find((m) => m.id === id)?.compat as Record<string, unknown> | undefined;
+
+			for (const id of ["qwen4-35b", "qwen4-35b@tuned", "qwen4-35b@adaptive"]) {
+				const compat = byId(id);
+				assert.ok(compat, `missing ${id}`);
+				assert.equal(compat.sendSessionAffinityHeaders, true, `${id} enables session affinity`);
+				assert.equal(compat.sessionAffinityFormat, "openrouter", `${id} uses openrouter x-session-id`);
+				assert.equal(compat.supportsStore, false, `${id} disables store`);
+				assert.equal(compat.promptCacheKeyMode, "disabled", `${id} disables cloud prompt_cache_key`);
+				assert.equal(compat.supportsLongCacheRetention, false, `${id} disables long cache retention`);
+			}
+
+			for (const id of ["qwen3.8-27b", "qwen3.8-27b@tuned", "qwen3.8-27b@adaptive"]) {
+				const compat = byId(id);
+				assert.ok(compat, `missing ${id}`);
+				assert.equal(compat.sendSessionAffinityHeaders, false, `${id} does NOT send session affinity`);
+				assert.equal(compat.sessionAffinityFormat, undefined, `${id} has no sessionAffinityFormat`);
+				assert.equal(compat.supportsStore, false, `${id} disables store`);
+				assert.equal(compat.promptCacheKeyMode, "disabled", `${id} disables cloud prompt_cache_key`);
+			}
+		},
+	);
+
+	// Explicit user provider.compat overrides engine defaults.
+	await withSource(
+		offlineSource({
+			name: "basalt-override",
+			serverType: "Basalt",
+			cachedModels: [{ id: "qwen4-35b", owned_by: "basalt", context_length: 1_000_000 }],
+			compat: { sendSessionAffinityHeaders: false, supportsStore: true },
+			profileSchemaVersion: 3,
+		}),
+		async (h) => {
+			const compat = h.registered.get("basalt-override")?.find((m) => m.id === "qwen4-35b")?.compat as Record<string, unknown>;
+			assert.equal(compat.sendSessionAffinityHeaders, false);
+			assert.equal(compat.supportsStore, true);
+		},
+	);
+});
+
+test("doctor invokes fetchDoctorCacheTelemetry on oMLX (/api/status with Bearer auth, never /admin/api/stats) and shows adapter + cache lines", { concurrency: false }, async () => {
+	const secret = "omlx-doctor-secret-99x";
+	const requests: Array<{ path: string; auth: string | undefined }> = [];
+	const server = createServer((req, res) => {
+		const path = req.url ?? "";
+		requests.push({ path, auth: req.headers.authorization });
+		if (req.headers.authorization !== `Bearer ${secret}`) {
+			res.writeHead(401, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: `invalid key ${secret}` }));
+			return;
+		}
+		const json = (body: unknown) => {
+			res.writeHead(200, { "content-type": "application/json", "x-powered-by": "oMLX" });
+			res.end(JSON.stringify(body));
+		};
+		if (path === "/v1/models") {
+			return json({ data: [{ id: QWEN, owned_by: "omlx", context_window: 262144, max_tokens: 32768 }] });
+		}
+		if (path === "/v1/models/status") {
+			return json({
+				models: [
+					{
+						id: QWEN,
+						model_type: "vlm",
+						loaded: true,
+						external_engine: "splash",
+						pinned: true,
+						thinking_default: true,
+						preserve_thinking_default: true,
+						reasoning_efforts: ["low", "medium", "xhigh"],
+					},
+				],
+			});
+		}
+		if (path === "/api/status") {
+			return json({
+				cache_efficiency: 87.5,
+				total_cached_tokens: 14_000,
+				total_prompt_tokens: 16_000,
+				avg_prefill_tps: 420.4,
+			});
+		}
+		res.writeHead(404);
+		res.end();
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const addr = server.address();
+	assert.ok(addr && typeof addr !== "string");
+	const baseUrl = `http://127.0.0.1:${addr.port}`;
+	try {
+		const { h, run } = await startWith({
+			name: "mac-omlx",
+			baseUrl,
+			apiKey: secret,
+			serverType: "oMLX",
+			profileSchemaVersion: 3,
+		});
+		requests.length = 0;
+
+		const report = await run("doctor");
+		assert.ok(
+			requests.some((r) => r.path === "/api/status" && r.auth === `Bearer ${secret}`),
+			`expected GET /api/status with Bearer auth, got: ${JSON.stringify(requests)}`,
+		);
+		assert.ok(
+			requests.every((r) => !r.path.includes("/admin/")),
+			`must NEVER call /admin/* endpoints, got: ${JSON.stringify(requests)}`,
+		);
+		assert.match(report, /adapter: mid-convo system preserved · cloud cache keys off/);
+		assert.match(report, /live cache: cache efficiency 87\.5% · 14\.0K\/16\.0K cached tok · avg prefill 420 t\/s/);
+		assert.match(report, /Splash disk cache \(ignores X-oMLX-Cache\) · pinned/);
+		assert.doesNotMatch(report, new RegExp(secret));
+
+		// Also verify TUI /discover doctor runs the loader and displays telemetry in the report panel.
+		requests.length = 0;
+		const tuiNotifications: string[] = [];
+		let reportScreen = "";
+		const ctx = scriptedTui([
+			(press) => {
+				reportScreen = press("j");
+				press("q");
+			},
+		], tuiNotifications);
+		await h.commands.get("discover")?.handler("doctor", ctx);
+		assert.equal(ctx.stepsLeft(), 0);
+		assert.ok(requests.some((r) => r.path === "/api/status" && r.auth === `Bearer ${secret}`));
+		assert.match(reportScreen, /Model Discovery diagnostics/);
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		saveProviders([]);
+	}
+});
+
+test("doctor on mixed llama-swap summarizes per-engine adapter notes and respects L019 fail-closed telemetry", { concurrency: false }, async () => {
+	const requests: string[] = [];
+	const server = createServer((req, res) => {
+		const path = req.url ?? "";
+		requests.push(path);
+		const json = (body: unknown) => {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify(body));
+		};
+		if (path === "/running") {
+			return json({ running: [{ model: "basalt-qwen4", state: "ready" }] });
+		}
+		if (path === "/upstream/basalt-qwen4/v1/status") {
+			return json({
+				context: { elastic_kv_ceiling: 1_000_000 },
+				concurrency: { serving: 1, preemptions: 0 },
+				last_timings: { cache_n: 12345 },
+			});
+		}
+		res.writeHead(500);
+		res.end("must not wake idle member");
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const addr = server.address();
+	assert.ok(addr && typeof addr !== "string");
+	const baseUrl = `http://127.0.0.1:${addr.port}`;
+	try {
+		const provider: DiscoveredProvider = {
+			name: "desktop-swap",
+			baseUrl,
+			serverType: "llama-swap",
+			lastScanned: 1,
+			profileSchemaVersion: 3,
+			cachedModels: [
+				{
+					id: "qwen4-35b",
+					owned_by: "llama-swap",
+					meta: { llamaswap: { member: "basalt-qwen4" } },
+					__md: { serverType: "Basalt", contextWindow: 1_000_000, cache: { kvFormat: "int8", totalSlots: 2, engineVersion: "0.9.0" } },
+				},
+				{
+					id: "qwen3.8-27b",
+					owned_by: "llama-swap",
+					meta: { llamaswap: { member: "llama-qwen38" } },
+					__md: { serverType: "llama.cpp", contextWindow: 131072, cache: { endpointSlots: true, totalSlots: 2 } },
+				},
+			],
+		};
+		// Start with offline-like failure on /v1/models so cachedModels stays intact, then test doctor.
+		const { run } = await startWith(provider);
+		requests.length = 0;
+
+		const report = await run("doctor");
+		assert.match(
+			report,
+			/adapter: Basalt: x-session-id affinity · cloud cache keys off; llama\.cpp: cloud cache keys off/,
+		);
+		assert.match(report, /live cache \(basalt-qwen4\): elastic KV ceiling 1,000,000 · serving 1 · preemptions 0 · last cache_n 12,345/);
+		assert.deepEqual(requests, ["/running", "/upstream/basalt-qwen4/v1/status"]);
+		assert.ok(requests.every((p) => !p.includes("llama-qwen38")), "idle llama-swap member must never be probed");
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		saveProviders([]);
+	}
+});
+
+test("before_provider_request repairs response_format.json_schema.schema on local providers and ignores cloud providers", { concurrency: false }, async () => {
+	await withSource(offlineSource({ name: "local-basalt", serverType: "Basalt", profileSchemaVersion: 3 }), async (h) => {
+		const handlers = h.eventHandlers.get("before_provider_request") ?? [];
+		assert.equal(handlers.length, 1);
+		const hook = handlers[0]!;
+
+		const dirtyPayload = {
+			model: QWEN,
+			messages: [{ role: "user", content: "hi" }],
+			response_format: {
+				type: "json_schema",
+				json_schema: {
+					name: "result",
+					strict: true,
+					schema: {
+						type: "object",
+						properties: {
+							items: {
+								type: "array",
+								items: {
+									$ref: "#/$defs/Entry",
+									$defs: {
+										Entry: { type: "string", maxLength: 2000 },
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		};
+
+		// Cloud provider: untouched (returns undefined, never mutates).
+		const cloudResult = hook({ payload: dirtyPayload }, { model: { provider: "anthropic", id: "claude-4" } });
+		assert.equal(cloudResult, undefined);
+
+		// Local provider: repairs response_format.json_schema.schema cleanly.
+		const localResult = hook({ payload: dirtyPayload }, { model: { provider: "local-basalt", id: QWEN } }) as
+			| { response_format?: { json_schema?: { schema?: Record<string, unknown> } } }
+			| undefined;
+		assert.ok(localResult, "expected repaired payload for local provider");
+		const repairedSchema = localResult.response_format?.json_schema?.schema as {
+			properties?: { items?: { items?: Record<string, unknown> } };
+		};
+		assert.equal(repairedSchema?.properties?.items?.items?.$ref, undefined);
+		assert.equal(repairedSchema?.properties?.items?.items?.$defs, undefined);
+		assert.equal(repairedSchema?.properties?.items?.items?.type, "string");
+		assert.equal(repairedSchema?.properties?.items?.items?.maxLength, 2001);
+
+		// Clean payload on local provider: preserves identity (returns undefined).
+		const cleanPayload = { model: QWEN, messages: [{ role: "user", content: "hi" }] };
+		assert.equal(hook({ payload: cleanPayload }, { model: { provider: "local-basalt", id: QWEN } }), undefined);
+	});
 });

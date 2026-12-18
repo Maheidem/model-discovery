@@ -53,6 +53,8 @@
 export interface ToolSchemaRepairReport {
 	/** Names of tools whose parameters schema was rewritten. */
 	repairedTools: string[];
+	/** True when `response_format.json_schema.schema` was rewritten. */
+	repairedResponseFormat?: boolean;
 	/** `$ref` targets that could not be resolved; loosened to accept anything. */
 	droppedRefs: string[];
 	/** `$ref` targets forming a cycle; loosened to accept anything. */
@@ -65,6 +67,7 @@ export interface ToolSchemaRepairReport {
 
 const EMPTY_REPORT: ToolSchemaRepairReport = {
 	repairedTools: [],
+	repairedResponseFormat: false,
 	droppedRefs: [],
 	cyclicRefs: [],
 	adjustedGrammarLimits: 0,
@@ -397,42 +400,71 @@ export function repairToolSchema(parameters: unknown): SingleSchemaRepair {
 	};
 }
 
-/** Repair every tool schema in an outgoing chat/completions payload (identity if clean). */
+/**
+ * Repair every tool schema and `response_format.json_schema.schema` in an
+ * outgoing chat/completions payload (preserves original identity when clean).
+ */
 export function repairRequestToolSchemas(payload: unknown): { payload: unknown; report: ToolSchemaRepairReport } {
 	if (!isRecord(payload)) return { payload, report: EMPTY_REPORT };
-	const tools = payload.tools;
-	if (!Array.isArray(tools) || tools.length === 0) return { payload, report: EMPTY_REPORT };
+	const tools = Array.isArray(payload.tools) && payload.tools.length > 0 ? payload.tools : undefined;
+	const responseFormat = isRecord(payload.response_format) ? payload.response_format : undefined;
+	const jsonSchema =
+		responseFormat?.type === "json_schema" && isRecord(responseFormat.json_schema)
+			? responseFormat.json_schema
+			: undefined;
+	const responseSchema = jsonSchema && isRecord(jsonSchema.schema) ? jsonSchema.schema : undefined;
+	if (!tools && !responseSchema) return { payload, report: EMPTY_REPORT };
 
 	const repairedTools: string[] = [];
 	const droppedRefs: string[] = [];
 	const cyclicRefs: string[] = [];
 	let adjustedGrammarLimits = 0;
 	let nextTools: unknown[] | undefined;
+	let nextResponseFormat: Rec | undefined;
 
-	tools.forEach((tool, index) => {
-		if (!isRecord(tool)) return;
-		const fn = isRecord(tool.function) ? tool.function : undefined;
-		const holder: Rec | undefined = fn ?? tool;
-		const parameters = holder?.parameters;
-		if (!isRecord(parameters)) return;
-		const result = repairToolSchema(parameters);
-		if (!result.repaired) return;
+	if (tools) {
+		tools.forEach((tool, index) => {
+			if (!isRecord(tool)) return;
+			const fn = isRecord(tool.function) ? tool.function : undefined;
+			const holder: Rec | undefined = fn ?? tool;
+			const parameters = holder?.parameters;
+			if (!isRecord(parameters)) return;
+			const result = repairToolSchema(parameters);
+			if (!result.repaired) return;
 
-		repairedTools.push(String(fn?.name ?? tool.name ?? `tool[${index}]`));
-		droppedRefs.push(...result.dropped);
-		cyclicRefs.push(...result.cyclic);
-		adjustedGrammarLimits += result.adjustedGrammarLimits;
-		if (!nextTools) nextTools = [...tools];
-		nextTools[index] = fn
-			? { ...tool, function: { ...fn, parameters: result.schema } }
-			: { ...tool, parameters: result.schema };
-	});
+			repairedTools.push(String(fn?.name ?? tool.name ?? `tool[${index}]`));
+			droppedRefs.push(...result.dropped);
+			cyclicRefs.push(...result.cyclic);
+			adjustedGrammarLimits += result.adjustedGrammarLimits;
+			if (!nextTools) nextTools = [...tools];
+			nextTools[index] = fn
+				? { ...tool, function: { ...fn, parameters: result.schema } }
+				: { ...tool, parameters: result.schema };
+		});
+	}
 
-	if (!nextTools) return { payload, report: EMPTY_REPORT };
+	if (responseSchema && responseFormat && jsonSchema) {
+		const result = repairToolSchema(responseSchema);
+		if (result.repaired) {
+			droppedRefs.push(...result.dropped);
+			cyclicRefs.push(...result.cyclic);
+			adjustedGrammarLimits += result.adjustedGrammarLimits;
+			nextResponseFormat = {
+				...responseFormat,
+				json_schema: { ...jsonSchema, schema: result.schema },
+			};
+		}
+	}
+
+	if (!nextTools && !nextResponseFormat) return { payload, report: EMPTY_REPORT };
+	const nextPayload: Rec = { ...payload };
+	if (nextTools) nextPayload.tools = nextTools;
+	if (nextResponseFormat) nextPayload.response_format = nextResponseFormat;
 	return {
-		payload: { ...payload, tools: nextTools },
+		payload: nextPayload,
 		report: {
 			repairedTools,
+			repairedResponseFormat: Boolean(nextResponseFormat),
 			droppedRefs: [...new Set(droppedRefs)],
 			cyclicRefs: [...new Set(cyclicRefs)],
 			adjustedGrammarLimits,
@@ -444,9 +476,15 @@ export function repairRequestToolSchemas(payload: unknown): { payload: unknown; 
 /** One-line human summary for a log/status notice. */
 export function describeToolSchemaRepair(report: ToolSchemaRepairReport): string {
 	if (!report.changed) return "";
-	const shown = report.repairedTools.slice(0, NOTICE_LIMIT).join(", ");
-	const more = report.repairedTools.length > NOTICE_LIMIT ? ` +${report.repairedTools.length - NOTICE_LIMIT} more` : "";
-	const parts = [`repaired ${report.repairedTools.length} local tool schema(s): ${shown}${more}`];
+	const parts: string[] = [];
+	if (report.repairedTools.length > 0) {
+		const shown = report.repairedTools.slice(0, NOTICE_LIMIT).join(", ");
+		const more = report.repairedTools.length > NOTICE_LIMIT ? ` +${report.repairedTools.length - NOTICE_LIMIT} more` : "";
+		parts.push(`repaired ${report.repairedTools.length} local tool schema(s): ${shown}${more}`);
+	}
+	if (report.repairedResponseFormat) {
+		parts.push("repaired response_format json_schema");
+	}
 	if (report.adjustedGrammarLimits > 0) {
 		parts.push(`worked around nested maxLength=2000 grammar bug in ${report.adjustedGrammarLimits} location(s)`);
 	}

@@ -496,3 +496,150 @@ test("describeToolSchemaRepair summarises and stays quiet when clean", () => {
 	assert.match(text, /worked around nested maxLength=2000 grammar bug in 1 location\(s\)/);
 	assert.match(text, /loosened unresolvable refs: #\/nope/);
 });
+
+// ---------------------------------------------------------------------------
+// Tests — response_format.json_schema.schema repair
+// ---------------------------------------------------------------------------
+
+test("response_format.json_schema.schema nested $defs/$ref is repaired even without tools", () => {
+	const payload = {
+		model: "qwen4-35b",
+		messages: [{ role: "user", content: "hi" }],
+		response_format: {
+			type: "json_schema",
+			json_schema: {
+				name: "guideline_output",
+				strict: true,
+				schema: BROKEN_PARAMETERS,
+			},
+		},
+	};
+	const { payload: out, report } = repairRequestToolSchemas(payload);
+	assert.equal(report.changed, true);
+	assert.equal(report.repairedResponseFormat, true);
+	assert.deepEqual(report.repairedTools, []);
+	assert.deepEqual(report.droppedRefs, []);
+	assert.deepEqual(report.cyclicRefs, []);
+	assert.equal(report.adjustedGrammarLimits, 0);
+
+	const rf = (out as {
+		response_format: {
+			type: string;
+			json_schema: {
+				name: string;
+				strict: boolean;
+				schema: { properties: { patch: { properties: Record<string, unknown> } } };
+			};
+		};
+	}).response_format;
+	assert.equal(rf.type, "json_schema");
+	assert.equal(rf.json_schema.name, "guideline_output");
+	assert.equal(rf.json_schema.strict, true);
+	assertRefFree(rf.json_schema.schema);
+	assert.deepEqual(rf.json_schema.schema.properties.patch.properties.metrics, {
+		type: "array",
+		items: GUIDELINE_METRIC_INPUT,
+	});
+	assert.equal(describeToolSchemaRepair(report), "repaired response_format json_schema");
+});
+
+test("response_format.json_schema.schema nested-array maxLength=2000 is repaired to 2001", () => {
+	const payload = {
+		model: "qwen4-35b",
+		messages: [{ role: "user", content: "hi" }],
+		response_format: {
+			type: "json_schema",
+			json_schema: {
+				name: "move_result",
+				schema: BROKEN_GRAMMAR_PARAMETERS,
+			},
+		},
+	};
+	const { payload: out, report } = repairRequestToolSchemas(payload);
+	assert.equal(report.changed, true);
+	assert.equal(report.repairedResponseFormat, true);
+	assert.equal(report.adjustedGrammarLimits, 1);
+
+	const files = (out as {
+		response_format: {
+			json_schema: {
+				schema: {
+					properties: { files: { items: { properties: { note: { anyOf: Array<{ maxLength?: number }> } } } } };
+				};
+			};
+		};
+	}).response_format.json_schema.schema.properties.files;
+	assert.equal(files.items.properties.note.anyOf[0].maxLength, LLAMA_CPP_SAFE_NESTED_MAX_LENGTH);
+	assert.match(describeToolSchemaRepair(report), /repaired response_format json_schema/);
+	assert.match(describeToolSchemaRepair(report), /nested maxLength=2000 grammar bug in 1 location\(s\)/);
+});
+
+test("clean and non-json_schema response_format payloads keep exact object identity", () => {
+	const cleanSchema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] };
+	const payloads = [
+		{
+			model: "qwen4-35b",
+			messages: [],
+			response_format: { type: "json_schema", json_schema: { name: "clean", schema: cleanSchema } },
+		},
+		{ model: "qwen4-35b", messages: [], response_format: { type: "json_object" } },
+		{ model: "qwen4-35b", messages: [], response_format: { type: "text" } },
+		{ model: "qwen4-35b", messages: [], response_format: { type: "json_schema", json_schema: null } },
+		{ model: "qwen4-35b", messages: [], response_format: { type: "json_schema", json_schema: { name: "bad", schema: "not-obj" } } },
+	];
+	for (const payload of payloads) {
+		const { payload: out, report } = repairRequestToolSchemas(payload);
+		assert.equal(out, payload, "clean or non-json_schema response_format must preserve payload identity");
+		assert.equal(report.changed, false);
+		assert.equal(report.repairedResponseFormat, false);
+	}
+});
+
+test("payload with both tools and response_format repairs selectively and preserves clean references", () => {
+	const cleanTool = functionTool("clean_tool", { type: "object", properties: { a: { type: "string" } } });
+	const cleanRf = { type: "json_schema", json_schema: { name: "ok", schema: { type: "object", properties: { x: { type: "number" } } } } };
+	const brokenRf = { type: "json_schema", json_schema: { name: "broken", schema: BROKEN_PARAMETERS } };
+
+	// Both broken: both repaired.
+	const bothPayload = { ...chatPayload([functionTool("guideline_tool", BROKEN_PARAMETERS)]), response_format: brokenRf };
+	const bothOut = repairRequestToolSchemas(bothPayload);
+	assert.equal(bothOut.report.changed, true);
+	assert.deepEqual(bothOut.report.repairedTools, ["guideline_tool"]);
+	assert.equal(bothOut.report.repairedResponseFormat, true);
+	assert.match(describeToolSchemaRepair(bothOut.report), /repaired 1 local tool schema\(s\): guideline_tool; repaired response_format json_schema/);
+
+	// Clean tools + broken response_format: tools array keeps exact identity.
+	const cleanTools = [cleanTool];
+	const rfOnlyPayload = { ...chatPayload(cleanTools), response_format: brokenRf };
+	const rfOnlyOut = repairRequestToolSchemas(rfOnlyPayload);
+	assert.equal(rfOnlyOut.report.changed, true);
+	assert.equal(rfOnlyOut.report.repairedResponseFormat, true);
+	assert.deepEqual(rfOnlyOut.report.repairedTools, []);
+	assert.equal((rfOnlyOut.payload as { tools: unknown[] }).tools, cleanTools);
+
+	// Broken tools + clean response_format: response_format keeps exact identity.
+	const toolsOnlyPayload = { ...chatPayload([functionTool("guideline_tool", BROKEN_PARAMETERS)]), response_format: cleanRf };
+	const toolsOnlyOut = repairRequestToolSchemas(toolsOnlyPayload);
+	assert.equal(toolsOnlyOut.report.changed, true);
+	assert.equal(toolsOnlyOut.report.repairedResponseFormat, false);
+	assert.deepEqual(toolsOnlyOut.report.repairedTools, ["guideline_tool"]);
+	assert.equal((toolsOnlyOut.payload as { response_format: unknown }).response_format, cleanRf);
+});
+
+test("response_format repair is deterministic and idempotent (zero KV cache drift)", () => {
+	const makePayload = () => ({
+		model: "qwen4-35b",
+		messages: [{ role: "user", content: "hi" }],
+		response_format: {
+			type: "json_schema",
+			json_schema: { name: "det", strict: true, schema: structuredClone(BROKEN_PARAMETERS) },
+		},
+	});
+	const first = repairRequestToolSchemas(makePayload());
+	const second = repairRequestToolSchemas(makePayload());
+	assert.equal(JSON.stringify(first.payload), JSON.stringify(second.payload));
+
+	const rerun = repairRequestToolSchemas(first.payload);
+	assert.equal(rerun.report.changed, false);
+	assert.equal(rerun.payload, first.payload);
+});

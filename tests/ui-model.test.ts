@@ -536,3 +536,250 @@ test("every panel strictly fits its 23-row fixed frame, including routing, sourc
 	assert.equal(ollamaRows.find((r) => r.key === "cfg:preset:qwen3.8-27b:latest:p:top_k")?.disabled, true);
 	assert.match(ollamaRows.find((r) => r.key === "cfg:preset:qwen3.8-27b:latest:p:min_p")?.value ?? "", /not sent on Ollama/);
 });
+
+// ---------------------------------------------------------------------------
+// Cache health, live telemetry & adapter diagnostics in /discover doctor
+// ---------------------------------------------------------------------------
+
+test("doctor diagnostics renders adapter policy notes, live telemetry, passive cache health warnings, and token-0 note without leaking secrets", () => {
+	const testProviders: DiscoveredProvider[] = [
+		{
+			name: "mac-m3",
+			baseUrl: "http://192.0.2.152:8123",
+			serverType: "oMLX",
+			apiKey: "super-secret-omlx-key",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "Qwen4-35B-A3B",
+					[ENRICH_KEY]: { cache: { externalEngine: "splash", pinned: true } },
+				},
+				{
+					id: "Qwen3.8-27B",
+					[ENRICH_KEY]: { cache: { externalEngine: null, pinned: false } },
+				},
+			],
+		},
+		{
+			name: "desk-basalt",
+			baseUrl: "http://192.0.2.222:8084",
+			serverType: "Basalt",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "qwen4-35b",
+					[ENRICH_KEY]: {
+						cache: { kvFormat: "int8", totalSlots: 1, engineVersion: "0.8.0" },
+					},
+				},
+			],
+		},
+		{
+			name: "desk-llama",
+			baseUrl: "http://192.0.2.222:8081",
+			serverType: "llama.cpp",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "gemma4-26b",
+					[ENRICH_KEY]: {
+						cache: {
+							routerMode: true,
+							parallel: 1,
+							cacheRam: 0,
+							sleepIdleSeconds: 300,
+						},
+					},
+				},
+			],
+		},
+		{
+			name: "desk-ollama",
+			baseUrl: "http://192.0.2.222/upstream/ollama",
+			serverType: "Ollama",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "llama3.2:8b",
+					[ENRICH_KEY]: {
+						cache: {
+							sizeBytes: 10 * 1024 ** 3,
+							sizeVramBytes: 6 * 1024 ** 3,
+							expiresAt: "2026-12-18T18:00:00Z",
+						},
+					},
+				},
+			],
+		},
+		{
+			name: "desk-lmstudio",
+			baseUrl: "http://192.0.2.222/upstream/lmstudio",
+			serverType: "LM Studio",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "plain-chat",
+					[ENRICH_KEY]: {
+						cache: {
+							kvOffloadToGpu: false,
+							flashAttention: false,
+							parallel: 1,
+							remainingTtlSeconds: 3600,
+							loadedEngine: "llama.cpp",
+						},
+					},
+				},
+			],
+		},
+	];
+
+	const text = buildDiagnosticsLines(testProviders, [], {
+		adapterNotesByProvider: {
+			"mac-m3": "mid-convo system preserved (key=super-secret-omlx-key)",
+			"desk-basalt": "session affinity via x-session-id (openrouter format)",
+		},
+		telemetryByProvider: {
+			"mac-m3": {
+				engine: "oMLX",
+				cacheEfficiency: 96.7,
+				cachedTokens: 118_100_000,
+				promptTokens: 122_100_000,
+				avgPrefillTps: 764.9,
+			},
+			"desk-basalt": {
+				engine: "Basalt",
+				elasticKvCeiling: 1_000_000,
+				serving: 1,
+				preemptions: 2,
+				lastCacheN: 12_400,
+			},
+			"desk-llama": {
+				engine: "llama.cpp",
+				slotCount: 2,
+				busySlots: 0,
+				cachedTokens: 18_432,
+			},
+		},
+	}).join("\n");
+
+	// Secret redaction
+	assert.doesNotMatch(text, /super-secret-omlx-key/);
+	assert.match(text, /adapter: mid-convo system preserved \(key=\[redacted\]\)/);
+	assert.match(text, /adapter: session affinity via x-session-id/);
+
+	// Live telemetry formatting
+	assert.match(text, /live cache: cache efficiency 96\.7% · 118\.1M\/122\.1M cached tok · avg prefill 765 t\/s/);
+	assert.match(text, /live cache: elastic KV ceiling 1,000,000 · serving 1 · preemptions 2 · last cache_n 12,400/);
+	assert.match(text, /live cache: slots 0\/2 busy · cached 18,432 tok/);
+
+	// oMLX Splash vs native MLX
+	assert.match(text, /Qwen4-35B-A3B: cache · Splash disk cache \(ignores X-oMLX-Cache\) · pinned/);
+	assert.match(text, /Qwen3\.8-27B: cache · native MLX cache/);
+
+	// Basalt warnings (totalSlots=1 and < 0.9.0)
+	assert.match(text, /qwen4-35b: cache warning · total_slots=1 \(parallel subagents thrash KV\) · Basalt 0\.8\.0 < 0\.9\.0 \(respell >131K \/ post-tool-call fix in 0\.9\.0\) · KV int8/);
+
+	// llama.cpp warnings (parallel=1, cacheRam=0, sleepIdleSeconds>0, routerMode without cacheDisk)
+	assert.match(text, /gemma4-26b: cache warning · parallel=1 .* · cache-ram=0 .* · sleep-idle-seconds=300 .* · router mode without --cache-disk/);
+
+	// Ollama CPU spill + expiresAt + KV quant tip
+	assert.match(text, /llama3\.2:8b: cache warning · CPU spill \(60% VRAM, 6\.0 GiB\/10\.0 GiB\) · expires 2026-12-18T18:00:00Z · tip: OLLAMA_FLASH_ATTENTION=1 \+ OLLAMA_KV_CACHE_TYPE=q8_0/);
+
+	// LM Studio warnings + remainingTtlSeconds
+	assert.match(text, /plain-chat: cache warning · offload_kv_cache_to_gpu=false .* · flash_attention=false · parallel=1 .* · TTL 60m \(3600s\) · engine llama\.cpp/);
+
+	// Token-0 effort-injecting family general note (emitted once)
+	assert.match(text, /Cache note: switching thinking level mid-session invalidates prefix KV on Qwen 4, Qwen 3\.8, Gemma 4 .* sampling-only changes keep 100% cache hit/);
+	assert.equal((text.match(/Cache note:/g) ?? []).length, 1);
+});
+
+test("doctor diagnostics suppresses false warnings for healthy cache configs and omits token-0 note when no adaptive token-0 model is visible", () => {
+	const healthyProviders: DiscoveredProvider[] = [
+		{
+			name: "basalt-v9",
+			baseUrl: "http://192.0.2.222:8084",
+			serverType: "Basalt",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "plain-chat",
+					[ENRICH_KEY]: {
+						cache: { kvFormat: "int8", totalSlots: 2, engineVersion: "0.10.0" },
+					},
+				},
+			],
+		},
+		{
+			name: "llama-healthy",
+			baseUrl: "http://192.0.2.222:8081",
+			serverType: "llama.cpp",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "llama3-70b",
+					[ENRICH_KEY]: {
+						cache: {
+							routerMode: true,
+							parallel: 3,
+							cacheRam: 32768,
+							cacheDisk: "/nvme/cache",
+							sleepIdleSeconds: -1,
+						},
+					},
+				},
+			],
+		},
+		{
+			name: "ollama-full-vram",
+			baseUrl: "http://192.0.2.222/upstream/ollama",
+			serverType: "Ollama",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "inkling-2-mini:latest",
+					[ENRICH_KEY]: {
+						// Ollama reports no thinking capability -> not adaptive, so no token-0 note!
+						hasThinkingReport: true,
+						thinkingDefault: null,
+						preserveThinkingDefault: null,
+						reasoningEfforts: null,
+						cache: {
+							sizeBytes: 10 * 1024 ** 3,
+							sizeVramBytes: 10 * 1024 ** 3,
+							expiresAt: "2026-12-18T19:00:00Z",
+						},
+					},
+				},
+			],
+		},
+		{
+			name: "lms-healthy",
+			baseUrl: "http://192.0.2.222/upstream/lmstudio",
+			serverType: "LM Studio",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "plain-lms",
+					[ENRICH_KEY]: {
+						cache: {
+							kvOffloadToGpu: true,
+							flashAttention: true,
+							parallel: 4,
+							contextCheckpoints: 32,
+							remainingTtlSeconds: 1800,
+						},
+					},
+				},
+			],
+		},
+	];
+
+	const text = buildDiagnosticsLines(healthyProviders).join("\n");
+	assert.doesNotMatch(text, /cache warning/);
+	assert.doesNotMatch(text, /CPU spill/);
+	assert.doesNotMatch(text, /Cache note:/);
+	assert.match(text, /plain-chat: cache · KV int8 · 2 slots · Basalt 0\.10\.0/);
+	assert.match(text, /llama3-70b: cache · parallel 3 · cache-ram 32768 MiB · cache-disk \/nvme\/cache/);
+	assert.match(text, /inkling-2-mini:latest: cache · expires 2026-12-18T19:00:00Z · tip: OLLAMA_FLASH_ATTENTION=1 \+ OLLAMA_KV_CACHE_TYPE=q8_0/);
+	assert.match(text, /plain-lms: cache · parallel 4 · TTL 30m \(1800s\) · 32 checkpoints/);
+});

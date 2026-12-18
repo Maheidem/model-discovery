@@ -1,6 +1,8 @@
 import type { SelectItem } from "@earendil-works/pi-tui";
-import { contextLimitWarning } from "./model-plan.ts";
-import { extractModelConfig, redactSecret } from "./providers.ts";
+import type { FamilyRegistry } from "./families.ts";
+import { loadBundledFamilies } from "./family-store.ts";
+import { contextLimitWarning, isModelHidden, resolveModel } from "./model-plan.ts";
+import { extractModelConfig, redactSecret, type DoctorCacheTelemetry, type ModelConfig } from "./providers.ts";
 import { STORAGE_PATH, getInvalidModelProfiles, getStorageDiagnostic, type DiscoveredProvider } from "./storage.ts";
 
 /**
@@ -130,10 +132,204 @@ export function formatDiscoveryStatus(
 	return lines.join("\n");
 }
 
+export interface DiagnosticsOptions {
+	telemetryByProvider?: Record<string, DoctorCacheTelemetry>;
+	adapterNotesByProvider?: Record<string, string>;
+}
+
+let cachedBundledRegistry: FamilyRegistry | undefined;
+
+function getBundledRegistry(): FamilyRegistry {
+	if (!cachedBundledRegistry) cachedBundledRegistry = loadBundledFamilies();
+	return cachedBundledRegistry;
+}
+
+function isToken0EffortFamily(familyId: string): boolean {
+	return familyId === "qwen3.8" || familyId === "qwen4" || familyId === "gemma4" || familyId.startsWith("inkling");
+}
+
+function parseSemver(version: string): [number, number, number] | null {
+	const m = version.trim().match(/^v?(\d+)\.(\d+)(?:\.(\d+))?/);
+	if (!m) return null;
+	return [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)];
+}
+
+function isVersionBelow(version: string, target: readonly [number, number, number]): boolean {
+	const parsed = parseSemver(version);
+	if (!parsed) return false;
+	for (let i = 0; i < 3; i++) {
+		if (parsed[i] !== target[i]) return parsed[i] < target[i];
+	}
+	return false;
+}
+
+function formatCompactTokens(tokens: number): string {
+	if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+	if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
+	return tokens.toLocaleString("en-US");
+}
+
+function formatBytesGiB(bytes: number): string {
+	if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+	if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MiB`;
+	return `${bytes.toLocaleString("en-US")} B`;
+}
+
+function formatTtl(seconds: number): string {
+	if (seconds >= 60 && seconds % 60 === 0) return `${seconds / 60}m (${seconds}s)`;
+	return `${seconds}s`;
+}
+
+function formatTelemetryLines(telemetry: DoctorCacheTelemetry): string[] {
+	const entries = telemetry.members?.length ? telemetry.members : [telemetry];
+	const lines: string[] = [];
+	for (const entry of entries) {
+		const prefix = entry.member ? `live cache (${entry.member})` : "live cache";
+		const parts: string[] = [];
+		if (entry.engine === "oMLX") {
+			if (entry.cacheEfficiency !== undefined) parts.push(`cache efficiency ${Number(entry.cacheEfficiency.toFixed(1))}%`);
+			if (entry.cachedTokens !== undefined && entry.promptTokens !== undefined) {
+				parts.push(`${formatCompactTokens(entry.cachedTokens)}/${formatCompactTokens(entry.promptTokens)} cached tok`);
+			} else if (entry.cachedTokens !== undefined) {
+				parts.push(`${formatCompactTokens(entry.cachedTokens)} cached tok`);
+			}
+			if (entry.avgPrefillTps !== undefined) parts.push(`avg prefill ${Math.round(entry.avgPrefillTps)} t/s`);
+		} else if (entry.engine === "Basalt") {
+			if (entry.elasticKvCeiling !== undefined) parts.push(`elastic KV ceiling ${entry.elasticKvCeiling.toLocaleString("en-US")}`);
+			if (entry.serving !== undefined) parts.push(`serving ${entry.serving}`);
+			if (entry.preemptions !== undefined) parts.push(`preemptions ${entry.preemptions}`);
+			if (entry.lastCacheN !== undefined) parts.push(`last cache_n ${entry.lastCacheN.toLocaleString("en-US")}`);
+		} else if (entry.engine === "llama.cpp") {
+			if (entry.slotCount !== undefined) parts.push(`slots ${entry.busySlots ?? 0}/${entry.slotCount} busy`);
+			if (entry.cachedTokens !== undefined) parts.push(`cached ${entry.cachedTokens.toLocaleString("en-US")} tok`);
+		}
+		if (parts.length > 0) lines.push(`${prefix}: ${parts.join(" · ")}`);
+	}
+	return lines;
+}
+
+function formatModelCacheLine(serverType: string, config: ModelConfig): string | null {
+	const cache = config.cache;
+	if (!cache) return null;
+
+	if (serverType === "oMLX") {
+		const parts: string[] = [];
+		if (typeof cache.externalEngine === "string" && cache.externalEngine) {
+			parts.push(
+				cache.externalEngine.toLowerCase() === "splash"
+					? "Splash disk cache (ignores X-oMLX-Cache)"
+					: `external engine ${cache.externalEngine}`,
+			);
+		} else if (cache.externalEngine === null) {
+			parts.push("native MLX cache");
+		}
+		if (cache.pinned === true) parts.push("pinned");
+		return parts.length > 0 ? `${config.id}: cache · ${parts.join(" · ")}` : null;
+	}
+
+	if (serverType === "Basalt") {
+		const warnings: string[] = [];
+		const info: string[] = [];
+		if (cache.kvFormat) info.push(`KV ${cache.kvFormat}`);
+		if (cache.totalSlots === 1) {
+			warnings.push("total_slots=1 (parallel subagents thrash KV)");
+		} else if (cache.totalSlots !== undefined) {
+			info.push(`${cache.totalSlots} slots`);
+		}
+		if (cache.engineVersion) {
+			if (isVersionBelow(cache.engineVersion, [0, 9, 0])) {
+				warnings.push(`Basalt ${cache.engineVersion} < 0.9.0 (respell >131K / post-tool-call fix in 0.9.0)`);
+			} else {
+				info.push(`Basalt ${cache.engineVersion}`);
+			}
+		}
+		if (warnings.length > 0) {
+			return `${config.id}: cache warning · ${warnings.join(" · ")}${info.length > 0 ? ` · ${info.join(" · ")}` : ""}`;
+		}
+		return info.length > 0 ? `${config.id}: cache · ${info.join(" · ")}` : null;
+	}
+
+	if (serverType === "llama.cpp") {
+		const warnings: string[] = [];
+		const info: string[] = [];
+		if (cache.totalSlots === 1) {
+			warnings.push("total_slots=1 (parallel subagents thrash KV)");
+		} else if (cache.parallel === 1) {
+			warnings.push("parallel=1 (parallel subagents thrash KV)");
+		} else if (cache.totalSlots !== undefined) {
+			info.push(`${cache.totalSlots} slots`);
+		} else if (cache.parallel !== undefined) {
+			info.push(`parallel ${cache.parallel}`);
+		}
+		if (cache.cacheRam === 0) {
+			warnings.push("cache-ram=0 (host RAM prompt cache disabled)");
+		} else if (cache.cacheRam !== undefined && cache.cacheRam > 0) {
+			info.push(`cache-ram ${cache.cacheRam} MiB`);
+		}
+		if (cache.sleepIdleSeconds !== undefined && cache.sleepIdleSeconds > 0) {
+			warnings.push(`sleep-idle-seconds=${cache.sleepIdleSeconds} (evicts KV + RAM cache on idle)`);
+		}
+		if (cache.routerMode === true && !cache.cacheDisk) {
+			warnings.push("router mode without --cache-disk (model swaps lose prompt cache)");
+		} else if (cache.cacheDisk) {
+			info.push(typeof cache.cacheDisk === "string" ? `cache-disk ${cache.cacheDisk}` : "cache-disk on");
+		}
+		if (cache.isSleeping === true) info.push("sleeping");
+		if (warnings.length > 0) {
+			return `${config.id}: cache warning · ${warnings.join(" · ")}${info.length > 0 ? ` · ${info.join(" · ")}` : ""}`;
+		}
+		return info.length > 0 ? `${config.id}: cache · ${info.join(" · ")}` : null;
+	}
+
+	if (serverType === "Ollama") {
+		const warnings: string[] = [];
+		const info: string[] = [];
+		if (
+			cache.sizeBytes !== undefined &&
+			cache.sizeVramBytes !== undefined &&
+			cache.sizeVramBytes < cache.sizeBytes
+		) {
+			const pct = cache.sizeBytes > 0 ? Math.round((cache.sizeVramBytes / cache.sizeBytes) * 100) : 0;
+			warnings.push(`CPU spill (${pct}% VRAM, ${formatBytesGiB(cache.sizeVramBytes)}/${formatBytesGiB(cache.sizeBytes)})`);
+		}
+		if (cache.expiresAt) info.push(`expires ${cache.expiresAt}`);
+		if (warnings.length > 0 || info.length > 0 || cache.sizeBytes !== undefined || cache.sizeVramBytes !== undefined) {
+			info.push("tip: OLLAMA_FLASH_ATTENTION=1 + OLLAMA_KV_CACHE_TYPE=q8_0");
+			if (warnings.length > 0) {
+				return `${config.id}: cache warning · ${warnings.join(" · ")} · ${info.join(" · ")}`;
+			}
+			return `${config.id}: cache · ${info.join(" · ")}`;
+		}
+		return null;
+	}
+
+	if (serverType === "LM Studio") {
+		const warnings: string[] = [];
+		const info: string[] = [];
+		if (cache.kvOffloadToGpu === false) warnings.push("offload_kv_cache_to_gpu=false (KV cache on CPU)");
+		if (cache.flashAttention === false) warnings.push("flash_attention=false");
+		if (cache.parallel === 1) {
+			warnings.push("parallel=1 (parallel requests contend for slot)");
+		} else if (cache.parallel !== undefined) {
+			info.push(`parallel ${cache.parallel}`);
+		}
+		if (cache.remainingTtlSeconds !== undefined) info.push(`TTL ${formatTtl(cache.remainingTtlSeconds)}`);
+		if (cache.loadedEngine) info.push(`engine ${cache.loadedEngine}`);
+		if (cache.contextCheckpoints !== undefined) info.push(`${cache.contextCheckpoints} checkpoints`);
+		if (warnings.length > 0) {
+			return `${config.id}: cache warning · ${warnings.join(" · ")}${info.length > 0 ? ` · ${info.join(" · ")}` : ""}`;
+		}
+		return info.length > 0 ? `${config.id}: cache · ${info.join(" · ")}` : null;
+	}
+
+	return null;
+}
+
 /** `familyLines` is the text of `describeFamilyRegistry()` for the family data in use. */
 export function buildDiagnosticsLines(
 	providers: readonly DiscoveredProvider[],
 	familyLines: readonly string[] = [],
+	options: DiagnosticsOptions = {},
 ): string[] {
 	const family = familyLines.length ? ["", "Model family data", ...familyLines.map((line) => `  ${line}`)] : [];
 	const summary = summarizeSources(providers);
@@ -148,6 +344,8 @@ export function buildDiagnosticsLines(
 		lines.push("", "No sources configured.", ...family);
 		return lines;
 	}
+	const registry = getBundledRegistry();
+	const token0Families = new Set<string>();
 	lines.push("", "Configured sources");
 	for (const provider of providers) {
 		lines.push(sourceStatusLine(provider));
@@ -160,17 +358,46 @@ export function buildDiagnosticsLines(
 		if (provider.lastScanSkipped === "engine-state-unknown") {
 			lines.push(`  engine state unknown: llama-swap did not answer /running, so no scan was made · \`/discover source rescan ${provider.name}\` starts the engine`);
 		}
+		const adapterNote = options.adapterNotesByProvider?.[provider.name];
+		if (adapterNote) lines.push(`  adapter: ${redactSecret(adapterNote, provider.apiKey)}`);
+		const telemetry = options.telemetryByProvider?.[provider.name];
+		if (telemetry) {
+			for (const telemetryLine of formatTelemetryLines(telemetry)) {
+				lines.push(`  ${redactSecret(telemetryLine, provider.apiKey)}`);
+			}
+		}
 		const serverType = provider.serverType ?? "";
 		for (const raw of provider.cachedModels ?? []) {
 			const config = extractModelConfig(raw);
+			const effectiveServerType = config.serverType ?? serverType;
 			// A value from another model is an estimate. The report shows measured values only.
-			if (config.contextWindowFrom === "other-model") continue;
-			const warning = contextLimitWarning(config.serverType ?? serverType, config);
-			if (warning) lines.push(`  ${config.id}: ${warning}`);
+			if (config.contextWindowFrom !== "other-model") {
+				const warning = contextLimitWarning(effectiveServerType, config);
+				if (warning) lines.push(`  ${config.id}: ${warning}`);
+			}
+			if (!isModelHidden(provider, config)) {
+				const cacheLine = formatModelCacheLine(effectiveServerType, config);
+				if (cacheLine) lines.push(`  ${redactSecret(cacheLine, provider.apiKey)}`);
+				const resolved = resolveModel(provider, config, registry, effectiveServerType);
+				if (
+					!resolved.hidden &&
+					resolved.family &&
+					isToken0EffortFamily(resolved.family.id) &&
+					(resolved.baseThinkingLevelMap !== undefined || provider.modelProfileRouting?.[config.id]?.enabled === true)
+				) {
+					token0Families.add(resolved.family.label);
+				}
+			}
 		}
 		for (const invalid of getInvalidModelProfiles(provider)) {
 			lines.push(`  invalid preset kept in the file, not registered: ${invalid.modelId}@${invalid.slug} (${invalid.error})`);
 		}
+	}
+	if (token0Families.size > 0) {
+		lines.push(
+			"",
+			`Cache note: switching thinking level mid-session invalidates prefix KV on ${[...token0Families].join(", ")} (effort injected at token 0); sampling-only changes keep 100% cache hit.`,
+		);
 	}
 	lines.push(...family);
 	return lines;

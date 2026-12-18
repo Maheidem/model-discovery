@@ -161,15 +161,19 @@ interface FakeServer {
 	baseUrl: string;
 	/** Each chat request body, in the order of arrival. */
 	chats: Body[];
+	/** Each chat request HTTP headers (lowercase keys), in the order of arrival. */
+	chatHeaders: Array<Record<string, string | string[] | undefined>>;
 	/** Each request path, in the order of arrival. */
 	requests: string[];
 	lastChat(): Body;
+	lastChatHeaders(): Record<string, string | string[] | undefined>;
 	close(): Promise<void>;
 }
 
 /** A fake OpenAI-compatible server. It keeps each chat request body and answers "fake-server-ok". */
 async function startFakeServer(options: FakeServerOptions): Promise<FakeServer> {
 	const chats: Body[] = [];
+	const chatHeaders: Array<Record<string, string | string[] | undefined>> = [];
 	const requests: string[] = [];
 	const prefix = options.prefix ?? "";
 	const json = (response: Parameters<RequestListener>[1], value: unknown, headers: Record<string, string> = {}) => {
@@ -200,6 +204,7 @@ async function startFakeServer(options: FakeServerOptions): Promise<FakeServer> 
 			for await (const chunk of request) chunks.push(Buffer.from(chunk));
 			const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Body;
 			chats.push(body);
+			chatHeaders.push({ ...request.headers });
 			response.writeHead(200, { "content-type": "text/event-stream" });
 			const chunk = (delta: Body, finishReason: string | null) =>
 				response.write(
@@ -222,11 +227,17 @@ async function startFakeServer(options: FakeServerOptions): Promise<FakeServer> 
 	return {
 		baseUrl: mock.baseUrl,
 		chats,
+		chatHeaders,
 		requests,
 		lastChat: () => {
 			const body = chats.at(-1);
 			assert.ok(body, "the fake server got no chat request");
 			return body;
+		},
+		lastChatHeaders: () => {
+			const headers = chatHeaders.at(-1);
+			assert.ok(headers, "the fake server got no chat request");
+			return headers;
 		},
 		close: mock.close,
 	};
@@ -235,6 +246,12 @@ async function startFakeServer(options: FakeServerOptions): Promise<FakeServer> 
 /** A request body with no message text. */
 function withoutMessages(body: Body): Body {
 	const { messages: _messages, ...rest } = body;
+	return rest;
+}
+
+/** Strip the historical 0.10.0 `store: false` field that v0.17.0 omits via `supportsStore: false`. */
+function withoutStore(body: Body): Body {
+	const { store: _store, ...rest } = body;
 	return rest;
 }
 
@@ -358,7 +375,8 @@ test("the base model sends the recommended defaults of the family when the serve
 
 		for (const level of LEVELS) {
 			await runInference(fixture.home, "base-switch", model.id, level);
-			assert.deepEqual(withoutMessages(mock.lastChat()), wire010[`${model.id}|${level}`], `0.10.0 request at ${level}`);
+			assert.equal("store" in mock.lastChat(), false, `v0.17.0 omits store at ${level}`);
+			assert.deepEqual(withoutMessages(mock.lastChat()), withoutStore(wire010[`${model.id}|${level}`]), `0.10.0 request at ${level}`);
 		}
 	} finally {
 		await mock.close();
@@ -699,7 +717,8 @@ test("golden: the aliases of the 0.10.0 Qwen 3.8 config send the same requests a
 		for (const alias of [`${model.id}@adaptive`, `${model.id}@thinking-low`]) {
 			for (const level of LEVELS) {
 				await runInference(fixture.home, "golden", alias, level);
-				assert.deepEqual(withoutMessages(mock.lastChat()), wire010[`${alias}|${level}`], `${alias} at ${level}`);
+				assert.equal("store" in mock.lastChat(), false, `v0.17.0 omits store for ${alias} at ${level}`);
+				assert.deepEqual(withoutMessages(mock.lastChat()), withoutStore(wire010[`${alias}|${level}`]), `${alias} at ${level}`);
 			}
 		}
 	} finally {
@@ -1632,6 +1651,222 @@ test("v2 -> v3 startup migration: cleans redundant @adaptive + orphans, updates 
 			reasoning_effort: "high",
 			preserve_thinking: true,
 		});
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("v0.17.0 compat (PI_CACHE_RETENTION=long): omits store/prompt_cache_key/prompt_cache_retention on all local engines and sends x-session-id ONLY to Basalt", { concurrency: false }, async () => {
+	const omlx = await startFakeServer({
+		models: [{ id: "Qwen3.8-27B", owned_by: "omlx", context_window: 262144, max_tokens: 32768 }],
+		headers: { "x-powered-by": "oMLX" },
+	});
+	const basalt = await startFakeServer({
+		models: engineFixture("basalt-v1-models.json").data as Body[],
+		headers: { server: "BaseHTTP/0.6 Python/3.12.13" },
+		props: engineFixture("basalt-props.json"),
+	});
+	const llamacpp = await startFakeServer({
+		models: [{ id: "qwen3.8-27b", owned_by: "llamacpp", context_length: 131072 }],
+		headers: { server: "llama.cpp" },
+	});
+	const lmstudio = await startFakeServer({
+		models: [{ id: "qwen3.8-27b", object: "model", owned_by: "organization_owner" }],
+	});
+	const fixture = makeHome([
+		{ name: "e2e-omlx", baseUrl: omlx.baseUrl, profileSchemaVersion: 3 },
+		{ name: "e2e-basalt", baseUrl: basalt.baseUrl, profileSchemaVersion: 3 },
+		{ name: "e2e-llama", baseUrl: llamacpp.baseUrl, profileSchemaVersion: 3 },
+		{ name: "e2e-lms", baseUrl: lmstudio.baseUrl, profileSchemaVersion: 3 },
+	]);
+	const env = { PI_CACHE_RETENTION: "long" };
+	try {
+		const checks: Array<{ provider: string; modelId: string; server: FakeServer; expectSessionId: boolean }> = [
+			{ provider: "e2e-omlx", modelId: "Qwen3.8-27B", server: omlx, expectSessionId: false },
+			{ provider: "e2e-basalt", modelId: "qwen4-35b", server: basalt, expectSessionId: true },
+			{ provider: "e2e-llama", modelId: "qwen3.8-27b", server: llamacpp, expectSessionId: false },
+			{ provider: "e2e-lms", modelId: "qwen3.8-27b", server: lmstudio, expectSessionId: false },
+		];
+		for (const check of checks) {
+			await runInference(fixture.home, check.provider, check.modelId, "off", env);
+			const body = check.server.lastChat();
+			const headers = check.server.lastChatHeaders();
+			assert.equal("store" in body, false, `${check.provider} must not send store`);
+			assert.equal("prompt_cache_key" in body, false, `${check.provider} must not send prompt_cache_key`);
+			assert.equal("prompt_cache_retention" in body, false, `${check.provider} must not send prompt_cache_retention`);
+			assert.equal(headers["session_id"], undefined, `${check.provider} must not send OpenAI session_id`);
+			assert.equal(headers["x-session-affinity"], undefined, `${check.provider} must not send x-session-affinity`);
+			if (check.expectSessionId) {
+				assert.equal(typeof headers["x-session-id"], "string", `${check.provider} must send x-session-id`);
+				assert.ok((headers["x-session-id"] as string).length > 0, `${check.provider} x-session-id must be non-empty`);
+			} else {
+				assert.equal(headers["x-session-id"], undefined, `${check.provider} must NOT send x-session-id`);
+			}
+		}
+	} finally {
+		await Promise.all([omlx.close(), basalt.close(), llamacpp.close(), lmstudio.close()]);
+		fixture.cleanup();
+	}
+});
+
+test("mixed llama-swap (PI_CACHE_RETENTION=long): sends x-session-id ONLY to Basalt model (and its alias), NOT to llama.cpp model on the same source", { concurrency: false }, async () => {
+	const mock = await startFakeServer({
+		models: engineFixture("llamaswap-v1-models-basalt-loaded.json").data as Body[],
+		routes: {
+			"/running": engineFixture("llamaswap-running-basalt.json"),
+			"/upstream/basalt-qwen4/v1/models": engineFixture("basalt-v1-models.json"),
+			"/upstream/basalt-qwen4/props": engineFixture("basalt-props.json"),
+			"/upstream/llamacpp/v1/models": 500,
+			"/upstream/llamacpp/props": 500,
+		},
+	});
+	const tuned = {
+		slug: "tuned",
+		chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "high" },
+		sampling: { temperature: 0.6 },
+		exposeAsModel: true,
+	};
+	const fixture = makeHome([
+		{
+			name: "mixed-swap",
+			baseUrl: mock.baseUrl,
+			defaultContextWindow: 128000,
+			profileSchemaVersion: 3,
+			modelProfiles: {
+				"qwen4-35b": [tuned],
+				"qwen3.8-27b": [{ slug: "tuned", sampling: { temperature: 0.6 }, exposeAsModel: true }],
+			},
+		},
+	]);
+	const env = { PI_CACHE_RETENTION: "long" };
+	try {
+		// Basalt base model and fixed alias on mixed llama-swap both receive x-session-id and zero cloud cache fields.
+		for (const basaltId of ["qwen4-35b", "qwen4-35b@tuned"]) {
+			await runInference(fixture.home, "mixed-swap", basaltId, "medium", env);
+			const body = mock.lastChat();
+			const headers = mock.lastChatHeaders();
+			assert.equal(body.model, "qwen4-35b");
+			assert.equal("store" in body, false);
+			assert.equal("prompt_cache_key" in body, false);
+			assert.equal("prompt_cache_retention" in body, false);
+			assert.equal(typeof headers["x-session-id"], "string", `${basaltId} must receive x-session-id`);
+			assert.ok((headers["x-session-id"] as string).length > 0);
+		}
+
+		// llama.cpp base model and fixed alias on the SAME source must NOT receive x-session-id.
+		for (const llamaId of ["qwen3.8-27b", "qwen3.8-27b@tuned"]) {
+			await runInference(fixture.home, "mixed-swap", llamaId, "off", env);
+			const body = mock.lastChat();
+			const headers = mock.lastChatHeaders();
+			assert.equal(body.model, "qwen3.8-27b");
+			assert.equal("store" in body, false);
+			assert.equal("prompt_cache_key" in body, false);
+			assert.equal("prompt_cache_retention" in body, false);
+			assert.equal(headers["x-session-id"], undefined, `${llamaId} must NOT receive x-session-id`);
+		}
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("response_format.json_schema.schema with nested $defs/$ref and maxLength=2000 is repaired deterministically through real pi", { concurrency: false }, async () => {
+	const mock = await startFakeServer({
+		models: engineFixture("basalt-v1-models.json").data as Body[],
+		headers: { server: "BaseHTTP/0.6 Python/3.12.13" },
+		props: engineFixture("basalt-props.json"),
+	});
+	const fixture = makeHome([{ name: "local-basalt", baseUrl: mock.baseUrl, profileSchemaVersion: 3 }]);
+	// Helper extension loaded BEFORE model-discovery so its before_provider_request injects a
+	// nested-$defs/$ref + maxLength:2000 response_format.json_schema.schema for model-discovery to repair.
+	const injectorPath = join(fixture.home, "inject-response-format.ts");
+	writeFileSync(
+		injectorPath,
+		`export default function (pi) {
+	pi.on("before_provider_request", (event) => {
+		const payload = event.payload && typeof event.payload === "object" ? { ...event.payload } : event.payload;
+		if (!payload || typeof payload !== "object") return undefined;
+		payload.response_format = {
+			type: "json_schema",
+			json_schema: {
+				name: "structured_reply",
+				strict: true,
+				schema: {
+					type: "object",
+					properties: {
+						tags: {
+							type: "array",
+							items: {
+								$ref: "#/$defs/Tag",
+								$defs: {
+									Tag: { type: "string", maxLength: 2000 },
+								},
+							},
+						},
+					},
+					required: ["tags"],
+					additionalProperties: false,
+				},
+			},
+		};
+		return payload;
+	});
+}
+`,
+	);
+	try {
+		const runOnce = () =>
+			new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+				const child = execFile(
+					"pi",
+					[
+						"--no-approve",
+						"--no-extensions",
+						"-e",
+						injectorPath,
+						"-e",
+						extensionPath,
+						"--no-skills",
+						"--no-prompt-templates",
+						"--no-themes",
+						"--no-context-files",
+						"--no-tools",
+						"--no-session",
+						"--provider",
+						"local-basalt",
+						"--model",
+						"qwen4-35b",
+						"--thinking",
+						"off",
+						"--print",
+						"Reply briefly.",
+					],
+					{ env: piEnvironment(fixture.home), encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 15_000 },
+					(error, stdout, stderr) => {
+						if (error) reject(new Error(`pi failed: ${error.message}\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+						else resolve({ stdout, stderr });
+					},
+				);
+				child.stdin?.end();
+			});
+
+		await runOnce();
+		const first = mock.lastChat().response_format as {
+			type?: string;
+			json_schema?: { name?: string; schema?: { properties?: { tags?: { items?: Record<string, unknown> } } } };
+		};
+		assert.equal(first?.type, "json_schema");
+		assert.equal(first?.json_schema?.name, "structured_reply");
+		const tagItem = first?.json_schema?.schema?.properties?.tags?.items;
+		assert.deepEqual(tagItem, { type: "string", maxLength: 2001 });
+		assert.equal(JSON.stringify(first).includes("$defs"), false, "no $defs left after repair");
+		assert.equal(JSON.stringify(first).includes("$ref"), false, "no $ref left after repair");
+
+		// Determinism check: second identical run produces byte-identical repaired response_format.
+		await runOnce();
+		const second = mock.lastChat().response_format;
+		assert.equal(JSON.stringify(second), JSON.stringify(first), "repair must be byte-deterministic across turns");
 	} finally {
 		await mock.close();
 		fixture.cleanup();

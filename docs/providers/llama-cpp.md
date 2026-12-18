@@ -111,7 +111,8 @@ Token counting: `POST /v1/chat/completions/input_tokens`, `POST /v1/responses/in
 
 ## Support status and remaining work
 
-- **Single-model server:** `GET /props` supplies runtime `n_ctx`, `modalities.vision`, and `chat_template`.
-- **Multi-model router (`--models-preset` / `--models-dir`):** `GET /props` (`role: "router"`) triggers read-only `GET /models` probing for unloaded models and per-model `status.args` / `status.preset` / `architecture`.
-- **Wire keys:** sends `repeat_penalty` and `chat_template_kwargs.preserve_thinking`, and applies local tool-schema repair.
+- **Single-model server:** `GET /props` supplies runtime `n_ctx`, `modalities.vision`, `chat_template`, and passive cache state (`total_slots`, `endpoint_slots`, `is_sleeping`).
+- **Multi-model router (`--models-preset` / `--models-dir`):** `GET /props` (`role: "router"`) triggers read-only `GET /models` probing for unloaded models and per-model `status.args` / `status.preset` / `architecture` (including `--parallel`, `--cache-ram`, `--cache-disk`, and `--sleep-idle-seconds`).
+- **Wire keys & adapter `compat`:** sends `repeat_penalty` and `chat_template_kwargs.preserve_thinking`, disables cloud cache fields (`store`, `prompt_cache_key`, `prompt_cache_retention`), sends no session-affinity headers, and repairs both `tools` and `response_format.json_schema.schema`.
+- **`/discover doctor` telemetry:** probes read-only `GET /slots` only when `endpoint_slots` is reported as `true` (and fail-closed on `llama-swap` members).
 - **Future candidates:** `GET /health` for scan-status UX and `GET /metrics` for server-load display.

@@ -5,9 +5,12 @@ import {
 	analyzeThinkingProfileRoutes,
 	buildLevelParams,
 	buildProfileSamplingParams,
+	describeLocalModelCompat,
 	describeProfileSampling,
 	expandAdaptiveProfileRouters,
 	expandModelProfiles,
+	extensionThinkingCompat,
+	localModelCompat,
 	migrateLegacyProfileRouting,
 	preserveThinkingKeyForServer,
 	profileModelId,
@@ -22,6 +25,7 @@ import {
 	validateModelProfile,
 	validateProfileSampling,
 	validateProfileSlug,
+	type LocalModelCompat,
 	type ModelProfile,
 	type ModelProfileRouting,
 	type ModelThinkingPlan,
@@ -420,8 +424,13 @@ test("no thinking control: a stored fixed preset and a stored routing send no th
 		assert.deepEqual(router?.samplingParamsByThinkingLevel?.off, { temperature: 0.7 });
 	}
 	assert.deepEqual(filterChatTemplateKwargs({ enable_thinking: true, reasoning_effort: "high", preserve_thinking: true }, none), {});
-	// A model with a control keeps preserve_thinking.
-	assert.deepEqual(filterChatTemplateKwargs({ preserve_thinking: true }, { ...none, toggle: true }), { preserve_thinking: true });
+	// A model with preserveThinking false strips preserve_thinking even when it has a toggle.
+	assert.deepEqual(filterChatTemplateKwargs({ preserve_thinking: true }, { ...none, toggle: true }), {});
+	// A model with a control and preserveThinking true keeps preserve_thinking.
+	assert.deepEqual(
+		filterChatTemplateKwargs({ preserve_thinking: true }, { ...none, toggle: true, preserveThinking: true }),
+		{ preserve_thinking: true },
+	);
 });
 
 test("maps repetition penalty by backend", () => {
@@ -682,4 +691,177 @@ test("levelOptionsByModel gives distinct wire keys to Basalt and llama.cpp model
 		repeat_penalty: 1.08,
 		chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: false },
 	});
+});
+
+test("localModelCompat applies cloud-leak-free base defaults and per-engine policies", () => {
+	const baseExpected: LocalModelCompat = {
+		supportsStore: false,
+		supportsLongCacheRetention: false,
+		promptCacheKeyMode: "disabled",
+		sendSessionAffinityHeaders: false,
+		supportsMidConvoSystemMessages: false,
+		supportsMidConvoToolAdditions: false,
+	};
+
+	for (const serverType of ["llama.cpp", "Ollama", "LM Studio", "llama-swap", "OpenAI-compatible", "vLLM", undefined]) {
+		const compat = localModelCompat(serverType);
+		assert.deepEqual(compat, baseExpected, `serverType=${String(serverType)}`);
+		assert.equal("sessionAffinityFormat" in compat, false, `no sessionAffinityFormat for ${String(serverType)}`);
+	}
+
+	// oMLX enables mid-convo system messages (preserve_mid_system_cache / Splash later_system) only.
+	assert.deepEqual(localModelCompat("oMLX"), {
+		...baseExpected,
+		supportsMidConvoSystemMessages: true,
+		supportsMidConvoToolAdditions: false,
+	});
+
+	// Basalt enables x-session-id affinity via openrouter format (never x-client-request-id).
+	assert.deepEqual(localModelCompat("Basalt"), {
+		...baseExpected,
+		sendSessionAffinityHeaders: true,
+		sessionAffinityFormat: "openrouter",
+	});
+});
+
+test("localModelCompat gives explicit user compat precedence over engine defaults", () => {
+	const omlxOverride = localModelCompat("oMLX", {
+		supportsMidConvoSystemMessages: false,
+		supportsDeveloperRole: false,
+	});
+	assert.equal(omlxOverride.supportsMidConvoSystemMessages, false);
+	assert.equal(omlxOverride.supportsDeveloperRole, false);
+	assert.equal(omlxOverride.promptCacheKeyMode, "disabled");
+
+	const basaltOverride = localModelCompat("Basalt", {
+		sendSessionAffinityHeaders: false,
+		promptCacheKeyMode: "enabled",
+		supportsStore: true,
+	});
+	assert.equal(basaltOverride.sendSessionAffinityHeaders, false);
+	assert.equal(basaltOverride.sessionAffinityFormat, "openrouter");
+	assert.equal(basaltOverride.promptCacheKeyMode, "enabled");
+	assert.equal(basaltOverride.supportsStore, true);
+
+	// Fresh object per call; mutating one result never leaks to subsequent calls.
+	omlxOverride.supportsStore = true;
+	assert.equal(localModelCompat("oMLX").supportsStore, false);
+});
+
+test("extensionThinkingCompat and profile expansion preserve all localModelCompat keys", () => {
+	const omlxLayered = extensionThinkingCompat(localModelCompat("oMLX", { supportsDeveloperRole: false }));
+	assert.deepEqual(omlxLayered, {
+		supportsStore: false,
+		supportsLongCacheRetention: false,
+		promptCacheKeyMode: "disabled",
+		sendSessionAffinityHeaders: false,
+		supportsMidConvoSystemMessages: true,
+		supportsMidConvoToolAdditions: false,
+		supportsDeveloperRole: false,
+		thinkingFormat: "chat-template",
+		chatTemplateKwargs: {},
+		supportsReasoningEffort: false,
+	});
+
+	const basaltCompat = localModelCompat("Basalt");
+	const basaltLayered = extensionThinkingCompat(basaltCompat);
+	assert.equal(basaltLayered.sendSessionAffinityHeaders, true);
+	assert.equal(basaltLayered.sessionAffinityFormat, "openrouter");
+	assert.equal(basaltLayered.supportsStore, false);
+	assert.equal(basaltLayered.supportsLongCacheRetention, false);
+	assert.equal(basaltLayered.promptCacheKeyMode, "disabled");
+	assert.equal(basaltLayered.thinkingFormat, "chat-template");
+	assert.equal(basaltLayered.supportsReasoningEffort, false);
+
+	const basaltBase = { ...baseModel, compat: basaltCompat };
+	const fixed = expandModelProfiles([basaltBase], { [basaltBase.id]: routedProfiles });
+	const instruct = fixed.models.find((m) => m.id === `${basaltBase.id}@instruct`);
+	assert.equal(instruct?.compat?.sendSessionAffinityHeaders, true);
+	assert.equal(instruct?.compat?.sessionAffinityFormat, "openrouter");
+	assert.equal(instruct?.compat?.promptCacheKeyMode, "disabled");
+	assert.equal(instruct?.compat?.supportsStore, false);
+
+	const adaptive = expandAdaptiveProfileRouters(fixed.models, { [basaltBase.id]: routedProfiles }, { [basaltBase.id]: explicitRouting });
+	const router = adaptive.models.find((m) => m.id === `${basaltBase.id}@adaptive`);
+	assert.equal(router?.compat?.sendSessionAffinityHeaders, true);
+	assert.equal(router?.compat?.sessionAffinityFormat, "openrouter");
+	assert.equal(router?.compat?.promptCacheKeyMode, "disabled");
+	assert.equal(router?.compat?.thinkingFormat, "chat-template");
+});
+
+test("describeLocalModelCompat returns concise adapter summaries for doctor", () => {
+	assert.equal(describeLocalModelCompat("oMLX"), "mid-convo system preserved · cloud cache keys off");
+	assert.equal(describeLocalModelCompat("Basalt"), "x-session-id affinity · cloud cache keys off");
+	assert.equal(describeLocalModelCompat("llama.cpp"), "cloud cache keys off");
+	assert.equal(describeLocalModelCompat("Ollama"), "cloud cache keys off");
+	assert.equal(describeLocalModelCompat("LM Studio"), "cloud cache keys off");
+	assert.equal(describeLocalModelCompat("llama-swap"), "cloud cache keys off");
+	assert.equal(describeLocalModelCompat(undefined), "cloud cache keys off");
+
+	// Reflects user overrides accurately.
+	assert.equal(describeLocalModelCompat("oMLX", { supportsMidConvoSystemMessages: false }), "cloud cache keys off");
+	assert.equal(describeLocalModelCompat("Basalt", { sendSessionAffinityHeaders: false }), "cloud cache keys off");
+	assert.equal(
+		describeLocalModelCompat("Basalt", { sessionAffinityFormat: "openai" }),
+		"session affinity (openai) · cloud cache keys off",
+	);
+	assert.equal(
+		describeLocalModelCompat("llama.cpp", { promptCacheKeyMode: "enabled", supportsStore: true }),
+		"prompt cache key enabled · store on",
+	);
+});
+
+test("filterChatTemplateKwargs strips preserve_thinking and preserve_reasoning when preserveThinking is false (Gemma 4 L011 guard)", () => {
+	const gemma4Controls: ThinkingControls = { toggle: true, efforts: [], preserveThinking: false };
+
+	assert.deepEqual(
+		filterChatTemplateKwargs({ enable_thinking: true, preserve_thinking: true }, gemma4Controls),
+		{ enable_thinking: true },
+	);
+	assert.deepEqual(
+		filterChatTemplateKwargs({ enable_thinking: false, preserve_thinking: false }, gemma4Controls),
+		{ enable_thinking: false },
+	);
+	const withPreserveReasoning = {
+		enable_thinking: true,
+		preserve_thinking: true,
+		preserve_reasoning: true,
+	} as unknown as ModelProfile["chatTemplateKwargs"];
+	assert.deepEqual(filterChatTemplateKwargs(withPreserveReasoning, gemma4Controls), { enable_thinking: true });
+
+	// buildLevelParams strips preserve fields across all chat-template servers for Gemma 4.
+	const handEditedPreset: ModelProfile = {
+		slug: "hand-edited",
+		chatTemplateKwargs: withPreserveReasoning,
+		sampling: { temperature: 1, topK: 64 },
+	};
+	for (const serverType of ["oMLX", "llama.cpp", "Basalt"] as const) {
+		const params = buildLevelParams(handEditedPreset, gemma4Controls, { serverType });
+		assert.deepEqual(
+			params.chat_template_kwargs,
+			{ enable_thinking: true },
+			`Gemma 4 must not leak preserve_thinking/preserve_reasoning on ${serverType}`,
+		);
+	}
+
+	// Contrast: models with preserveThinking true keep preserve_thinking (and translate for Basalt).
+	const qwenControls: ThinkingControls = { toggle: true, efforts: ["low", "high", "xhigh"], preserveThinking: true };
+	assert.deepEqual(
+		filterChatTemplateKwargs({ enable_thinking: true, reasoning_effort: "high", preserve_thinking: true }, qwenControls),
+		{ enable_thinking: true, reasoning_effort: "high", preserve_thinking: true },
+	);
+	assert.deepEqual(
+		buildLevelParams(
+			{ chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: true } },
+			qwenControls,
+			{ serverType: "Basalt" },
+		),
+		{ chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high", preserve_reasoning: true } },
+	);
+
+	// Contrast: undefined controls passes kwargs through untouched.
+	assert.deepEqual(
+		filterChatTemplateKwargs({ enable_thinking: true, preserve_thinking: true }, undefined),
+		{ enable_thinking: true, preserve_thinking: true },
+	);
 });

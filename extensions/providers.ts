@@ -13,6 +13,66 @@
 
 import { detectModelKind, type ServerThinkingReport } from "./families.ts";
 
+export interface ModelCacheInfo {
+	// oMLX (/v1/models/status)
+	/** External engine delegated by oMLX (for example `"splash"`), or `null` for native MLX. */
+	externalEngine?: string | null;
+	/** Whether the model is pinned in memory on oMLX. */
+	pinned?: boolean;
+
+	// Basalt (/v1/models + /props)
+	/** Active KV cache format on Basalt (`basalt.kv`, for example `"int8"`). */
+	kvFormat?: string;
+	/** Supported KV cache formats on Basalt (`kv.supported`). */
+	kvSupported?: string[];
+	/** Engine version reported by Basalt (`basalt.version`). */
+	engineVersion?: string;
+
+	// Basalt (/props) & llama.cpp (/props)
+	/** Total concurrent KV slots (`total_slots`). */
+	totalSlots?: number;
+
+	// llama.cpp (/props + router /models)
+	/** Whether llama-server exposes `GET /slots` (`endpoint_slots`). */
+	endpointSlots?: boolean;
+	/** Whether the server/model is currently sleeping (`is_sleeping`). */
+	isSleeping?: boolean;
+	/** Parallel slot count (`--parallel` / `-np` / `parallel`, or LM Studio `config.parallel`). */
+	parallel?: number;
+	/** Host RAM prompt-cache budget in MiB (`--cache-ram` / `-cram` / `cache-ram`). */
+	cacheRam?: number;
+	/** Disk prompt-cache setting (`--cache-disk` / `cache-disk`: path string or boolean). */
+	cacheDisk?: string | boolean;
+	/** Full SWA KV cache enabled (`--swa-full` / `swa-full`). */
+	swaFull?: boolean;
+	/** Context shift disabled (`--no-context-shift` / `no-context-shift`). */
+	noContextShift?: boolean;
+	/** Idle sleep timeout in seconds (`--sleep-idle-seconds` / `sleep-idle-seconds`). */
+	sleepIdleSeconds?: number;
+	/** Model was discovered from a llama.cpp multi-model router (`role: "router"`). */
+	routerMode?: boolean;
+
+	// Ollama (/api/ps)
+	/** Total loaded model size in bytes (`size`). */
+	sizeBytes?: number;
+	/** VRAM portion of loaded model size in bytes (`size_vram`). */
+	sizeVramBytes?: number;
+	/** ISO timestamp when Ollama will unload the model (`expires_at`). */
+	expiresAt?: string;
+
+	// LM Studio (/api/v1/models loaded_instances[])
+	/** Whether LM Studio offloads KV cache to GPU (`config.offload_kv_cache_to_gpu`). */
+	kvOffloadToGpu?: boolean;
+	/** Whether flash attention is enabled (`config.flash_attention`). */
+	flashAttention?: boolean;
+	/** Number of context checkpoints (`config.context_checkpoints`). */
+	contextCheckpoints?: number;
+	/** Remaining JIT idle TTL in seconds (`remaining_ttl_seconds`). */
+	remainingTtlSeconds?: number;
+	/** Loaded backend engine in LM Studio (`engine`, for example `"llama.cpp"` or `"mlx"`). */
+	loadedEngine?: string;
+}
+
 export interface ModelConfig {
 	id: string;
 	name: string;
@@ -37,6 +97,8 @@ export interface ModelConfig {
 	contextWindowFrom?: ContextWindowOrigin;
 	/** Underlying engine for this model when served through a mixed proxy (for example llama-swap). */
 	serverType?: string;
+	/** Passive cache / concurrency metadata extracted from native endpoints. */
+	cache?: ModelCacheInfo;
 }
 
 /**
@@ -117,6 +179,8 @@ export interface ModelEnrichment {
 	hasThinkingReport?: boolean;
 	/** Underlying engine for this model when served through a mixed proxy (for example llama-swap). */
 	serverType?: string;
+	/** Passive cache / concurrency metadata extracted from native endpoints. */
+	cache?: ModelCacheInfo;
 }
 
 /** Key under which enrichModels() stashes a ModelEnrichment on a raw model object. */
@@ -311,6 +375,20 @@ function tryNum(v: unknown): number | null {
 	return null;
 }
 
+function finiteNumber(v: unknown): number | undefined {
+	if (typeof v === "number" && Number.isFinite(v)) return v;
+	return undefined;
+}
+
+function nonNegative(v: unknown): number | undefined {
+	const n = finiteNumber(v);
+	return n !== undefined && n >= 0 ? n : undefined;
+}
+
+function escapeRegex(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function parseArgValue(args: string[] | undefined, flag: string): number | null {
 	if (!args) return null;
 	const eqPrefix = `${flag}=`;
@@ -327,6 +405,22 @@ function parseArgValue(args: string[] | undefined, flag: string): number | null 
 	return null;
 }
 
+function parseSignedIntArg(args: string[] | undefined, flag: string): number | null {
+	if (!args) return null;
+	const eqPrefix = `${flag}=`;
+	let found: number | null = null;
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === flag && i + 1 < args.length) {
+			const raw = args[i + 1].trim();
+			if (/^-?\d+$/.test(raw)) found = parseInt(raw, 10);
+		} else if (args[i].startsWith(eqPrefix)) {
+			const raw = args[i].slice(eqPrefix.length).trim();
+			if (/^-?\d+$/.test(raw)) found = parseInt(raw, 10);
+		}
+	}
+	return found;
+}
+
 function parsePresetValue(preset: string | undefined, key: string): number | null {
 	if (!preset) return null;
 	const m = preset.match(new RegExp(`${key}\\s*=\\s*(\\d+)`, "i"));
@@ -335,6 +429,204 @@ function parsePresetValue(preset: string | undefined, key: string): number | nul
 		return isNaN(n) ? null : n;
 	}
 	return null;
+}
+
+function parseStringPreset(preset: string | undefined, key: string): string | null {
+	if (!preset) return null;
+	const m = preset.match(new RegExp(`(?:^|\\r?\\n)\\s*${escapeRegex(key)}\\s*=\\s*([^\\r\\n#;]+)`, "i"));
+	if (!m) return null;
+	const raw = m[1].trim();
+	if (!raw) return null;
+	if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+		return raw.slice(1, -1).trim();
+	}
+	return raw;
+}
+
+function parseSignedIntPreset(preset: string | undefined, key: string): number | null {
+	const raw = parseStringPreset(preset, key);
+	if (raw === null || !/^-?\d+$/.test(raw)) return null;
+	const n = parseInt(raw, 10);
+	return isNaN(n) ? null : n;
+}
+
+function parseBoolValue(raw: string): boolean | null {
+	const lower = raw.trim().toLowerCase();
+	if (lower === "true" || lower === "1" || lower === "on" || lower === "yes") return true;
+	if (lower === "false" || lower === "0" || lower === "off" || lower === "no") return false;
+	return null;
+}
+
+function parseBoolArg(
+	args: string[] | undefined,
+	positiveFlag: string,
+	negativeFlag?: string,
+): boolean | undefined {
+	if (!args) return undefined;
+	const posEq = `${positiveFlag}=`;
+	const negEq = negativeFlag ? `${negativeFlag}=` : undefined;
+	let result: boolean | undefined;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === positiveFlag) {
+			const next = i + 1 < args.length ? parseBoolValue(args[i + 1]) : null;
+			if (next !== null) {
+				result = next;
+				i++;
+			} else {
+				result = true;
+			}
+		} else if (arg.startsWith(posEq)) {
+			const val = parseBoolValue(arg.slice(posEq.length));
+			if (val !== null) result = val;
+		} else if (negativeFlag && arg === negativeFlag) {
+			const next = i + 1 < args.length ? parseBoolValue(args[i + 1]) : null;
+			if (next !== null) {
+				result = !next;
+				i++;
+			} else {
+				result = false;
+			}
+		} else if (negEq && arg.startsWith(negEq)) {
+			const val = parseBoolValue(arg.slice(negEq.length));
+			if (val !== null) result = !val;
+		}
+	}
+	return result;
+}
+
+function parseBoolPreset(preset: string | undefined, key: string): boolean | undefined {
+	const raw = parseStringPreset(preset, key);
+	if (raw === null) return undefined;
+	const val = parseBoolValue(raw);
+	return val === null ? undefined : val;
+}
+
+function parseCacheDiskArg(args: string[] | undefined): string | boolean | undefined {
+	if (!args) return undefined;
+	let result: string | boolean | undefined;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--no-cache-disk") {
+			result = false;
+		} else if (arg === "--cache-disk") {
+			const next = i + 1 < args.length ? args[i + 1] : undefined;
+			if (next !== undefined && next !== "" && !next.startsWith("-")) {
+				const boolVal = parseBoolValue(next);
+				result = boolVal !== null ? boolVal : next;
+				i++;
+			} else {
+				result = true;
+			}
+		} else if (arg.startsWith("--cache-disk=")) {
+			const val = arg.slice("--cache-disk=".length).trim();
+			const boolVal = parseBoolValue(val);
+			result = boolVal !== null ? boolVal : val || true;
+		}
+	}
+	return result;
+}
+
+function parseCacheDiskPreset(preset: string | undefined): string | boolean | undefined {
+	const raw = parseStringPreset(preset, "cache-disk");
+	if (raw === null || raw === "") return undefined;
+	const boolVal = parseBoolValue(raw);
+	return boolVal !== null ? boolVal : raw;
+}
+
+function mergeCacheInfo(prev?: ModelCacheInfo, next?: ModelCacheInfo): ModelCacheInfo | undefined {
+	if (!prev && !next) return undefined;
+	const merged = withoutUndefined({ ...(prev ?? {}), ...(next ?? {}) });
+	return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function extractLlamaStatusCache(
+	args: string[] | undefined,
+	preset: string | undefined,
+	statusValue?: unknown,
+): ModelCacheInfo | undefined {
+	const cache: ModelCacheInfo = {};
+	const parallel =
+		positive(parseSignedIntArg(args, "--parallel")) ??
+		positive(parseSignedIntArg(args, "-np")) ??
+		positive(parseSignedIntPreset(preset, "parallel"));
+	if (parallel !== undefined) cache.parallel = parallel;
+
+	const cacheRam =
+		parseSignedIntArg(args, "--cache-ram") ??
+		parseSignedIntArg(args, "-cram") ??
+		parseSignedIntPreset(preset, "cache-ram");
+	if (cacheRam !== null) cache.cacheRam = cacheRam;
+
+	const cacheDisk = parseCacheDiskArg(args) ?? parseCacheDiskPreset(preset);
+	if (cacheDisk !== undefined) cache.cacheDisk = cacheDisk;
+
+	const swaFull = parseBoolArg(args, "--swa-full", "--no-swa-full") ?? parseBoolPreset(preset, "swa-full");
+	if (swaFull !== undefined) cache.swaFull = swaFull;
+
+	let noContextShift = parseBoolArg(args, "--no-context-shift", "--context-shift");
+	if (noContextShift === undefined) {
+		noContextShift = parseBoolPreset(preset, "no-context-shift");
+		if (noContextShift === undefined) {
+			const ctxShift = parseBoolPreset(preset, "context-shift");
+			if (ctxShift !== undefined) noContextShift = !ctxShift;
+		}
+	}
+	if (noContextShift !== undefined) cache.noContextShift = noContextShift;
+
+	const sleepIdleSeconds =
+		parseSignedIntArg(args, "--sleep-idle-seconds") ?? parseSignedIntPreset(preset, "sleep-idle-seconds");
+	if (sleepIdleSeconds !== null) cache.sleepIdleSeconds = sleepIdleSeconds;
+
+	const endpointSlots = parseBoolArg(args, "--slots", "--no-slots") ?? parseBoolPreset(preset, "slots");
+	if (endpointSlots !== undefined) cache.endpointSlots = endpointSlots;
+
+	if (statusValue === "sleeping") cache.isSleeping = true;
+
+	return Object.keys(cache).length > 0 ? cache : undefined;
+}
+
+function extractLlamaPropsCache(props: Record<string, unknown>): ModelCacheInfo | undefined {
+	const cache: ModelCacheInfo = {};
+	const totalSlots = positive(props.total_slots);
+	if (totalSlots !== undefined) cache.totalSlots = totalSlots;
+	if (typeof props.endpoint_slots === "boolean") cache.endpointSlots = props.endpoint_slots;
+	if (typeof props.is_sleeping === "boolean") cache.isSleeping = props.is_sleeping;
+	return Object.keys(cache).length > 0 ? cache : undefined;
+}
+
+function extractBasaltCache(
+	rawModel: Record<string, unknown> | undefined,
+	props: Record<string, unknown> | undefined,
+): ModelCacheInfo | undefined {
+	const cache: ModelCacheInfo = {};
+	const rawBasalt = rawModel ? asRecord(rawModel.basalt) : {};
+	const propsBasalt = props ? asRecord(props.basalt) : {};
+	const kvFormat =
+		(typeof rawBasalt.kv === "string" && rawBasalt.kv ? rawBasalt.kv : undefined) ??
+		(typeof propsBasalt.kv === "string" && propsBasalt.kv ? propsBasalt.kv : undefined);
+	if (kvFormat) cache.kvFormat = kvFormat;
+
+	const kvSupported =
+		asStrings(rawModel ? asRecord(rawModel.kv).supported : undefined) ??
+		asStrings(props ? asRecord(props.kv).supported : undefined);
+	if (kvSupported && kvSupported.length > 0) cache.kvSupported = kvSupported;
+
+	if (props) {
+		const totalSlots = positive(props.total_slots);
+		if (totalSlots !== undefined) cache.totalSlots = totalSlots;
+	}
+
+	let engineVersion =
+		(typeof propsBasalt.version === "string" && propsBasalt.version ? propsBasalt.version : undefined) ??
+		(typeof rawBasalt.version === "string" && rawBasalt.version ? rawBasalt.version : undefined);
+	if (!engineVersion && props && typeof props.build_info === "string") {
+		const m = props.build_info.match(/^basalt\s+v?(\d+\.\d+(?:\.\d+)?)/i);
+		if (m) engineVersion = m[1];
+	}
+	if (engineVersion) cache.engineVersion = engineVersion;
+
+	return Object.keys(cache).length > 0 ? cache : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -519,6 +811,12 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 		config.contextWindowFrom = enriched.contextWindowFrom;
 	}
 	if (enriched.serverType) config.serverType = enriched.serverType;
+	const inlineCache = mergeCacheInfo(
+		extractBasaltCache(raw, undefined),
+		extractLlamaStatusCache(args, preset, status?.value),
+	);
+	const mergedCache = mergeCacheInfo(inlineCache, enriched.cache);
+	if (mergedCache) config.cache = mergedCache;
 	return config;
 }
 
@@ -594,7 +892,12 @@ function restoreModelEnrichment(
 	if (!old) return;
 	const { loaded: _loaded, ...kept } = old;
 	if (kept.contextWindowFrom === "loaded") kept.contextWindowFrom = "last-seen";
-	model[ENRICH_KEY] = { ...kept, ...withoutUndefined(enrichmentOf(model) ?? {}) };
+	const current = withoutUndefined(enrichmentOf(model) ?? {});
+	const mergedCache = mergeCacheInfo(kept.cache, current.cache);
+	const merged: ModelEnrichment = { ...kept, ...current };
+	if (mergedCache) merged.cache = mergedCache;
+	else delete merged.cache;
+	model[ENRICH_KEY] = merged;
 }
 
 /**
@@ -612,7 +915,13 @@ export function restoreEnrichment(
 
 function mergeEnrichment(model: Record<string, unknown>, enrichment: ModelEnrichment): void {
 	const values = withoutUndefined(enrichment);
-	if (Object.keys(values).length > 0) model[ENRICH_KEY] = { ...enrichmentOf(model), ...values };
+	if (Object.keys(values).length === 0) return;
+	const existing = enrichmentOf(model);
+	const mergedCache = mergeCacheInfo(existing?.cache, values.cache);
+	const merged: ModelEnrichment = { ...existing, ...values };
+	if (mergedCache) merged.cache = mergedCache;
+	else delete merged.cache;
+	model[ENRICH_KEY] = merged;
 }
 
 /**
@@ -799,6 +1108,8 @@ function buildBasaltEnrichment(
 		// Only parse actual Jinja templates; Basalt's Python encoders put a description string here.
 		e.chatTemplate = props.chat_template;
 	}
+	const cache = extractBasaltCache(rawModel, props);
+	if (cache) e.cache = cache;
 	return e;
 }
 
@@ -870,13 +1181,23 @@ function isBasaltProps(props: Record<string, unknown>): boolean {
 	return typeof props.build_info === "string" && props.build_info.toLowerCase().startsWith("basalt");
 }
 
-function buildLlamaRouterModelEnrichment(entry: Record<string, unknown>): ModelEnrichment {
+function buildLlamaRouterModelEnrichment(
+	entry: Record<string, unknown>,
+	routerProps?: Record<string, unknown>,
+): ModelEnrichment {
 	const cfg = extractModelConfig(entry);
 	const e: ModelEnrichment = { serverType: "llama.cpp" };
 	if (cfg.contextWindow !== null) e.contextWindow = cfg.contextWindow;
 	if (cfg.maxTokens !== null) e.maxTokens = cfg.maxTokens;
 	if (cfg.vision !== null) e.vision = cfg.vision;
 	if (typeof cfg.loaded === "boolean") e.loaded = cfg.loaded;
+	const routerCache: ModelCacheInfo = {};
+	if (routerProps?.role === "router") {
+		routerCache.routerMode = true;
+		if (typeof routerProps.endpoint_slots === "boolean") routerCache.endpointSlots = routerProps.endpoint_slots;
+	}
+	const cache = mergeCacheInfo(routerCache, cfg.cache);
+	if (cache) e.cache = cache;
 	return e;
 }
 
@@ -940,7 +1261,7 @@ export async function enrichModels(
 				for (const entry of list(routerAns.data.data)) {
 					const id = typeof entry.id === "string" ? entry.id : "";
 					if (!id) continue;
-					const e = buildLlamaRouterModelEnrichment(entry);
+					const e = buildLlamaRouterModelEnrichment(entry, props);
 					const existing = byId.get(id);
 					if (existing) {
 						if (entry.status && typeof entry.status === "object" && !Array.isArray(entry.status)) {
@@ -973,6 +1294,8 @@ export async function enrichModels(
 			if (nCtx !== null && nCtx > 0) e.contextWindow = nCtx;
 			if (typeof visionFlag === "boolean") e.vision = visionFlag;
 			if (typeof props.chat_template === "string" && props.chat_template) e.chatTemplate = props.chat_template;
+			const propsCache = extractLlamaPropsCache(props);
+			if (propsCache) e.cache = propsCache;
 			if (Object.keys(e).length > 0) {
 				e.serverType = "llama.cpp";
 				mergeEnrichment(target, e);
@@ -1048,7 +1371,10 @@ export async function enrichModels(
 						const { loaded: _loaded, ...kept } = old;
 						if (kept.contextWindowFrom === "loaded") kept.contextWindowFrom = "last-seen";
 						// Static meta.llamaswap fills gaps; earlier live enrichment wins over static hints.
-						const merged = { ...withoutUndefined(staticMeta), ...withoutUndefined(kept) };
+						const mergedCache = mergeCacheInfo(staticMeta.cache, kept.cache);
+						const merged: ModelEnrichment = { ...withoutUndefined(staticMeta), ...withoutUndefined(kept) };
+						if (mergedCache) merged.cache = mergedCache;
+						else delete merged.cache;
 						if (Object.keys(merged).length > 0) mergeEnrichment(m, merged);
 					} else if (Object.keys(staticMeta).length > 0) {
 						mergeEnrichment(m, staticMeta);
@@ -1173,9 +1499,11 @@ export async function enrichModels(
 								if (typeof singleProps.chat_template === "string" && singleProps.chat_template) {
 									e.chatTemplate = singleProps.chat_template;
 								}
+								const propsCache = extractLlamaPropsCache(singleProps);
+								if (propsCache) e.cache = propsCache;
 							} else {
 								const up = upById.get(String(m.id ?? ""));
-								if (up) Object.assign(e, buildLlamaRouterModelEnrichment(up));
+								if (up) Object.assign(e, buildLlamaRouterModelEnrichment(up, props?.role === "router" ? props : undefined));
 							}
 							mergeEnrichment(m, e);
 						}
@@ -1217,6 +1545,16 @@ export async function enrichModels(
 						? entry.reasoning_efforts.filter((v): v is string => typeof v === "string")
 						: null;
 				}
+				const omlxCache: ModelCacheInfo = {};
+				if ("external_engine" in entry) {
+					if (typeof entry.external_engine === "string" && entry.external_engine) {
+						omlxCache.externalEngine = entry.external_engine;
+					} else if (entry.external_engine === null) {
+						omlxCache.externalEngine = null;
+					}
+				}
+				if (typeof entry.pinned === "boolean") omlxCache.pinned = entry.pinned;
+				if (Object.keys(omlxCache).length > 0) e.cache = omlxCache;
 				byId.set(id, e);
 				// /v1/models may surface the user alias as the id — match both
 				const alias = String(entry.model_alias ?? "");
@@ -1243,13 +1581,25 @@ export async function enrichModels(
 			}
 			const loadedNames = new Set<string>();
 			const loadedContext = new Map<string, number>();
+			const psCacheByName = new Map<string, ModelCacheInfo>();
 			if (ps.state === "ok") {
 				for (const entry of list(ps.data.models)) {
-					const name = String(entry.name ?? entry.model ?? "");
-					if (!name) continue;
-					loadedNames.add(name);
+					const names = [entry.name, entry.model].filter((n): n is string => typeof n === "string" && n !== "");
+					if (names.length === 0) continue;
 					const context = positive(entry.context_length);
-					if (context !== undefined) loadedContext.set(name, context);
+					const psCache: ModelCacheInfo = {};
+					const sizeBytes = nonNegative(entry.size);
+					if (sizeBytes !== undefined) psCache.sizeBytes = sizeBytes;
+					const sizeVramBytes = nonNegative(entry.size_vram);
+					if (sizeVramBytes !== undefined) psCache.sizeVramBytes = sizeVramBytes;
+					if (typeof entry.expires_at === "string" && entry.expires_at.trim()) {
+						psCache.expiresAt = entry.expires_at.trim();
+					}
+					for (const name of names) {
+						loadedNames.add(name);
+						if (context !== undefined) loadedContext.set(name, context);
+						if (Object.keys(psCache).length > 0) psCacheByName.set(name, psCache);
+					}
 				}
 			}
 			const shows: NativeAnswer[] = [];
@@ -1270,6 +1620,7 @@ export async function enrichModels(
 						maxContextWindow:
 							positive(record(tag?.details).context_length) ?? positive(info[`${architecture}.context_length`]),
 						loaded: loadedNames.has(name) ? true : undefined,
+						cache: psCacheByName.get(name),
 					};
 					if (capabilities) {
 						if (!capabilities.includes("completion")) {
@@ -1319,6 +1670,27 @@ export async function enrichModels(
 					positive(e0?.loaded_context_length) ??
 					instances.map((instance) => positive(record(instance.config).context_length)).find((n) => n !== undefined);
 				if (context !== undefined) loadedContext.set(id, context);
+				const firstInstance = instances[0];
+				if (firstInstance) {
+					const instCfg = record(firstInstance.config);
+					const lmsCache: ModelCacheInfo = {};
+					if (typeof instCfg.offload_kv_cache_to_gpu === "boolean") {
+						lmsCache.kvOffloadToGpu = instCfg.offload_kv_cache_to_gpu;
+					}
+					if (typeof instCfg.flash_attention === "boolean") {
+						lmsCache.flashAttention = instCfg.flash_attention;
+					}
+					const parallel = positive(instCfg.parallel);
+					if (parallel !== undefined) lmsCache.parallel = parallel;
+					const contextCheckpoints = nonNegative(instCfg.context_checkpoints);
+					if (contextCheckpoints !== undefined) lmsCache.contextCheckpoints = contextCheckpoints;
+					const remainingTtlSeconds = nonNegative(firstInstance.remaining_ttl_seconds);
+					if (remainingTtlSeconds !== undefined) lmsCache.remainingTtlSeconds = remainingTtlSeconds;
+					if (typeof firstInstance.engine === "string" && firstInstance.engine) {
+						lmsCache.loadedEngine = firstInstance.engine;
+					}
+					if (Object.keys(lmsCache).length > 0) e.cache = lmsCache;
+				}
 
 				const capabilities = record(e1?.capabilities);
 				const hasCapabilities = !!e1?.capabilities && typeof e1.capabilities === "object" && !Array.isArray(e1.capabilities);
@@ -1364,5 +1736,254 @@ export async function enrichModels(
 	} catch {
 		/* enrichment is best-effort — never fail the scan */
 		return "failed";
+	}
+}
+
+// ---------------------------------------------------------------------------
+// On-demand read-only cache telemetry for `/discover doctor`
+// ---------------------------------------------------------------------------
+
+export interface DoctorCacheTelemetry {
+	/** Engine that produced this live telemetry snapshot. */
+	engine: "oMLX" | "Basalt" | "llama.cpp";
+	/** Ready llama-swap member name when probed via a mixed llama-swap source. */
+	member?: string;
+
+	// oMLX (GET /api/status)
+	cacheEfficiency?: number;
+	cachedTokens?: number;
+	promptTokens?: number;
+	avgPrefillTps?: number;
+
+	// Basalt (GET /v1/status)
+	elasticKvCeiling?: number;
+	serving?: number;
+	preemptions?: number;
+	lastCacheN?: number;
+
+	// llama.cpp (GET /slots, only when endpointSlots === true)
+	slotCount?: number;
+	busySlots?: number;
+
+	/** Additional ready-member snapshots when a mixed llama-swap has >1 ready member. */
+	members?: DoctorCacheTelemetry[];
+}
+
+const DOCTOR_TELEMETRY_TIMEOUT_MS = 2_000;
+
+async function fetchJsonForTelemetry(
+	url: string,
+	headers: Record<string, string>,
+	signal: AbortSignal | undefined,
+	timeoutMs: number,
+): Promise<unknown | undefined> {
+	try {
+		const res = await fetch(url, {
+			method: "GET",
+			headers,
+			signal: joinSignals(signal, timeoutMs),
+		});
+		if (!res.ok) return undefined;
+		return await res.json();
+	} catch {
+		return undefined;
+	}
+}
+
+function parseOmlxTelemetry(data: unknown): DoctorCacheTelemetry | undefined {
+	const rec = asRecord(data);
+	const cacheEfficiency = finiteNumber(rec.cache_efficiency);
+	const cachedTokens = nonNegative(rec.total_cached_tokens);
+	const promptTokens = nonNegative(rec.total_prompt_tokens);
+	const avgPrefillTps = nonNegative(rec.avg_prefill_tps);
+	if (
+		cacheEfficiency === undefined &&
+		cachedTokens === undefined &&
+		promptTokens === undefined &&
+		avgPrefillTps === undefined
+	) {
+		return undefined;
+	}
+	return withoutUndefined<DoctorCacheTelemetry>({
+		engine: "oMLX",
+		cacheEfficiency,
+		cachedTokens,
+		promptTokens,
+		avgPrefillTps,
+	});
+}
+
+function parseBasaltTelemetry(data: unknown, member?: string): DoctorCacheTelemetry | undefined {
+	const rec = asRecord(data);
+	const context = asRecord(rec.context);
+	const concurrency = asRecord(rec.concurrency);
+	const lastTimings = asRecord(rec.last_timings);
+	const elasticKvCeiling = nonNegative(context.elastic_kv_ceiling);
+	const serving = nonNegative(concurrency.serving);
+	const preemptions = nonNegative(concurrency.preemptions);
+	const lastCacheN = nonNegative(lastTimings.cache_n);
+	if (
+		elasticKvCeiling === undefined &&
+		serving === undefined &&
+		preemptions === undefined &&
+		lastCacheN === undefined
+	) {
+		return undefined;
+	}
+	return withoutUndefined<DoctorCacheTelemetry>({
+		engine: "Basalt",
+		member,
+		elasticKvCeiling,
+		serving,
+		preemptions,
+		lastCacheN,
+	});
+}
+
+function parseLlamaSlotsTelemetry(data: unknown, member?: string): DoctorCacheTelemetry | undefined {
+	const rawList = Array.isArray(data) ? data : Array.isArray(asRecord(data).slots) ? (asRecord(data).slots as unknown[]) : null;
+	if (!rawList) return undefined;
+	const slots = rawList.filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item));
+	if (slots.length !== rawList.length) return undefined;
+	let busySlots = 0;
+	let cachedSum = 0;
+	let hasCached = false;
+	for (const slot of slots) {
+		if (slot.is_processing === true) busySlots++;
+		const cached = nonNegative(slot.n_prompt_tokens_cache);
+		if (cached !== undefined) {
+			cachedSum += cached;
+			hasCached = true;
+		}
+	}
+	return withoutUndefined<DoctorCacheTelemetry>({
+		engine: "llama.cpp",
+		member,
+		slotCount: slots.length,
+		busySlots,
+		cachedTokens: hasCached ? cachedSum : undefined,
+	});
+}
+
+function hasEndpointSlotsEnabled(models: readonly Record<string, unknown>[] | undefined): boolean {
+	for (const model of models ?? []) {
+		if (extractModelConfig(model).cache?.endpointSlots === true) return true;
+	}
+	return false;
+}
+
+/**
+ * Safe on-demand read-only telemetry probe for `/discover doctor`.
+ *
+ * Strictly fail-closed on llama-swap (L019):
+ * - If `baseUrl` targets `/upstream/<member>`, checks `backgroundScanBlock` first
+ *   and returns `undefined` unless `/running` lists that member as `ready`.
+ * - For mixed `llama-swap` sources, checks `fetchRunningMembers` first and probes
+ *   ONLY ready members (`Basalt` via `/upstream/<member>/v1/status`, `llama.cpp`
+ *   via `/upstream/<member>/slots` when `endpointSlots === true`).
+ * - For oMLX, calls `GET {baseUrl}/api/status` with the inference Bearer token
+ *   (NEVER `/admin/api/stats`).
+ * - Never throws; returns `undefined` on timeout, error, or unsupported engine.
+ */
+export async function fetchDoctorCacheTelemetry(
+	provider: {
+		name: string;
+		baseUrl: string;
+		apiKey?: string;
+		serverType?: string;
+		cachedModels?: Record<string, unknown>[];
+	},
+	options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<DoctorCacheTelemetry | undefined> {
+	const timeoutMs = options.timeoutMs ?? DOCTOR_TELEMETRY_TIMEOUT_MS;
+	try {
+		if (!provider.baseUrl) return undefined;
+		if (
+			provider.serverType !== "oMLX" &&
+			provider.serverType !== "Basalt" &&
+			provider.serverType !== "llama.cpp" &&
+			provider.serverType !== "llama-swap"
+		) {
+			return undefined;
+		}
+		if (provider.serverType === "llama.cpp" && !hasEndpointSlotsEnabled(provider.cachedModels)) {
+			return undefined;
+		}
+		const base = provider.baseUrl.replace(/\/+$/, "").replace(/\/v1$/i, "").replace(/\/+$/, "");
+		const headers: Record<string, string> = { Accept: "application/json" };
+		if (provider.apiKey) headers.Authorization = `Bearer ${provider.apiKey}`;
+
+		// Strict L019 fail-closed guard for direct llama-swap member URLs.
+		if (upstreamMember(provider.baseUrl)) {
+			const blocked = await backgroundScanBlock(provider.baseUrl, {
+				apiKey: provider.apiKey,
+				signal: options.signal,
+				timeoutMs,
+			});
+			if (blocked) return undefined;
+		}
+
+		if (provider.serverType === "oMLX") {
+			const data = await fetchJsonForTelemetry(`${base}/api/status`, headers, options.signal, timeoutMs);
+			return parseOmlxTelemetry(data);
+		}
+
+		if (provider.serverType === "Basalt") {
+			const data = await fetchJsonForTelemetry(`${base}/v1/status`, headers, options.signal, timeoutMs);
+			return parseBasaltTelemetry(data);
+		}
+
+		if (provider.serverType === "llama.cpp") {
+			const data = await fetchJsonForTelemetry(`${base}/slots`, headers, options.signal, timeoutMs);
+			return parseLlamaSlotsTelemetry(data);
+		}
+
+		if (provider.serverType === "llama-swap") {
+			const running = await fetchRunningMembers(base, {
+				apiKey: provider.apiKey,
+				signal: options.signal,
+				timeoutMs,
+			});
+			if (running.state !== "llama-swap" || running.ready.length === 0) return undefined;
+
+			const byMember = new Map<string, Record<string, unknown>[]>();
+			for (const model of provider.cachedModels ?? []) {
+				const member = llamaSwapMemberOf(model);
+				if (!member) continue;
+				const group = byMember.get(member) ?? [];
+				group.push(model);
+				byMember.set(member, group);
+			}
+
+			const results = (
+				await Promise.all(
+					running.ready.map(async (member): Promise<DoctorCacheTelemetry | undefined> => {
+						const memberModels = byMember.get(member) ?? [];
+						const memberServerType =
+							memberModels.map((m) => enrichmentOf(m)?.serverType).find((st): st is string => !!st) ??
+							inferLlamaSwapMemberServerType(member, memberModels);
+						const prefix = `${base}/upstream/${encodeURIComponent(member)}`;
+						if (memberServerType === "Basalt") {
+							const data = await fetchJsonForTelemetry(`${prefix}/v1/status`, headers, options.signal, timeoutMs);
+							return parseBasaltTelemetry(data, member);
+						}
+						if (memberServerType === "llama.cpp") {
+							if (!hasEndpointSlotsEnabled(memberModels)) return undefined;
+							const data = await fetchJsonForTelemetry(`${prefix}/slots`, headers, options.signal, timeoutMs);
+							return parseLlamaSlotsTelemetry(data, member);
+						}
+						return undefined;
+					}),
+				)
+			).filter((item): item is DoctorCacheTelemetry => item !== undefined);
+
+			if (results.length === 0) return undefined;
+			if (results.length === 1) return results[0];
+			return { ...results[0], members: results };
+		}
+
+		return undefined;
+	} catch {
+		return undefined;
 	}
 }

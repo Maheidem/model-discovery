@@ -481,7 +481,10 @@ export function migrateLegacyProfileRouting(
  * Keep only the thinking values that the model accepts. A template gives an
  * error for an effort name that it does not know, so that value is not sent.
  * A model with no thinking control gets no thinking value, also no
- * `preserve_thinking`. With no `controls`, the values go out as they are.
+ * `preserve_thinking`. When `controls.preserveThinking` is `false`, both
+ * `preserve_thinking` and `preserve_reasoning` are stripped (for example
+ * Gemma 4, where preserving thinking degrades multi-turn quality). With no
+ * `controls`, the values go out as they are.
  */
 export function filterChatTemplateKwargs(
 	kwargs: ChatTemplateKwargs | undefined,
@@ -493,6 +496,10 @@ export function filterChatTemplateKwargs(
 	if (!controls.toggle) delete next.enable_thinking;
 	if (next.reasoning_effort !== undefined && !controls.efforts.includes(next.reasoning_effort)) {
 		delete next.reasoning_effort;
+	}
+	if (controls.preserveThinking === false) {
+		delete next.preserve_thinking;
+		delete (next as Record<string, unknown>).preserve_reasoning;
 	}
 	return next;
 }
@@ -537,6 +544,78 @@ export function buildLevelParams(
 		params.chat_template_kwargs = wireKwargs;
 	}
 	return params;
+}
+
+/**
+ * Pi OpenAI-compatible `compat` defaults for a self-hosted local inference engine.
+ * Disables cloud-only fields (`store`, `prompt_cache_key`, `prompt_cache_retention`)
+ * everywhere and turns on engine-verified KV/session policies per server type.
+ */
+export interface LocalModelCompat {
+	supportsStore: boolean;
+	supportsLongCacheRetention: boolean;
+	promptCacheKeyMode: "auto" | "disabled" | "enabled";
+	sendSessionAffinityHeaders: boolean;
+	sessionAffinityFormat?: "openai" | "openai-nosession" | "openrouter";
+	supportsMidConvoSystemMessages: boolean;
+	supportsMidConvoToolAdditions: boolean;
+	[key: string]: unknown;
+}
+
+const BASE_LOCAL_MODEL_COMPAT: LocalModelCompat = {
+	supportsStore: false,
+	supportsLongCacheRetention: false,
+	promptCacheKeyMode: "disabled",
+	sendSessionAffinityHeaders: false,
+	supportsMidConvoSystemMessages: false,
+	supportsMidConvoToolAdditions: false,
+};
+
+/**
+ * Build the Pi `compat` object for one local model based on its resolved engine
+ * (`serverType`) and any explicit user overrides (`userCompat`, e.g. `provider.compat`).
+ * Explicit user keys always win over engine defaults.
+ */
+export function localModelCompat(
+	serverType: string | undefined,
+	userCompat?: Record<string, unknown>,
+): LocalModelCompat {
+	const engineDefaults: LocalModelCompat = { ...BASE_LOCAL_MODEL_COMPAT };
+	if (serverType === "oMLX") {
+		engineDefaults.supportsMidConvoSystemMessages = true;
+		engineDefaults.supportsMidConvoToolAdditions = false;
+	} else if (serverType === "Basalt") {
+		engineDefaults.sendSessionAffinityHeaders = true;
+		engineDefaults.sessionAffinityFormat = "openrouter";
+	}
+	return { ...engineDefaults, ...(userCompat ?? {}) };
+}
+
+/**
+ * Concise 1-line summary of the active local adapter compat policies for `/discover doctor`.
+ */
+export function describeLocalModelCompat(
+	serverType: string | undefined,
+	userCompat?: Record<string, unknown>,
+): string {
+	const compat = localModelCompat(serverType, userCompat);
+	const parts: string[] = [];
+	if (compat.supportsMidConvoSystemMessages === true) parts.push("mid-convo system preserved");
+	if (compat.supportsMidConvoToolAdditions === true) parts.push("mid-convo tools preserved");
+	if (compat.sendSessionAffinityHeaders === true) {
+		if (compat.sessionAffinityFormat === "openrouter") parts.push("x-session-id affinity");
+		else if (typeof compat.sessionAffinityFormat === "string") parts.push(`session affinity (${compat.sessionAffinityFormat})`);
+		else parts.push("session affinity");
+	}
+	if (compat.promptCacheKeyMode === "disabled" && !compat.supportsLongCacheRetention && !compat.supportsStore) {
+		parts.push("cloud cache keys off");
+	} else {
+		if (compat.promptCacheKeyMode === "disabled") parts.push("cloud cache keys off");
+		else parts.push(`prompt cache key ${String(compat.promptCacheKeyMode)}`);
+		if (compat.supportsLongCacheRetention === true) parts.push("long cache retention on");
+		if (compat.supportsStore === true) parts.push("store on");
+	}
+	return parts.join(" · ");
 }
 
 /** The `compat` of a model whose thinking values come only from this extension. */
