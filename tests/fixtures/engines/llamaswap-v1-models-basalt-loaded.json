@@ -1,0 +1,135 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "basalt-qwen4",
+   "object": "model",
+   "created": 1797542722,
+   "owned_by": "llama-swap",
+   "name": "Basalt v0.8.0 — Qwen4-35B-A3B NVFP4 (DFlash 2, int8 KV, 1M, vision)",
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ]
+   },
+   "context_length": 1000000,
+   "context_window": 1000000,
+   "meta": {
+    "llamaswap": {
+     "aliases": [
+      "qwen4-35b",
+      "qwen4-35b-a3b"
+     ],
+     "type": "model",
+     "upstream": "openai-compatible"
+    },
+    "n_ctx": 1000000
+   },
+   "status": {
+    "value": "loaded"
+   }
+  },
+  {
+   "id": "qwen4-35b",
+   "object": "model",
+   "created": 1797542722,
+   "owned_by": "llama-swap",
+   "name": "Basalt v0.8.0 — Qwen4-35B-A3B NVFP4 (DFlash 2, int8 KV, 1M, vision)",
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ]
+   },
+   "context_length": 1000000,
+   "context_window": 1000000,
+   "meta": {
+    "llamaswap": {
+     "modelID": "basalt-qwen4",
+     "type": "alias",
+     "upstream": "openai-compatible"
+    },
+    "n_ctx": 1000000
+   },
+   "status": {
+    "value": "loaded"
+   }
+  },
+  {
+   "id": "llamacpp",
+   "object": "model",
+   "created": 1797542722,
+   "owned_by": "llama-swap",
+   "name": "llama.cpp router (all presets.ini models)",
+   "meta": {
+    "llamaswap": {
+     "aliases": [
+      "qwen3.8-27b",
+      "gemma4-26b"
+     ],
+     "type": "model"
+    }
+   },
+   "status": {
+    "value": "unloaded"
+   }
+  },
+  {
+   "id": "qwen3.8-27b",
+   "object": "model",
+   "created": 1797542722,
+   "owned_by": "llama-swap",
+   "name": "llama.cpp router (all presets.ini models)",
+   "meta": {
+    "llamaswap": {
+     "modelID": "llamacpp",
+     "type": "alias"
+    }
+   },
+   "status": {
+    "value": "unloaded"
+   }
+  },
+  {
+   "id": "gemma4-26b",
+   "object": "model",
+   "created": 1797542722,
+   "owned_by": "llama-swap",
+   "name": "llama.cpp router (all presets.ini models)",
+   "meta": {
+    "llamaswap": {
+     "modelID": "llamacpp",
+     "type": "alias"
+    }
+   },
+   "status": {
+    "value": "unloaded"
+   }
+  },
+  {
+   "id": "embed-gemma2",
+   "object": "model",
+   "created": 1797542722,
+   "owned_by": "llama-swap",
+   "name": "EmbeddingGemma 2 BF16 (CPU, 768-dim, text+image+audio+video)",
+   "meta": {
+    "llamaswap": {
+     "aliases": [
+      "embeddinggemma-2"
+     ],
+     "type": "model"
+    }
+   },
+   "status": {
+    "value": "unloaded"
+   }
+  }
+ ]
+}

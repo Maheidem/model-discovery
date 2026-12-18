@@ -3,9 +3,10 @@
  *
  * Pure module (no TUI, no storage): reads what the servers actually report — the
  * OpenAI-layer `/v1/models` catalogue plus per-type *native* enrichment endpoints
- * (llama.cpp `/props`, oMLX `/v1/models/status`, Ollama `/api/tags` + `/api/ps` +
- * `/api/show`, LM Studio `/api/v0/models` + `/api/v1/models`) — and turns it into
- * the ModelConfig that registerProvider() registers with Pi.
+ * (llama.cpp `/props` + router `/models`, Basalt `/props`, oMLX `/v1/models/status`,
+ * Ollama `/api/tags` + `/api/ps` + `/api/show`, LM Studio `/api/v0/models` +
+ * `/api/v1/models`, and ready llama-swap members via `/running` + `/upstream/<member>/*`)
+ * — and turns it into the ModelConfig that registerProvider() registers with Pi.
  *
  * The per-server API research this encodes lives in docs/providers/.
  */
@@ -34,6 +35,8 @@ export interface ModelConfig {
 	maxContextWindow?: number;
 	/** Where `contextWindow` comes from when a native endpoint gives it. */
 	contextWindowFrom?: ContextWindowOrigin;
+	/** Underlying engine for this model when served through a mixed proxy (for example llama-swap). */
+	serverType?: string;
 }
 
 /**
@@ -112,6 +115,8 @@ export interface ModelEnrichment {
 	chatTemplate?: string;
 	/** The server status has thinking fields for this model. */
 	hasThinkingReport?: boolean;
+	/** Underlying engine for this model when served through a mixed proxy (for example llama-swap). */
+	serverType?: string;
 }
 
 /** Key under which enrichModels() stashes a ModelEnrichment on a raw model object. */
@@ -261,6 +266,7 @@ export function detectServerType(headers: Headers, models: Record<string, unknow
 	const poweredBy = (headers.get("x-powered-by") ?? "").toLowerCase();
 
 	if (server.includes("llama-cpp") || server.includes("llama.cpp")) return "llama.cpp";
+	if (server.includes("basalt")) return "Basalt";
 	if (server.includes("ollama")) return "Ollama";
 	if (server.includes("vllm")) return "vLLM";
 	if (server.includes("sglang")) return "SGLang";
@@ -270,14 +276,19 @@ export function detectServerType(headers: Headers, models: Record<string, unknow
 	for (const m of models) {
 		const ownedBy = String(m.owned_by ?? "").toLowerCase();
 		if (ownedBy === "omlx") return "oMLX";
+		if (ownedBy === "basalt") return "Basalt";
 		if (ownedBy === "vllm") return "vLLM";
 		if (ownedBy === "llamacpp") return "llama.cpp";
+		if (ownedBy === "llama-swap") return "llama-swap";
 		// A proxy (llama-swap, nginx) removes the engine headers. These two body
 		// values stay: LM Studio and Ollama write them on each `/v1/models` entry.
 		if (ownedBy === "organization_owner") return "LM Studio";
 		if (ownedBy === "library") return "Ollama";
 	}
 	for (const m of models) {
+		if (m.basalt && typeof m.basalt === "object" && !Array.isArray(m.basalt)) return "Basalt";
+		const meta = m.meta && typeof m.meta === "object" && !Array.isArray(m.meta) ? (m.meta as Record<string, unknown>) : undefined;
+		if (meta?.llamaswap && typeof meta.llamaswap === "object" && !Array.isArray(meta.llamaswap)) return "llama-swap";
 		// MTPLX /v1/models entries carry a `capability` field (chat/embedding/rerank)
 		if (typeof m.capability === "string" && (m.capability as string).length > 0) return "MTPLX";
 	}
@@ -302,9 +313,14 @@ function tryNum(v: unknown): number | null {
 
 function parseArgValue(args: string[] | undefined, flag: string): number | null {
 	if (!args) return null;
-	for (let i = 0; i < args.length - 1; i++) {
-		if (args[i] === flag) {
+	const eqPrefix = `${flag}=`;
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === flag && i + 1 < args.length) {
 			const n = parseInt(args[i + 1], 10);
+			return isNaN(n) ? null : n;
+		}
+		if (args[i].startsWith(eqPrefix)) {
+			const n = parseInt(args[i].slice(eqPrefix.length), 10);
 			return isNaN(n) ? null : n;
 		}
 	}
@@ -334,21 +350,33 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 	const args = status?.args as string[] | undefined;
 	const preset = status?.preset as string | undefined;
 	const enriched = (raw[ENRICH_KEY] ?? {}) as ModelEnrichment;
+	const isLlamaSwap =
+		String(raw.owned_by ?? "").toLowerCase() === "llama-swap" ||
+		Object.keys(asRecord(asRecord(raw.meta).llamaswap)).length > 0;
+	const isLlamaCpp =
+		String(raw.owned_by ?? "").toLowerCase() === "llamacpp" || enriched.serverType === "llama.cpp";
 
-	// Context window: standard fields, then llama.cpp args/preset, then loaded meta,
-	// then native-endpoint enrichment (llama.cpp /props, oMLX status, Ollama /api/ps, LM Studio)
-	let contextWindow =
+	// Context window: positive runtime args/preset/meta.n_ctx win over generic
+	// context_length (llama.cpp b13432 sets context_length to n_ctx_train even when
+	// --ctx-size is lower; --ctx-size 0 falls through to context_length). For
+	// llama.cpp and llama-swap, native enrichment (/props or /upstream/<member>)
+	// is the authoritative runtime window and also beats proxy/training context_length.
+	const runtimeContext =
+		positive(parseArgValue(args, "--ctx-size")) ??
+		positive(parseArgValue(args, "-c")) ??
+		positive(parsePresetValue(preset, "ctx-size")) ??
+		positive(asRecord(raw.meta).n_ctx) ??
+		null;
+	const catalogContext =
 		tryNum(raw.context_length) ??
 		tryNum(raw.context_window) ??
 		tryNum(raw.max_model_len) ??
 		tryNum(raw.max_context_len) ??
-		tryNum(raw.max_context_length) ??
-		parseArgValue(args, "--ctx-size") ??
-		parsePresetValue(preset, "ctx-size");
-	if (contextWindow === null && raw.meta && typeof raw.meta === "object") {
-		contextWindow = tryNum((raw.meta as Record<string, unknown>).n_ctx);
-	}
-	if (contextWindow === null) contextWindow = enriched.contextWindow ?? null;
+		tryNum(raw.max_context_length);
+	const contextWindow =
+		isLlamaSwap || isLlamaCpp
+			? (enriched.contextWindow ?? runtimeContext ?? catalogContext ?? null)
+			: (runtimeContext ?? catalogContext ?? enriched.contextWindow ?? null);
 
 	// Max output tokens
 	let maxTokens =
@@ -356,13 +384,30 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 		tryNum(raw.max_output_tokens) ??
 		tryNum(raw.max_completion_tokens) ??
 		parseArgValue(args, "--n-predict") ??
+		parseArgValue(args, "--predict") ??
 		parsePresetValue(preset, "n-predict");
 	if (maxTokens === null) maxTokens = enriched.maxTokens ?? null;
 
 	// Reasoning
 	let reasoning: boolean | null = null;
 	if (Array.isArray(raw.capabilities)) reasoning = (raw.capabilities as string[]).includes("reasoning");
-	if (reasoning === null && raw.reasoning !== undefined) reasoning = !!raw.reasoning;
+	if (reasoning === null && raw.reasoning !== undefined) {
+		if (
+			typeof raw.reasoning === "object" &&
+			raw.reasoning !== null &&
+			!Array.isArray(raw.reasoning) &&
+			Array.isArray((raw.reasoning as Record<string, unknown>).supported_efforts)
+		) {
+			// Basalt reports `reasoning: { supported_efforts: [...], default_effort: ... }`.
+			// A model with only "none" has no reasoning control.
+			const active = ((raw.reasoning as Record<string, unknown>).supported_efforts as unknown[]).filter(
+				(v): v is string => typeof v === "string" && v !== "none" && v !== "off",
+			);
+			reasoning = active.length > 0;
+		} else {
+			reasoning = !!raw.reasoning;
+		}
+	}
 	if (reasoning === null) {
 		const budget = parseArgValue(args, "--reasoning-budget") ?? parsePresetValue(preset, "reasoning-budget");
 		if (budget !== null) reasoning = budget !== 0;
@@ -433,9 +478,14 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 
 	// The server fact. A positive sign wins. Without one, a "no" from the server
 	// (a native flag, `model_type: llm`, or a modality list with no image) gives false.
+	// Exception: llama-swap synthesizes text-only `architecture.input_modalities` on
+	// proxy entries (even after unloading a VLM), so a text-only list there is not
+	// an authoritative "no" — leave vision null so enrichment or family decides.
 	let vision: boolean | null = null;
 	if (hasVision) vision = true;
-	else if (enriched.vision === false || rawModelType?.toLowerCase() === "llm" || input !== null) vision = false;
+	else if (enriched.vision === false || rawModelType?.toLowerCase() === "llm" || (input !== null && !isLlamaSwap)) {
+		vision = false;
+	}
 
 	// Thinking controls that the server reports (oMLX status, Ollama, LM Studio, llama.cpp chat template)
 	let thinking: ServerThinkingReport | null = null;
@@ -459,7 +509,7 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 	}
 
 	let loaded = status?.value === "loaded" ? true : status?.value === "unloaded" ? false : undefined;
-	if (loaded === undefined && enriched.loaded === true) loaded = true;
+	if (typeof enriched.loaded === "boolean") loaded = enriched.loaded;
 	const source = String(raw.source ?? (status ? "server args" : "api"));
 
 	const config: ModelConfig = { id, name, contextWindow, maxTokens, reasoning, input, source, loaded, vision, modelType, thinking };
@@ -468,6 +518,7 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 	if (enriched.contextWindowFrom && contextWindow === enriched.contextWindow) {
 		config.contextWindowFrom = enriched.contextWindowFrom;
 	}
+	if (enriched.serverType) config.serverType = enriched.serverType;
 	return config;
 }
 
@@ -535,6 +586,17 @@ function withoutUndefined<T extends object>(value: T): T {
 	return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined)) as T;
 }
 
+function restoreModelEnrichment(
+	model: Record<string, unknown>,
+	earlier: ReadonlyMap<string, ModelEnrichment>,
+): void {
+	const old = earlier.get(String(model.id ?? ""));
+	if (!old) return;
+	const { loaded: _loaded, ...kept } = old;
+	if (kept.contextWindowFrom === "loaded") kept.contextWindowFrom = "last-seen";
+	model[ENRICH_KEY] = { ...kept, ...withoutUndefined(enrichmentOf(model) ?? {}) };
+}
+
 /**
  * A native call failed. Copy the native data of the earlier scan into each
  * model with the same id. A value of this scan wins over an earlier value.
@@ -545,13 +607,7 @@ export function restoreEnrichment(
 	previous: readonly Record<string, unknown>[] | undefined,
 ): void {
 	const earlier = enrichmentById(previous);
-	for (const model of models) {
-		const old = earlier.get(String(model.id ?? ""));
-		if (!old) continue;
-		const { loaded: _loaded, ...kept } = old;
-		if (kept.contextWindowFrom === "loaded") kept.contextWindowFrom = "last-seen";
-		model[ENRICH_KEY] = { ...kept, ...withoutUndefined(enrichmentOf(model) ?? {}) };
-	}
+	for (const model of models) restoreModelEnrichment(model, earlier);
 }
 
 function mergeEnrichment(model: Record<string, unknown>, enrichment: ModelEnrichment): void {
@@ -608,12 +664,144 @@ function positive(value: unknown): number | undefined {
 	return n !== null && n > 0 ? n : undefined;
 }
 
-type NativeAnswer = { state: "ok"; data: Record<string, unknown> } | { state: "missing" | "failed" };
+type NativeAnswer = { state: "ok"; data: Record<string, unknown>; headers?: Headers } | { state: "missing" | "failed" };
 
 /** `failed` when a call failed, else `ok` when a call gave data, else `none`. */
 function enrichmentResult(...answers: NativeAnswer[]): EnrichmentResult {
 	if (answers.some((answer) => answer.state === "failed")) return "failed";
 	return answers.some((answer) => answer.state === "ok") ? "ok" : "none";
+}
+
+function asRecord(v: unknown): Record<string, unknown> {
+	return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+
+function asStrings(v: unknown): string[] | undefined {
+	return Array.isArray(v) ? v.filter((item): item is string => typeof item === "string") : undefined;
+}
+
+/** Match a single-model `/props` payload to the one model in `models` that it describes. */
+function matchPropsTarget(
+	models: Record<string, unknown>[],
+	props: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+	if (models.length === 1) return models[0];
+	const names = new Set<string>();
+	if (typeof props.model_alias === "string" && props.model_alias) names.add(props.model_alias);
+	if (typeof props.model_path === "string" && props.model_path) {
+		const file = props.model_path.split(/[\\/]/).pop() ?? "";
+		if (file) names.add(file).add(file.replace(/\.(?:gguf|basalt)$/i, ""));
+	}
+	return models.find((m) => names.has(String(m.id ?? "")));
+}
+
+/**
+ * Extract thinking controls from Basalt's `/v1/models` `reasoning` object
+ * (`{ supported_efforts, default_effort }`) and `/props` `chat_template_caps`.
+ */
+function buildBasaltEnrichment(
+	rawModel: Record<string, unknown> | undefined,
+	props: Record<string, unknown> | undefined,
+): ModelEnrichment {
+	const e: ModelEnrichment = {};
+	if (props) {
+		const nCtx = positive(asRecord(props.default_generation_settings).n_ctx);
+		if (nCtx !== undefined) e.contextWindow = nCtx;
+		const visionFlag = asRecord(props.modalities).vision;
+		if (typeof visionFlag === "boolean") e.vision = visionFlag;
+	}
+	if (rawModel) {
+		if (e.contextWindow === undefined) {
+			e.contextWindow = positive(rawModel.context_length) ?? positive(asRecord(rawModel.meta).n_ctx);
+		}
+		if (e.vision === undefined) {
+			const modalities = asStrings(asRecord(rawModel.architecture).input_modalities);
+			if (modalities && modalities.length > 0) {
+				e.vision = modalities.some((m) => {
+					const l = m.toLowerCase();
+					return l.includes("image") || l.includes("vision");
+				});
+			}
+		}
+		if (asRecord(rawModel.status).value === "loaded") e.loaded = true;
+	}
+	const caps = props ? asRecord(props.chat_template_caps) : {};
+	const preserveSupported = caps.supports_preserve_reasoning === true;
+	const reasoning = rawModel ? asRecord(rawModel.reasoning) : {};
+	const supportedEfforts = asStrings(reasoning.supported_efforts);
+	if (supportedEfforts !== undefined) {
+		const hasOff = supportedEfforts.includes("none") || supportedEfforts.includes("off");
+		const activeEfforts = supportedEfforts.filter((v) => v !== "none" && v !== "off");
+		const defaultEffort = typeof reasoning.default_effort === "string" ? reasoning.default_effort : null;
+		const defaultOn = defaultEffort !== null && defaultEffort !== "none" && defaultEffort !== "off";
+		e.hasThinkingReport = true;
+		if (activeEfforts.length === 0) {
+			// Model has no reasoning control on Basalt (supported_efforts: ["none"]).
+			e.thinkingDefault = null;
+			e.reasoningEfforts = null;
+			e.preserveThinkingDefault = null;
+		} else if (activeEfforts.length === 1 && hasOff) {
+			// Switch-only model (one thinking-on tier plus "none").
+			e.thinkingDefault = defaultOn;
+			e.reasoningEfforts = null;
+			e.preserveThinkingDefault = preserveSupported ? true : null;
+		} else {
+			e.thinkingDefault = hasOff ? defaultOn : null;
+			e.reasoningEfforts = activeEfforts;
+			e.preserveThinkingDefault = preserveSupported ? true : null;
+		}
+	} else if (caps.supports_reasoning_effort === false) {
+		e.hasThinkingReport = true;
+		e.thinkingDefault = null;
+		e.reasoningEfforts = null;
+		e.preserveThinkingDefault = null;
+	} else if (props && typeof props.chat_template === "string" && props.chat_template.includes("{%")) {
+		// Only parse actual Jinja templates; Basalt's Python encoders put a description string here.
+		e.chatTemplate = props.chat_template;
+	}
+	return e;
+}
+
+/** The llama-swap member id for an entry from `GET /v1/models`, or `null`. */
+function llamaSwapMemberOf(model: Record<string, unknown>): string | null {
+	const ls = asRecord(asRecord(model.meta).llamaswap);
+	if (typeof ls.modelID === "string" && ls.modelID) return ls.modelID;
+	if (ls.type === "model" && typeof model.id === "string" && model.id) return model.id;
+	return null;
+}
+
+/**
+ * Fallback engine inference for an unloaded llama-swap member that has no
+ * cached enrichment yet. Used only when `/running` says the member is not
+ * ready (so `/upstream/<member>` must not be probed).
+ */
+function inferLlamaSwapMemberServerType(
+	member: string,
+	memberModels: readonly Record<string, unknown>[],
+): string | undefined {
+	if (/^basalt(?:[-_.\s]|$)/i.test(member)) return "Basalt";
+	if (/^llama[-_.]?cpp(?:[-_.\s]|$)/i.test(member)) return "llama.cpp";
+	for (const m of memberModels) {
+		const name = String(m.name ?? "");
+		if (/\bbasalt\b/i.test(name)) return "Basalt";
+		if (/\bllama\.cpp\b|\bllama-server\b/i.test(name)) return "llama.cpp";
+	}
+	return undefined;
+}
+
+function isBasaltProps(props: Record<string, unknown>): boolean {
+	if (props.basalt && typeof props.basalt === "object" && !Array.isArray(props.basalt)) return true;
+	return typeof props.build_info === "string" && props.build_info.toLowerCase().startsWith("basalt");
+}
+
+function buildLlamaRouterModelEnrichment(entry: Record<string, unknown>): ModelEnrichment {
+	const cfg = extractModelConfig(entry);
+	const e: ModelEnrichment = { serverType: "llama.cpp" };
+	if (cfg.contextWindow !== null) e.contextWindow = cfg.contextWindow;
+	if (cfg.maxTokens !== null) e.maxTokens = cfg.maxTokens;
+	if (cfg.vision !== null) e.vision = cfg.vision;
+	if (typeof cfg.loaded === "boolean") e.loaded = cfg.loaded;
+	return e;
 }
 
 /**
@@ -645,37 +833,62 @@ export async function enrichModels(
 			if (res.status === 404 || res.status === 405 || res.status === 501) return { state: "missing" };
 			if (!res.ok) return { state: "failed" };
 			const data = (await res.json()) as unknown;
-			return data && typeof data === "object" ? { state: "ok", data: data as Record<string, unknown> } : { state: "failed" };
+			return data && typeof data === "object"
+				? { state: "ok", data: data as Record<string, unknown>, headers: res.headers }
+				: { state: "failed" };
 		} catch {
 			return { state: "failed" };
 		}
 	};
 	const list = (v: unknown): Record<string, unknown>[] =>
 		Array.isArray(v) ? v.filter((item): item is Record<string, unknown> => !!item && typeof item === "object") : [];
-	const record = (v: unknown): Record<string, unknown> =>
-		v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
-	const strings = (v: unknown): string[] | undefined =>
-		Array.isArray(v) ? v.filter((item): item is string => typeof item === "string") : undefined;
+	const record = asRecord;
+	const strings = asStrings;
 	try {
 		if (serverType === "llama.cpp") {
 			// Native /props: the real runtime context, the VLM flag and the chat template.
-			// The answer is for one model only. A router answer is for no model.
+			// The answer is for one model only. A router answer ({ role: "router" }) applies
+			// to no single model — instead probe native GET /models for the full router
+			// catalogue (unloaded models, per-model status.value, status.args and architecture).
 			const answer = await call("/props");
 			if (answer.state !== "ok") return enrichmentResult(answer);
 			const props = answer.data;
-			if (props.role === "router") return "none";
-			let target: Record<string, unknown> | undefined;
-			if (models.length === 1) {
-				target = models[0];
-			} else {
-				const names = new Set<string>();
-				if (typeof props.model_alias === "string" && props.model_alias) names.add(props.model_alias);
-				if (typeof props.model_path === "string" && props.model_path) {
-					const file = props.model_path.split(/[\\/]/).pop() ?? "";
-					if (file) names.add(file).add(file.replace(/\.gguf$/i, ""));
+			if (props.role === "router") {
+				const routerAns = await call("/models");
+				if (routerAns.state !== "ok") return enrichmentResult(routerAns);
+				const byId = new Map<string, Record<string, unknown>>();
+				for (const m of models) {
+					const id = String(m.id ?? "");
+					if (id) byId.set(id, m);
 				}
-				target = models.find((m) => names.has(String(m.id ?? "")));
+				for (const entry of list(routerAns.data.data)) {
+					const id = typeof entry.id === "string" ? entry.id : "";
+					if (!id) continue;
+					const e = buildLlamaRouterModelEnrichment(entry);
+					const existing = byId.get(id);
+					if (existing) {
+						if (entry.status && typeof entry.status === "object" && !Array.isArray(entry.status)) {
+							existing.status = { ...asRecord(existing.status), ...asRecord(entry.status) };
+						}
+						if (
+							!existing.architecture &&
+							entry.architecture &&
+							typeof entry.architecture === "object" &&
+							!Array.isArray(entry.architecture)
+						) {
+							existing.architecture = entry.architecture;
+						}
+						mergeEnrichment(existing, e);
+					} else {
+						const added: Record<string, unknown> = { ...entry };
+						mergeEnrichment(added, e);
+						models.push(added);
+						byId.set(id, added);
+					}
+				}
+				return "ok";
 			}
+			const target = matchPropsTarget(models, props);
 			if (!target) return "none";
 			const gen = props.default_generation_settings as Record<string, unknown> | undefined;
 			const nCtx = gen ? tryNum(gen.n_ctx) : null;
@@ -684,8 +897,156 @@ export async function enrichModels(
 			if (nCtx !== null && nCtx > 0) e.contextWindow = nCtx;
 			if (typeof visionFlag === "boolean") e.vision = visionFlag;
 			if (typeof props.chat_template === "string" && props.chat_template) e.chatTemplate = props.chat_template;
-			if (Object.keys(e).length > 0) mergeEnrichment(target, e);
+			if (Object.keys(e).length > 0) {
+				e.serverType = "llama.cpp";
+				mergeEnrichment(target, e);
+			}
 			return "ok";
+		}
+		if (serverType === "Basalt") {
+			// Native /props: runtime n_ctx, modalities.vision and chat_template_caps
+			// (supports_preserve_reasoning). Combined with /v1/models reasoning.supported_efforts.
+			const answer = await call("/props");
+			const props = answer.state === "ok" && answer.data.role !== "router" ? answer.data : undefined;
+			const propsTarget = props ? matchPropsTarget(models, props) : undefined;
+			for (const m of models) {
+				const e = buildBasaltEnrichment(m, m === propsTarget ? props : undefined);
+				if (Object.keys(e).length > 0) mergeEnrichment(m, e);
+			}
+			return enrichmentResult(answer);
+		}
+		if (serverType === "llama-swap") {
+			// Fail-closed rule (L019): read GET /running first, which starts no engine.
+			// Probe /upstream/<member> ONLY for members that /running lists as "ready".
+			// Never send any request to an unloaded member.
+			const running = await fetchRunningMembers(base, {
+				apiKey,
+				signal: options.signal,
+				timeoutMs: options.nativeTimeoutMs,
+			});
+			if (running.state === "unknown") return "failed";
+			if (running.state !== "llama-swap") return "none";
+
+			const byMember = new Map<string, Record<string, unknown>[]>();
+			for (const m of models) {
+				const member = llamaSwapMemberOf(m);
+				if (!member) continue;
+				const group = byMember.get(member) ?? [];
+				group.push(m);
+				byMember.set(member, group);
+			}
+			const earlier = enrichmentById(options.previous);
+			const answers: NativeAnswer[] = [];
+
+			// Unloaded members: zero network calls. Keep earlier enrichment (without
+			// `loaded`) and infer the underlying engine only when uncached.
+			for (const [member, memberModels] of byMember) {
+				if (running.ready.includes(member)) continue;
+				const inferred = inferLlamaSwapMemberServerType(member, memberModels);
+				for (const m of memberModels) {
+					restoreModelEnrichment(m, earlier);
+					if (!enrichmentOf(m)?.serverType && inferred) mergeEnrichment(m, { serverType: inferred });
+				}
+			}
+
+			// Ready members: probe /upstream/<member>/v1/models and /props in parallel.
+			const readyMembers = [...byMember.keys()].filter((member) => running.ready.includes(member));
+			await Promise.all(
+				readyMembers.map(async (member) => {
+					const memberModels = byMember.get(member) ?? [];
+					const prefix = `/upstream/${encodeURIComponent(member)}`;
+					const [upModelsAns, upPropsAns] = await Promise.all([
+						call(`${prefix}/v1/models`),
+						call(`${prefix}/props`),
+					]);
+					answers.push(upModelsAns, upPropsAns);
+
+					const upModels = upModelsAns.state === "ok" ? list(upModelsAns.data.data) : [];
+					const props = upPropsAns.state === "ok" ? upPropsAns.data : undefined;
+
+					let memberServerType: string | undefined;
+					if (upModelsAns.state === "ok") {
+						const detected = detectServerType(upModelsAns.headers ?? new Headers(), upModels);
+						if (detected !== "OpenAI-compatible") memberServerType = detected;
+					}
+					if (!memberServerType && props) {
+						if (isBasaltProps(props)) memberServerType = "Basalt";
+						else if (props.role === "router" || props.default_generation_settings) memberServerType = "llama.cpp";
+					}
+					if (!memberServerType) memberServerType = inferLlamaSwapMemberServerType(member, memberModels);
+
+					if (memberServerType === "Basalt") {
+						const singleUp = upModels.length === 1 ? upModels[0] : undefined;
+						const propsSingle = props && props.role !== "router" ? props : undefined;
+						for (const m of memberModels) {
+							const id = String(m.id ?? "");
+							const matchedUp =
+								singleUp ??
+								upModels.find((u) => String(u.id ?? "") === id) ??
+								(propsSingle && typeof propsSingle.model_alias === "string"
+									? upModels.find((u) => String(u.id ?? "") === propsSingle.model_alias)
+									: undefined);
+							const e = buildBasaltEnrichment(matchedUp, propsSingle);
+							e.serverType = "Basalt";
+							e.loaded = true;
+							mergeEnrichment(m, e);
+						}
+					} else if (memberServerType === "llama.cpp") {
+						const upById = new Map(upModels.map((u) => [String(u.id ?? ""), u]));
+						const singleProps = props && props.role !== "router" ? props : undefined;
+						const propsTarget = singleProps ? matchPropsTarget(memberModels, singleProps) : undefined;
+						if (props?.role === "router") {
+							const aliases = memberModels.filter((m) => asRecord(asRecord(m.meta).llamaswap).type === "alias");
+							const targets = aliases.length > 0 ? aliases : memberModels;
+							const needsRouterModels = targets.some((m) => {
+								const up = upById.get(String(m.id ?? ""));
+								return !up || !up.status;
+							});
+							if (needsRouterModels) {
+								const routerAns = await call(`${prefix}/models`);
+								answers.push(routerAns);
+								if (routerAns.state === "ok") {
+									for (const entry of list(routerAns.data.data)) {
+										const id = typeof entry.id === "string" ? entry.id : "";
+										if (!id) continue;
+										const prev = upById.get(id);
+										if (!prev) {
+											upById.set(id, entry);
+										} else {
+											upById.set(id, {
+												...prev,
+												...(entry.status && typeof entry.status === "object" && !Array.isArray(entry.status)
+													? { status: { ...asRecord(prev.status), ...asRecord(entry.status) } }
+													: {}),
+												...(!prev.architecture && entry.architecture ? { architecture: entry.architecture } : {}),
+											});
+										}
+									}
+								}
+							}
+						}
+						for (const m of memberModels) {
+							const e: ModelEnrichment = { serverType: "llama.cpp" };
+							if (singleProps && (upModels.length <= 1 || m === propsTarget)) {
+								const nCtx = positive(record(singleProps.default_generation_settings).n_ctx);
+								if (nCtx !== undefined) e.contextWindow = nCtx;
+								const visionFlag = record(singleProps.modalities).vision;
+								if (typeof visionFlag === "boolean") e.vision = visionFlag;
+								if (typeof singleProps.chat_template === "string" && singleProps.chat_template) {
+									e.chatTemplate = singleProps.chat_template;
+								}
+							} else {
+								const up = upById.get(String(m.id ?? ""));
+								if (up) Object.assign(e, buildLlamaRouterModelEnrichment(up));
+							}
+							mergeEnrichment(m, e);
+						}
+					} else if (memberServerType) {
+						for (const m of memberModels) mergeEnrichment(m, { serverType: memberServerType });
+					}
+				}),
+			);
+			return enrichmentResult(...answers);
 		}
 		if (serverType === "oMLX") {
 			// Extended /v1/models/status: effective context, per-model max tokens,

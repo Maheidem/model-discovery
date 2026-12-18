@@ -24,13 +24,11 @@
 ```
 
 - Always **one element** on a single-model server. `meta` can be `null` while loading.
-- ⚠️ **No runtime context length.** `meta.n_ctx_train` is the *training* context, not the
-  server's `--ctx-size` — the plugin correctly does not read it. Result: context window
-  falls back to the 128000 default. **Gap #1.**
+- `meta.n_ctx_train` is the *training* context, not the server's `--ctx-size` — the plugin does not read `meta.n_ctx_train`. Since `0.7.0` single-model servers get the real runtime context from `GET /props` (`default_generation_settings.n_ctx`), and since `0.15.0` runtime `--ctx-size` / `-c`, preset `ctx-size`, `meta.n_ctx`, and `/props` beat `context_length` (while `--ctx-size 0` falls through to `context_length`).
 
-### `GET /props` (native, read-only by default)
+### `GET /props` (native, read-only by default — probed since `0.7.0`)
 
-Rich server-global state the plugin ignores today:
+Single-model servers expose runtime state via `GET /props`, which the plugin probes during enrichment:
 
 ```json
 {
@@ -50,25 +48,23 @@ Rich server-global state the plugin ignores today:
 }
 ```
 
-- `n_ctx` here is the **real** runtime context → fixes Gap #1 for single-model servers.
-- `modalities.vision` is a more reliable VLM signal than `--mmproj` sniffing.
-- `chat_template_caps` can indicate thinking support (see `common/jinja/caps.h` upstream).
+- `n_ctx` here is the **real** runtime context (matched only to the single model, or by `model_alias` / `model_path` basename; ignored when `role: "router"`).
+- `modalities.vision` is the authoritative VLM flag.
+- `chat_template` is read for thinking-control detection.
 
-### `GET /models` (native, multi-model router)
+### `GET /models` (native, multi-model router — probed since `0.15.0`)
 
 ```json
 { "data": [{
   "id": "ggml-org/gemma-3-4b-it-GGUF:Q4_K_M",
   "path": "/.../gemma.gguf",
   "status": { "value": "loaded|unloaded|loading|sleeping",
-              "args": ["llama-server", "-ctx", "4096"], "failed": false, "exit_code": 0 },
+              "args": ["llama-server", "--ctx-size", "4096"], "failed": false, "exit_code": 0 },
   "architecture": { "input_modalities": ["text","image"], "output_modalities": ["text"] }
 }]}
 ```
 
-- **This is the shape the plugin already parses** (`status.args`, `architecture.input_modalities`,
-  `status.value` → `[loaded]` flag). It only gets it when a router's `/v1/models` forwards
-  these fields; a plain single-model server's `/v1/models` does not.
+- When `GET /props` returns `{ "role": "router" }`, the plugin probes `GET /models` (strictly read-only; never loads models) to append any unloaded models omitted by `/v1/models` and merge per-model `status` (`value`, `args` incl. `--ctx-size` / `-c` / `--mmproj` / `--reasoning-budget`, `preset`) and `architecture`. Behind a mixed `llama-swap` source, a ready `llama.cpp` router member falls back to `GET /upstream/<member>/models` whenever `/upstream/<member>/v1/models` omits unloaded aliases or `status`.
 - `?reload=1` refreshes from sources; `POST /models/load`, `POST /models/unload`,
   `GET /models/sse` (events), `POST /models` (download from source), `DELETE /models`.
 
@@ -113,11 +109,10 @@ Token counting: `POST /v1/chat/completions/input_tokens`, `POST /v1/responses/in
 
 ## Gaps / tuning work
 
-> **Status 0.7.0:** `/props` is now probed (enrichment) — runtime `n_ctx` and
-> `modalities.vision` feed the context/vision detection chains.
+> **Status 0.7.0:** `/props` is probed during enrichment — runtime `n_ctx`, `modalities.vision`, and `chat_template` feed context, vision, and thinking detection.
+>
+> **Status 0.15.0:** Multi-model router mode (`GET /props` returning `role: "router"`) now probes `GET /models` (direct and ready `llama-swap` members) so unloaded models and per-model `status.args` / `status.preset` / `architecture` are discovered without loading models; positive runtime `--ctx-size` / `-c` / preset `ctx-size` / `meta.n_ctx` / `/props` beat training `context_length`.
 
-1. **Router mode**: probe `GET /models` for the full catalogue (unloaded models visible,
-   per-model `status.args` already parsed).
-2. Consider `GET /health` for the re-scan "last success" UX and `/metrics` for a future
+1. Consider `GET /health` for the re-scan "last success" UX and `/metrics` for a future
    "is it actually busy" indicator.
-3. Keep the existing `repeat_penalty` wire key (llama.cpp expects `repeat_penalty`).
+2. Keep the existing `repeat_penalty` wire key (llama.cpp expects `repeat_penalty`).

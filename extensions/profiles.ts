@@ -70,6 +70,7 @@ export interface ModelProfile {
 }
 
 export type RepetitionPenaltyWireKey = "repetition_penalty" | "repeat_penalty";
+export type PreserveThinkingWireKey = "preserve_thinking" | "preserve_reasoning";
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export type ThinkingLevelMap = Partial<Record<ThinkingLevel, string | null>>;
@@ -137,6 +138,8 @@ export interface ProfileExpansionOptions {
 	serverType?: string;
 	/** Thinking plan of each base model, keyed by the base model id. */
 	plans?: ReadonlyMap<string, ModelThinkingPlan>;
+	/** Per-model wire options for mixed proxies (for example llama-swap serving Basalt + llama.cpp). */
+	levelOptionsByModel?: ReadonlyMap<string, LevelParamOptions>;
 }
 
 export interface ProfileExpansion<T extends ProfileCapableModel> {
@@ -278,6 +281,7 @@ export function repetitionPenaltyKeyForServer(serverType: string): RepetitionPen
 		case "llama.cpp":
 		case "LM Studio":
 			return "repeat_penalty";
+		case "Basalt":
 		case "oMLX":
 		case "vLLM":
 		case "SGLang":
@@ -289,6 +293,14 @@ export function repetitionPenaltyKeyForServer(serverType: string): RepetitionPen
 			// best-effort fallback for unknown/OpenAI-compatible servers.
 			return "repetition_penalty";
 	}
+}
+
+/**
+ * The wire key for `preserve_thinking` inside `chat_template_kwargs`.
+ * Basalt reads `preserve_reasoning` and ignores `preserve_thinking` (verified 2026-12-17).
+ */
+export function preserveThinkingKeyForServer(serverType?: string): PreserveThinkingWireKey {
+	return serverType === "Basalt" ? "preserve_reasoning" : "preserve_thinking";
 }
 
 /**
@@ -516,7 +528,13 @@ export function buildLevelParams(
 		else if (kwargs.enable_thinking === true) effort = TOP_LEVEL_THINKING_ON;
 		if (effort !== undefined) params.reasoning_effort = effort;
 	} else if (Object.keys(kwargs).length > 0) {
-		params.chat_template_kwargs = kwargs;
+		const wireKwargs: Record<string, unknown> = { ...kwargs };
+		const preserveKey = preserveThinkingKeyForServer(options.serverType);
+		if (preserveKey !== "preserve_thinking" && wireKwargs.preserve_thinking !== undefined) {
+			wireKwargs[preserveKey] = wireKwargs.preserve_thinking;
+			delete wireKwargs.preserve_thinking;
+		}
+		params.chat_template_kwargs = wireKwargs;
 	}
 	return params;
 }
@@ -587,6 +605,7 @@ export function expandModelProfiles<T extends ProfileCapableModel>(
 
 	for (const base of baseModels) {
 		const plan = options.plans?.get(base.id);
+		const modelLevelOptions = options.levelOptionsByModel?.get(base.id) ?? levelOptions;
 		const rawProfiles: unknown = profilesByModel?.[base.id];
 		if (rawProfiles === undefined) continue;
 		if (!Array.isArray(rawProfiles)) {
@@ -634,7 +653,7 @@ export function expandModelProfiles<T extends ProfileCapableModel>(
 				samplingParams: {
 					...base.samplingParams,
 					model: base.id,
-					...buildLevelParams(profile, plan?.controls, levelOptions),
+					...buildLevelParams(profile, plan?.controls, modelLevelOptions),
 				},
 				// A preset with thinking values is fixed at each level. A sampling-only
 				// preset keeps the thinking of the base model at each level.
@@ -698,6 +717,7 @@ export function expandAdaptiveProfileRouters<T extends ProfileCapableModel>(
 			continue;
 		}
 		const plan = options.plans?.get(base.id);
+		const modelLevelOptions = options.levelOptionsByModel?.get(base.id) ?? levelOptions;
 		const routes = analysis.routes;
 		// A model with no thinking control keeps the reasoning flag of the base model and offers "off" only.
 		const noControl = plan !== undefined && !plan.controls.toggle && plan.controls.efforts.length === 0;
@@ -710,7 +730,7 @@ export function expandAdaptiveProfileRouters<T extends ProfileCapableModel>(
 			compat: extensionThinkingCompat(base.compat),
 			samplingParams: { ...base.samplingParams, model: base.id },
 			samplingParamsByThinkingLevel: Object.fromEntries(
-				THINKING_LEVELS.map((level) => [level, buildLevelParams(routes[level], plan?.controls, levelOptions)]),
+				THINKING_LEVELS.map((level) => [level, buildLevelParams(routes[level], plan?.controls, modelLevelOptions)]),
 			),
 		} as T & ProfileCapableModel);
 		usedModelIds.add(aliasId);

@@ -60,9 +60,14 @@ test("detects servers from headers first", () => {
 	}
 });
 
-test("detects oMLX and llama.cpp from owned_by fallback", () => {
+test("detects oMLX, Basalt, llama.cpp and llama-swap from owned_by and body fingerprints", () => {
 	assert.equal(detectServerType(new Headers({}), [{ id: "m", owned_by: "omlx" }]), "oMLX");
+	assert.equal(detectServerType(new Headers({}), [{ id: "m", owned_by: "basalt" }]), "Basalt");
+	assert.equal(detectServerType(new Headers({ server: "basalt/0.8.0" }), []), "Basalt");
+	assert.equal(detectServerType(new Headers({}), [{ id: "m", basalt: { gpus: 1 } }]), "Basalt");
 	assert.equal(detectServerType(new Headers({}), [{ id: "m.gguf", owned_by: "llamacpp" }]), "llama.cpp");
+	assert.equal(detectServerType(new Headers({}), [{ id: "m", owned_by: "llama-swap" }]), "llama-swap");
+	assert.equal(detectServerType(new Headers({}), [{ id: "m", meta: { llamaswap: { type: "model" } } }]), "llama-swap");
 });
 
 test("detects MTPLX from the capability field on /v1/models entries", () => {
@@ -439,4 +444,247 @@ test("fetchModels: a 404 on the native endpoint never fails the scan", async () 
 	assert.equal(serverType, "Ollama");
 	assert.equal(extractModelConfig(models[0]).contextWindow, null);
 	await close();
+});
+
+test("Basalt: /props enriches runtime context, vision and preserve_reasoning capability", async () => {
+	const { url, close } = await jsonServer({
+		"/v1/models": {
+			object: "list",
+			data: [
+				{
+					id: "qwen4-35b",
+					owned_by: "basalt",
+					status: { value: "loaded" },
+					reasoning: { supported_efforts: ["max", "high", "low", "none"], default_effort: "high" },
+					basalt: { gpus: 1, kv: "int8" },
+				},
+			],
+		},
+		"/props": {
+			default_generation_settings: { n_ctx: 1000000 },
+			model_alias: "qwen4-35b",
+			chat_template: "qwen4 encoder (serve/models/qwen4_encoding.py)",
+			modalities: { vision: true, video: true },
+			chat_template_caps: { supports_reasoning_effort: true, supports_preserve_reasoning: true },
+			build_info: "basalt 0.8.0",
+			basalt: { version: "0.8.0" },
+		},
+	});
+	try {
+		const { models, serverType, enrichment } = await fetchModels(url);
+		assert.equal(serverType, "Basalt");
+		assert.equal(enrichment, "ok");
+		const cfg = extractModelConfig(models[0]);
+		assert.equal(cfg.contextWindow, 1000000);
+		assert.equal(cfg.vision, true);
+		assert.deepEqual(cfg.input, ["text", "image"]);
+		assert.equal(cfg.loaded, true);
+		assert.equal(cfg.reasoning, true);
+		assert.deepEqual(cfg.thinking, {
+			thinkingDefault: true,
+			preserveThinkingDefault: true,
+			reasoningEfforts: ["max", "high", "low"],
+		});
+	} finally {
+		await close();
+	}
+});
+
+test("Basalt: reasoning object with only none reports reasoning false", () => {
+	const cfg = extractModelConfig({
+		id: "plain-model",
+		owned_by: "basalt",
+		reasoning: { supported_efforts: ["none"], default_effort: null },
+	});
+	assert.equal(cfg.reasoning, false);
+});
+
+test("llama.cpp b13432: runtime --ctx-size, preset ctx-size, meta.n_ctx and /props beat training context_length", async () => {
+	// Direct router entry: context_length = n_ctx_train (1M), --ctx-size = 204800.
+	const inkling = extractModelConfig({
+		id: "inkling-2-mini",
+		owned_by: "llamacpp",
+		context_length: 1048576,
+		status: { value: "loaded", args: ["--ctx-size", "204800"] },
+	});
+	assert.equal(inkling.contextWindow, 204800);
+
+	// Preset string ctx-size beats context_length.
+	const presetOnly = extractModelConfig({
+		id: "qwen3.8-27b",
+		owned_by: "llamacpp",
+		context_length: 262144,
+		status: { value: "unloaded", preset: "ctx-size = 204800\ntemp = 1.0" },
+	});
+	assert.equal(presetOnly.contextWindow, 204800);
+
+	// meta.n_ctx beats context_length.
+	const metaOnly = extractModelConfig({
+		id: "qwen3.8-27b",
+		owned_by: "llamacpp",
+		context_length: 262144,
+		meta: { n_ctx: 131072 },
+	});
+	assert.equal(metaOnly.contextWindow, 131072);
+
+	// --ctx-size 0 means "use training context" and must fall through to context_length.
+	const zeroCtx = extractModelConfig({
+		id: "gemma4-26b",
+		owned_by: "llamacpp",
+		context_length: 262144,
+		status: { value: "loaded", args: ["--ctx-size", "0"] },
+	});
+	assert.equal(zeroCtx.contextWindow, 262144);
+
+	// Single-model /props n_ctx also beats context_length (even without owned_by).
+	const { url, close } = await jsonServer({
+		"/props": {
+			default_generation_settings: { n_ctx: 65536 },
+			modalities: { vision: true },
+		},
+	});
+	try {
+		const models = [{ id: "qwen3.8-27b", context_length: 262144 }];
+		await enrichModels(url, undefined, "llama.cpp", models);
+		assert.equal(extractModelConfig(models[0]).contextWindow, 65536);
+	} finally {
+		await close();
+	}
+});
+
+test("llama.cpp router: probes GET /models to list unloaded models and enrich status.args", async () => {
+	const seen: string[] = [];
+	const { url, close } = await jsonServer({
+		"/props": (req: IncomingMessage) => {
+			seen.push(req.url ?? "");
+			return { role: "router" };
+		},
+		"/models": (req: IncomingMessage) => {
+			seen.push(req.url ?? "");
+			return {
+				object: "list",
+				data: [
+					{
+						id: "qwen3.8-27b",
+						owned_by: "llamacpp",
+						context_length: 262144,
+						status: { value: "loaded", args: ["llama-server", "--ctx-size=204800", "--mmproj", "mmproj.gguf"] },
+					},
+					{
+						id: "gemma4-26b",
+						path: "/models/gemma4-26b.gguf",
+						status: { value: "unloaded", args: ["llama-server", "-c", "131072", "--reasoning-budget", "0"] },
+						architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+					},
+					{
+						id: "inkling-2-mini",
+						owned_by: "llamacpp",
+						status: { value: "unloaded", preset: "ctx-size = 65536\nn-predict = 8192" },
+					},
+				],
+			};
+		},
+	});
+	try {
+		// /v1/models returned only the loaded model without status details.
+		const models: Record<string, unknown>[] = [{ id: "qwen3.8-27b", owned_by: "llamacpp", context_length: 262144 }];
+		const result = await enrichModels(url, undefined, "llama.cpp", models);
+		assert.equal(result, "ok");
+		assert.deepEqual(seen, ["/props", "/models"]);
+		assert.deepEqual(
+			models.map((m) => m.id),
+			["qwen3.8-27b", "gemma4-26b", "inkling-2-mini"],
+		);
+
+		const qwen = extractModelConfig(models[0]);
+		assert.equal(qwen.contextWindow, 204800);
+		assert.equal(qwen.vision, true);
+		assert.equal(qwen.loaded, true);
+		assert.equal(qwen.serverType, "llama.cpp");
+
+		const gemma = extractModelConfig(models[1]);
+		assert.equal(gemma.contextWindow, 131072);
+		assert.equal(gemma.vision, true);
+		assert.equal(gemma.loaded, false);
+		assert.equal(gemma.reasoning, false);
+		assert.equal(gemma.source, "server args");
+		assert.equal(gemma.serverType, "llama.cpp");
+
+		const inkling = extractModelConfig(models[2]);
+		assert.equal(inkling.contextWindow, 65536);
+		assert.equal(inkling.maxTokens, 8192);
+		assert.equal(inkling.loaded, false);
+		assert.equal(inkling.serverType, "llama.cpp");
+	} finally {
+		await close();
+	}
+});
+
+test("llama.cpp router: fetchModels populates unloaded models even when /v1/models is empty", async () => {
+	const server = createServer((req, res) => {
+		const headers: Record<string, string> = { "Content-Type": "application/json", Server: "llama.cpp" };
+		if (req.url === "/v1/models") {
+			res.writeHead(200, headers);
+			res.end(JSON.stringify({ object: "list", data: [] }));
+			return;
+		}
+		if (req.url === "/props") {
+			res.writeHead(200, headers);
+			res.end(JSON.stringify({ role: "router" }));
+			return;
+		}
+		if (req.url === "/models") {
+			res.writeHead(200, headers);
+			res.end(
+				JSON.stringify({
+					object: "list",
+					data: [
+						{
+							id: "gemma4-e4b",
+							status: { value: "unloaded", args: ["llama-server", "--ctx-size", "32768"] },
+						},
+					],
+				}),
+			);
+			return;
+		}
+		res.writeHead(404, headers);
+		res.end(JSON.stringify({ error: "not found" }));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const { port } = server.address() as AddressInfo;
+	try {
+		const scan = await fetchModels(`http://127.0.0.1:${port}`);
+		assert.equal(scan.serverType, "llama.cpp");
+		assert.equal(scan.enrichment, "ok");
+		assert.equal(scan.models.length, 1);
+		const cfg = extractModelConfig(scan.models[0]);
+		assert.equal(cfg.id, "gemma4-e4b");
+		assert.equal(cfg.contextWindow, 32768);
+		assert.equal(cfg.loaded, false);
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+});
+
+test("llama.cpp single-model server: does NOT probe GET /models", async () => {
+	const seen: string[] = [];
+	const { url, close } = await jsonServer({
+		"/props": (req: IncomingMessage) => {
+			seen.push(req.url ?? "");
+			return { default_generation_settings: { n_ctx: 16384 }, modalities: { vision: false } };
+		},
+		"/models": (req: IncomingMessage) => {
+			seen.push(req.url ?? "");
+			return { data: [] };
+		},
+	});
+	try {
+		const models = [{ id: "single-model" }];
+		const result = await enrichModels(url, undefined, "llama.cpp", models);
+		assert.equal(result, "ok");
+		assert.deepEqual(seen, ["/props"]);
+	} finally {
+		await close();
+	}
 });

@@ -9,6 +9,7 @@ import {
 	expandAdaptiveProfileRouters,
 	expandModelProfiles,
 	migrateLegacyProfileRouting,
+	preserveThinkingKeyForServer,
 	profileModelId,
 	filterChatTemplateKwargs,
 	LEGACY_THINKING_LEVEL_MAP,
@@ -600,4 +601,85 @@ test("skips invalid, duplicate, colliding, and orphaned profiles without droppin
 	assert.ok(result.warnings.some((warning) => warning.includes("collides")));
 	assert.ok(result.warnings.some((warning) => warning.includes("Invalid profile")));
 	assert.ok(result.warnings.some((warning) => warning.includes('missing model "missing"')));
+});
+
+test("Basalt wire translation: repetition_penalty and preserve_reasoning (true and false)", () => {
+	assert.equal(repetitionPenaltyKeyForServer("Basalt"), "repetition_penalty");
+	assert.equal(repetitionPenaltyKeyForServer("llama.cpp"), "repeat_penalty");
+	assert.equal(preserveThinkingKeyForServer("Basalt"), "preserve_reasoning");
+	assert.equal(preserveThinkingKeyForServer("llama.cpp"), "preserve_thinking");
+	assert.equal(preserveThinkingKeyForServer("oMLX"), "preserve_thinking");
+
+	const controls: ThinkingControls = { toggle: true, efforts: ["low", "high", "max"], preserveThinking: true };
+	const keepOn = buildLevelParams(
+		{
+			chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: true },
+			sampling: { temperature: 1, repetitionPenalty: 1.05 },
+		},
+		controls,
+		{ serverType: "Basalt", repetitionPenaltyKey: repetitionPenaltyKeyForServer("Basalt") },
+	);
+	assert.deepEqual(keepOn, {
+		temperature: 1,
+		repetition_penalty: 1.05,
+		chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high", preserve_reasoning: true },
+	});
+
+	const keepOff = buildLevelParams(
+		{
+			chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "low", preserve_thinking: false },
+			sampling: { repetitionPenalty: 1.1 },
+		},
+		controls,
+		{ serverType: "Basalt", repetitionPenaltyKey: repetitionPenaltyKeyForServer("Basalt") },
+	);
+	assert.deepEqual(keepOff, {
+		repetition_penalty: 1.1,
+		chat_template_kwargs: { enable_thinking: true, reasoning_effort: "low", preserve_reasoning: false },
+	});
+
+	// Non-Basalt servers keep preserve_thinking and repeat_penalty for llama.cpp.
+	const llama = buildLevelParams(
+		{
+			chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: true },
+			sampling: { repetitionPenalty: 1.05 },
+		},
+		controls,
+		{ serverType: "llama.cpp", repetitionPenaltyKey: repetitionPenaltyKeyForServer("llama.cpp") },
+	);
+	assert.deepEqual(llama, {
+		repeat_penalty: 1.05,
+		chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: true },
+	});
+});
+
+test("levelOptionsByModel gives distinct wire keys to Basalt and llama.cpp models on one mixed source", () => {
+	const basaltModel = { ...baseModel, id: "qwen4-35b", name: "qwen4-35b" };
+	const llamaModel = { ...baseModel, id: "qwen3.8-27b", name: "qwen3.8-27b" };
+	const preset: ModelProfile = {
+		slug: "tuned",
+		chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: false },
+		sampling: { repetitionPenalty: 1.08 },
+	};
+	const levelOptionsByModel = new Map([
+		["qwen4-35b", { serverType: "Basalt", repetitionPenaltyKey: "repetition_penalty" as const }],
+		["qwen3.8-27b", { serverType: "llama.cpp", repetitionPenaltyKey: "repeat_penalty" as const }],
+	]);
+	const expanded = expandModelProfiles(
+		[basaltModel, llamaModel],
+		{ "qwen4-35b": [preset], "qwen3.8-27b": [preset] },
+		{ serverType: "llama-swap", repetitionPenaltyKey: "repetition_penalty", levelOptionsByModel },
+	);
+	const basaltAlias = expanded.models.find((m) => m.id === "qwen4-35b@tuned");
+	const llamaAlias = expanded.models.find((m) => m.id === "qwen3.8-27b@tuned");
+	assert.deepEqual(basaltAlias?.samplingParams, {
+		model: "qwen4-35b",
+		repetition_penalty: 1.08,
+		chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high", preserve_reasoning: false },
+	});
+	assert.deepEqual(llamaAlias?.samplingParams, {
+		model: "qwen3.8-27b",
+		repeat_penalty: 1.08,
+		chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: false },
+	});
 });

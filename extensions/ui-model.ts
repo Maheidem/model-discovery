@@ -165,7 +165,7 @@ export function buildDiagnosticsLines(
 			const config = extractModelConfig(raw);
 			// A value from another model is an estimate. The report shows measured values only.
 			if (config.contextWindowFrom === "other-model") continue;
-			const warning = contextLimitWarning(serverType, config);
+			const warning = contextLimitWarning(config.serverType ?? serverType, config);
 			if (warning) lines.push(`  ${config.id}: ${warning}`);
 		}
 		for (const invalid of getInvalidModelProfiles(provider)) {

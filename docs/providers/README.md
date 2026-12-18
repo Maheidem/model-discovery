@@ -9,13 +9,15 @@ mlx-lm / MTPLX) the server source code.
 > the git repo, next to the code.
 >
 > The Ollama and LM Studio pages were written again on 2026-11-27 from the answers of live
-> servers. The other pages have the research of 2026-08-28.
+> servers. The Basalt page was written on 2026-12-17 from live captures on Basalt 0.8.0.
+> The other pages have the research of 2026-08-28.
 
 ## Providers covered
 
 | Provider | Default port | Doc | Plugin status today |
 | --- | --- | --- | --- |
-| llama.cpp (`llama-server`) | 8080 | [llama-cpp.md](llama-cpp.md) | ✅ detected + `/props` enrichment |
+| llama.cpp (`llama-server`) | 8080 | [llama-cpp.md](llama-cpp.md) | ✅ detected + `/props` & router `/models` enrichment |
+| Basalt (`jesdga95/basalt`) | 8084 | [basalt.md](basalt.md) | ✅ detected (direct and behind mixed `llama-swap`) + `/props` & `reasoning.supported_efforts` enrichment + `repetition_penalty` & `preserve_reasoning` wire keys |
 | vLLM | 8000 | [vllm.md](vllm.md) | ✅ detected, metadata gap |
 | Ollama | 11434 | [ollama.md](ollama.md) | ✅ detected (also through a proxy) + `/api/tags`, `/api/ps`, `/api/show` enrichment; OpenAI sampling fields only |
 | LM Studio | 1234 | [lm-studio.md](lm-studio.md) | ✅ detected (also through a proxy) + `/api/v0/models`, `/api/v1/models` enrichment |
@@ -30,17 +32,19 @@ mlx-lm / MTPLX) the server source code.
 1. **Probe** `GET {baseUrl}/v1/models` with optional `Authorization: Bearer` — hard failure
    on anything but a 200 with a `data: [{ id, ... }]` array.
 2. **Detect server type** (`detectServerType`):
-   - `Server` header containing `llama-cpp`/`llama.cpp`, `ollama`, `vllm`, `sglang`,
+   - `Server` header containing `llama-cpp`/`llama.cpp`, `basalt`, `ollama`, `vllm`, `sglang`,
      `lm-studio`/`lmstudio`, `omlx`; `X-Powered-By: omlx`
-   - `owned_by` fallbacks: `omlx`, `vllm`, `llamacpp`, `organization_owner` (LM Studio), `library` (Ollama)
-   - **`capability` field on `/v1/models` entries → MTPLX** (0.7.0)
+   - `owned_by` fallbacks: `omlx`, `basalt`, `vllm`, `llamacpp`, `llama-swap`, `organization_owner` (LM Studio), `library` (Ollama)
+   - body fingerprints: `basalt` object -> Basalt; `meta.llamaswap` -> llama-swap; **`capability` field on `/v1/models` entries → MTPLX** (0.7.0)
    - model ids containing `:` → Ollama
    - else `OpenAI-compatible`
 3. **Native-endpoint enrichment** (`enrichModels`) — one best-effort pass, fills
    only what `/v1/models` omitted, never fails the scan (1 s timeout for each call; 30 s for a
    scan that the user starts for one source). The result is `ok`, `failed` or `none`. After
    `failed`, each model with the same id keeps the native values of the earlier scan:
-   - llama.cpp `GET /props` → runtime `n_ctx` + `modalities.vision`
+   - llama.cpp `GET /props` → runtime `n_ctx`, `modalities.vision` and `chat_template` (single-model); when `role: "router"`, probes `GET /models` for unloaded models and per-model `status.args`/`status.preset`/`architecture`
+   - Basalt `GET /props` + `/v1/models` `reasoning.supported_efforts` → runtime `n_ctx`, `modalities.vision`, thinking controls, and `supports_preserve_reasoning`
+   - llama-swap `GET /running` (fail closed) → probes `/upstream/<member>/v1/models` and `/props` only for ready members; enriches Basalt / llama.cpp members and keeps per-model `serverType` so mixed sources send the right wire keys without waking unloaded members
    - oMLX `GET /v1/models/status` → effective `max_context_window`, `max_tokens`,
      `loaded`, `thinking_default` (matched by physical id *and* user alias)
    - Ollama `GET /api/ps` → loaded set and the context of each load; `GET /api/tags` →
@@ -67,8 +71,9 @@ mlx-lm / MTPLX) the server source code.
    - oMLX: `thinkingFormat: "qwen-chat-template"`, `supportsReasoningEffort: true`
 6. **Profiles** (0.6.0): named thinking/sampling bundles; wire key for repetition penalty
    is chosen by server type (`repeat_penalty` for llama.cpp/LM Studio,
-   `repetition_penalty` for oMLX/vLLM/SGLang and generic servers). Ollama gets no `top_k`,
-   no `min_p` and no repetition penalty.
+   `repetition_penalty` for Basalt/oMLX/vLLM/SGLang and generic servers). Ollama gets no `top_k`,
+   no `min_p` and no repetition penalty. For Basalt, `preserve_thinking` is sent as
+   `chat_template_kwargs.preserve_reasoning`.
 7. **llama-swap members**: for a source URL with `/upstream/<member>`, a background scan
    first reads `GET {origin}/running`. The scan runs only when `/running` lists the member as
    ready. A timeout, a network error, HTTP 404, another status or a body that is not a
@@ -91,6 +96,14 @@ mlx-lm / MTPLX) the server source code.
 | 5 | LM Studio | `/api/v0/models` and `/api/v1/models` give the load state, the loaded context, the maximum context, the model type, image input and the thinking options. Helper files are hidden. |
 | 11 | llama-swap | A background scan of `/upstream/<member>` runs only when `GET /running` lists the member as ready. |
 
+## Done in 0.15.0 (Basalt and mixed llama-swap)
+
+| # | Provider | What changed |
+| --- | --- | --- |
+| 12 | Basalt | Detected via `owned_by: "basalt"`, `basalt` object, or `Server` header. Enriched via `/props` (`n_ctx`, `modalities.vision`, `chat_template_caps.supports_preserve_reasoning`) and `/v1/models` `reasoning.supported_efforts`. Sends `repetition_penalty` and `chat_template_kwargs.preserve_reasoning`. |
+| 13 | llama-swap (mixed) | Detected via `owned_by: "llama-swap"` or `meta.llamaswap`. Reads `GET /running` fail-closed and probes `/upstream/<member>/v1/models` + `/props` (plus router `/models` fallback) only for ready members, assigning per-model `serverType` so Basalt and llama.cpp models on the same source use their own wire keys without waking unloaded members. |
+| 14 | llama.cpp (router) | When `GET /props` reports `role: "router"`, probes `GET /models` (read-only) to list unloaded models omitted by `/v1/models` and merge per-model `status.value`, `status.args` (`--ctx-size`, `-c`, `--mmproj`, `--reasoning-budget`), `status.preset`, and `architecture`. |
+
 All enrichment is silent best-effort. A missing endpoint (HTTP 404, 405 or 501) adds no
 data. A failed call (a timeout, a connection error, another status) keeps the native values
 of the earlier scan for each model with the same id. `tests/enrichment.test.ts` and
@@ -104,7 +117,6 @@ of the earlier scan for each model with the same id. `tests/enrichment.test.ts` 
 | 7 | mlx-lm | No detection signal, zero metadata | needs a **manual server-type field** in the TUI (would also help Jan/LocalAI/KoboldCpp/TGI) |
 | 8 | SGLang | thinking via `chat_template_kwargs` + `--reasoning-parser` not advertised | map `reasoning_content` support per parser like oMLX's Qwen special-case (TUI toggle) |
 | 9 | Ollama | The OpenAI layer maps only `temperature`, `top_p`, `presence_penalty`, `frequency_penalty` | **native `/api/chat`** accepts all sampling values in `options` — a backend migration, not a config flip |
-| 10 | llama.cpp | multi-model router: `GET /models` (unloaded models, per-model `status.args`) not probed | the shapes are already parsed when a router forwards them through `/v1/models` |
 
 ## Conventions used in the per-provider docs
 

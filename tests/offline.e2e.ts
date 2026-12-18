@@ -730,11 +730,17 @@ test("reduced profile: no request has an effort that the server does not report"
 		}
 		assert.deepEqual(efforts, [undefined, "low", "low", "low"]);
 
-		// The stored preset has the effort "xhigh". The model does not accept it, so the alias does not send it.
+		// v0.14.0 auto-rewrite: the stale preset "deep" asked for "xhigh" which the
+		// server does not accept, so registration drops it and rewrites to the
+		// bundled presets + adaptive alias. No level ever sends "xhigh".
+		const listed = await runPi(fixture.home, "reduced");
+		assert.deepEqual(listedModels(listed.stdout, "reduced").map((row) => row.id), [model.id, `${model.id}@adaptive`]);
+		const adaptiveEfforts: unknown[] = [];
 		for (const level of LEVELS) {
-			await runInference(fixture.home, "reduced", `${model.id}@deep`, level);
-			assert.deepEqual(controlled(mock.lastChat()), { chat_template_kwargs: { enable_thinking: true }, temperature: 1 }, `fixed alias at ${level}`);
+			await runInference(fixture.home, "reduced", `${model.id}@adaptive`, level);
+			adaptiveEfforts.push((mock.lastChat().chat_template_kwargs as Body).reasoning_effort);
 		}
+		assert.deepEqual(adaptiveEfforts, [undefined, "low", "low", "low"]);
 	} finally {
 		await mock.close();
 		fixture.cleanup();
@@ -1147,9 +1153,11 @@ async function requestAt(home: string, mock: FakeServer, provider: string, model
  * sampling (temperature 1) and the real model id.
  */
 async function assertNoThinkingField(source: string, id: string, mock: FakeServer): Promise<void> {
-	// An older stored preset with thinking values. The engine refuses them (Ollama: HTTP 400 "does not support thinking").
+	// An older stored preset with thinking values (auto-rewritten away in 0.14.0)
+	// plus a valid custom sampling-only preset (kept by the rewrite).
 	const stale = { slug: "stale", chatTemplateKwargs: { reasoning_effort: "high", preserve_thinking: true }, sampling: { temperature: 0.9 }, exposeAsModel: true };
-	const fixture = makeHome([{ name: source, baseUrl: mock.baseUrl, modelProfiles: { [id]: [stale] } }]);
+	const warm = { slug: "warm", sampling: { temperature: 0.9 }, exposeAsModel: true };
+	const fixture = makeHome([{ name: source, baseUrl: mock.baseUrl, modelProfiles: { [id]: [stale, warm] } }]);
 	const logPath = join(fixture.home, "wire.jsonl");
 	const noThinking = (body: Body, what: string) => {
 		assert.equal(body.reasoning_effort, undefined, `${what}: reasoning_effort`);
@@ -1157,7 +1165,8 @@ async function assertNoThinkingField(source: string, id: string, mock: FakeServe
 	};
 	try {
 		const listed = await runPi(fixture.home, source);
-		assert.deepEqual(listedModels(listed.stdout, source).map((row) => row.id), [id, `${id}@stale`]);
+		// Auto-rewrite dropped @stale, kept @warm, and added @adaptive.
+		assert.deepEqual(listedModels(listed.stdout, source).map((row) => row.id), [id, `${id}@adaptive`, `${id}@warm`]);
 		// pi: no thinking, image input yes.
 		assert.deepEqual(listedColumns(listed.stdout, source, id)?.slice(4, 6), ["no", "yes"]);
 
@@ -1170,14 +1179,14 @@ async function assertNoThinkingField(source: string, id: string, mock: FakeServe
 			assert.equal(body.temperature, 1, `base model at ${level}: temperature`);
 		}
 
-		// 2. The fixed alias of the stale preset: its sampling, and no thinking value.
-		const fixedAlias = await requestAt(fixture.home, mock, source, `${id}@stale`, "high", logPath);
+		// 2. The fixed alias of the custom sampling preset: its sampling, and no thinking value.
+		const fixedAlias = await requestAt(fixture.home, mock, source, `${id}@warm`, "high", logPath);
 		assert.equal(fixedAlias.body.model, id);
 		noThinking(fixedAlias.body, "fixed alias");
 		assert.equal(fixedAlias.body.temperature, 0.9);
 
 		// 3. The recommended presets: one preset "default", and the adaptive alias.
-		assert.match(await runDiscover(fixture.home, `preset defaults ${source} ${id}`), /Copied 1 recommended preset\(s\) of Inkling 2 Mini/);
+		assert.match(await runDiscover(fixture.home, `preset defaults ${source} ${id} --yes`), /Copied 1 recommended preset\(s\) of Inkling 2 Mini/);
 		for (const level of ["off", "high", "max"]) {
 			const { body, wire } = await requestAt(fixture.home, mock, source, `${id}@adaptive`, level, logPath);
 			assert.equal(body.model, id);
@@ -1229,5 +1238,179 @@ test("LM Studio Inkling: the dflash drafters are hidden, and the id with a slash
 		await assertNoThinkingField("lmstudio", "ggml-org/inkling-2-mini", mock);
 	} finally {
 		await mock.close();
+	}
+});
+
+// ---------------------------------------------------------------------------
+// Basalt (direct, /upstream/<member> fail-closed, and mixed llama-swap)
+// ---------------------------------------------------------------------------
+
+test("Basalt direct: discovers 1M context and vision, sends preserve_reasoning and repetition_penalty", { concurrency: false }, async () => {
+	const mock = await startFakeServer({
+		models: engineFixture("basalt-v1-models.json").data as Body[],
+		props: engineFixture("basalt-props.json"),
+		headers: { server: "BaseHTTP/0.6 Python/3.12.13" },
+	});
+	const fixture = makeHome([
+		{
+			name: "basalt",
+			baseUrl: mock.baseUrl,
+			modelProfiles: {
+				"qwen4-35b": [
+					{
+						slug: "strict",
+						chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "low", preserve_thinking: false },
+						sampling: { temperature: 0.6, repetitionPenalty: 1.08 },
+						exposeAsModel: true,
+					},
+				],
+			},
+		},
+	]);
+	try {
+		const listed = await runPi(fixture.home, "basalt");
+		const cols = listedColumns(listed.stdout, "basalt", "qwen4-35b");
+		assert.ok(cols, `missing qwen4-35b in:\n${listed.stdout}`);
+		assert.equal(cols[2], "1M");
+		assert.deepEqual(cols.slice(4, 6), ["yes", "yes"]);
+		assert.equal(readConfig(fixture.configPath)[0].serverType, "Basalt");
+
+		await runInference(fixture.home, "basalt", "qwen4-35b", "off");
+		assert.deepEqual(controlled(mock.lastChat()), {
+			temperature: 0.7,
+			top_p: 0.8,
+			top_k: 20,
+			min_p: 0,
+			presence_penalty: 1.5,
+			chat_template_kwargs: { enable_thinking: false, preserve_reasoning: true },
+		});
+
+		await runInference(fixture.home, "basalt", "qwen4-35b", "max");
+		assert.deepEqual(controlled(mock.lastChat()), {
+			temperature: 1,
+			top_p: 0.95,
+			top_k: 20,
+			min_p: 0,
+			presence_penalty: 0,
+			chat_template_kwargs: { enable_thinking: true, reasoning_effort: "max", preserve_reasoning: true },
+		});
+
+		await runInference(fixture.home, "basalt", "qwen4-35b@strict", "low");
+		assert.equal(mock.lastChat().model, "qwen4-35b");
+		assert.deepEqual(controlled(mock.lastChat()), {
+			temperature: 0.6,
+			repetition_penalty: 1.08,
+			chat_template_kwargs: { enable_thinking: true, reasoning_effort: "low", preserve_reasoning: false },
+		});
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("Basalt behind llama-swap /upstream/basalt-qwen4: fail-closed when idle, enriches when ready", { concurrency: false }, async () => {
+	const prefix = "/upstream/basalt-qwen4";
+	let runningMember = "llamacpp";
+	const mock = await startFakeServer({
+		prefix,
+		models: engineFixture("basalt-v1-models.json").data as Body[],
+		props: engineFixture("basalt-props.json"),
+		routes: {
+			"/running": () => ({ running: runningMember ? [{ model: runningMember, state: "ready" }] : [] }),
+		},
+	});
+	const cached = { id: "qwen4-35b", owned_by: "basalt", context_length: 1000000 };
+	const fixture = makeHome([
+		{
+			name: "desk-basalt",
+			baseUrl: `${mock.baseUrl}${prefix}`,
+			serverType: "Basalt",
+			cachedModels: [cached],
+			lastScanned: 12345,
+		},
+	]);
+	try {
+		// 1. Unloaded: zero requests to /upstream/basalt-qwen4.
+		const idle = await runPi(fixture.home, "desk-basalt");
+		assert.deepEqual(listedModels(idle.stdout, "desk-basalt").map((r) => r.id), ["qwen4-35b"]);
+		assert.deepEqual(mock.requests, ["/running"]);
+		assert.equal(readConfig(fixture.configPath)[0].lastScanSkipped, "engine-not-running");
+
+		// 2. Ready: scans /upstream/basalt-qwen4/v1/models and /props cleanly.
+		runningMember = "basalt-qwen4";
+		mock.requests.length = 0;
+		const ready = await runPi(fixture.home, "desk-basalt");
+		const cols = listedColumns(ready.stdout, "desk-basalt", "qwen4-35b");
+		assert.ok(cols);
+		assert.equal(cols[2], "1M");
+		assert.deepEqual(cols.slice(4, 6), ["yes", "yes"]);
+		assert.deepEqual([...new Set(mock.requests)].sort(), ["/running", `${prefix}/props`, `${prefix}/v1/models`]);
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("mixed llama-swap: ready Basalt and unloaded llama.cpp get distinct wire keys with zero unloaded probes", { concurrency: false }, async () => {
+	const mock = await startFakeServer({
+		models: engineFixture("llamaswap-v1-models-basalt-loaded.json").data as Body[],
+		routes: {
+			"/running": engineFixture("llamaswap-running-basalt.json"),
+			"/upstream/basalt-qwen4/v1/models": engineFixture("basalt-v1-models.json"),
+			"/upstream/basalt-qwen4/props": engineFixture("basalt-props.json"),
+			"/upstream/llamacpp/v1/models": 500,
+			"/upstream/llamacpp/props": 500,
+			"/upstream/embed-gemma2/v1/models": 500,
+		},
+	});
+	const tuned = {
+		slug: "tuned",
+		chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: true },
+		sampling: { repetitionPenalty: 1.07 },
+		exposeAsModel: true,
+	};
+	const fixture = makeHome([
+		{
+			name: "desktop",
+			baseUrl: mock.baseUrl,
+			modelProfiles: {
+				"qwen4-35b": [tuned],
+				"qwen3.8-27b": [{ ...tuned, chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "xhigh", preserve_thinking: true } }],
+			},
+		},
+	]);
+	try {
+		const listed = await runPi(fixture.home, "desktop");
+		assert.equal(readConfig(fixture.configPath)[0].serverType, "llama-swap");
+		// Zero probes to unloaded members.
+		assert.deepEqual([...new Set(mock.requests)].sort(), [
+			"/running",
+			"/upstream/basalt-qwen4/props",
+			"/upstream/basalt-qwen4/v1/models",
+			"/v1/models",
+		]);
+		const q4Cols = listedColumns(listed.stdout, "desktop", "qwen4-35b");
+		assert.ok(q4Cols, `missing qwen4-35b in:\n${listed.stdout}`);
+		assert.equal(q4Cols[2], "1M");
+		assert.deepEqual(q4Cols.slice(4, 6), ["yes", "yes"]);
+
+		// Basalt model sends repetition_penalty + preserve_reasoning.
+		await runInference(fixture.home, "desktop", "qwen4-35b@tuned", "max");
+		assert.equal(mock.lastChat().model, "qwen4-35b");
+		assert.deepEqual(controlled(mock.lastChat()), {
+			repetition_penalty: 1.07,
+			chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high", preserve_reasoning: true },
+		});
+
+		// llama.cpp model on the SAME source sends repeat_penalty + preserve_thinking.
+		await runInference(fixture.home, "desktop", "qwen3.8-27b@tuned", "max");
+		assert.equal(mock.lastChat().model, "qwen3.8-27b");
+		assert.deepEqual(controlled(mock.lastChat()), {
+			repeat_penalty: 1.07,
+			chat_template_kwargs: { enable_thinking: true, reasoning_effort: "xhigh", preserve_thinking: true },
+		});
+	} finally {
+		await mock.close();
+		fixture.cleanup();
 	}
 });

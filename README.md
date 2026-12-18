@@ -1,6 +1,6 @@
 # @maheidem/model-discovery
 
-A panel-based Pi control surface for discovering and managing local AI model sources. It works with llama.cpp, oMLX, Ollama, vLLM, SGLang, LM Studio, and other OpenAI-compatible servers, with useful status and diagnostics in TUI, RPC, JSON, and print modes.
+A panel-based Pi control surface for discovering and managing local AI model sources. It works with llama.cpp, Basalt, oMLX, Ollama, vLLM, SGLang, LM Studio, llama-swap, and other OpenAI-compatible servers, with useful status and diagnostics in TUI, RPC, JSON, and print modes.
 
 > **Homelab sync (local docs):** The bundled `families/*.json` registry is cross-checked against `~/Documents/dev/management/llm-self-hosting-management/` (`docs/02-model-parameters-and-families.md`, `data/models.csv`) using `scripts/sync-model-discovery.py`. When you add or change a model family here, update that repo too.
 
@@ -18,7 +18,7 @@ pi install git:github.com/Maheidem/model-discovery
 
 - **Auto-detect server type** from headers and model data (incl. MTPLX's `capability` field)
 - **Read server-reported configuration** — context window, max tokens, reasoning, and vision, with per-model overrides on top
-- **Native-endpoint enrichment** — llama.cpp `/props`, oMLX `/v1/models/status`, Ollama `/api/tags` + `/api/ps`, and LM Studio `/api/v0/models` + `/api/v1/models` fill in what the OpenAI layer omits (real context windows, load state, VLM flags, thinking controls), silently best-effort
+- **Native-endpoint enrichment** — llama.cpp `/props` + router `/models`, Basalt `/props`, oMLX `/v1/models/status`, Ollama `/api/tags` + `/api/ps`, LM Studio `/api/v0/models` + `/api/v1/models`, and ready llama-swap members (via `/running` + `/upstream/<member>/*`, fail-closed) fill in what the OpenAI layer omits (real context windows, load state, VLM flags, thinking controls), silently best-effort
 - **Auto-detect vision-capable models (VLMs)** — from architecture metadata, llama.cpp `--mmproj` args, oMLX `model_type` or capabilities, then the family file
 - **Thinking profile of each model** — the server report or the family file says which thinking values a model accepts. The extension sends only those values
 - **Model families** — twelve bundled families give the recommended thinking values and sampling values. The family data gets updates with no new package version
@@ -185,6 +185,8 @@ A model with image input gets `input: ["text", "image"]`, so Pi accepts image in
 Some server types have native endpoints with more data. The probe reads them one time after the catalogue fetch. A value from `/v1/models` always wins.
 
 - **llama.cpp** — `GET /props`: the runtime context window (`default_generation_settings.n_ctx`), the image input flag (`modalities.vision`) and the chat template text (`chat_template`)
+- **Basalt** — `GET /props` and `/v1/models` `reasoning.supported_efforts`: the runtime context window (`default_generation_settings.n_ctx`), the image input flag (`modalities.vision`), the thinking effort list, and `chat_template_caps.supports_preserve_reasoning`
+- **llama-swap** — `GET /running` (starts no engine, fail closed), then `GET /upstream/<member>/v1/models` and `/props` only for ready members. Unloaded members are never probed and keep their earlier cached enrichment. Each model carries its underlying engine (`Basalt`, `llama.cpp`, ...) so a mixed source sends the right wire keys per model.
 - **oMLX** — `GET /v1/models/status`: the context window, the max output tokens, the load state, the model type (`model_type`) and the thinking report (`thinking_default`, `preserve_thinking_default`, `reasoning_efforts`)
 - **Ollama** — `GET /api/ps`: the loaded models and the context of each load (the registered window). `GET /api/tags`: the maximum context, the model type, image input and the thinking control (`capabilities`). `POST /api/show` is called only for a model whose card has no `capabilities` list.
 - **LM Studio** — `GET /api/v0/models` and `GET /api/v1/models`: the load state, the loaded context (the registered window), the maximum context, the model type, image input and the thinking options. A server with no such endpoint gives no native data, and that is not an error.
@@ -237,7 +239,7 @@ The thinking profile of a model is the set of thinking controls that its chat te
 
 The profile comes from the first source that has it:
 
-1. The server report: the oMLX status (`thinking_default`, `preserve_thinking_default` and `reasoning_efforts`), the Ollama `capabilities` of `/api/tags`, or the LM Studio `capabilities` of `/api/v1/models`.
+1. The server report: the oMLX status (`thinking_default`, `preserve_thinking_default` and `reasoning_efforts`), the Basalt `reasoning.supported_efforts` and `/props` `chat_template_caps`, the Ollama `capabilities` of `/api/tags`, or the LM Studio `capabilities` of `/api/v1/models`.
 2. The text of the chat template from llama.cpp `/props.chat_template`.
 3. The family file.
 
@@ -441,7 +443,7 @@ Supported sampling values are:
 The extension translates these backend-neutral storage names to top-level request fields such as `top_p`, `top_k`, `min_p`, `presence_penalty`, and `frequency_penalty`. Repetition penalty is sent as:
 
 - `repeat_penalty` for llama.cpp and LM Studio
-- `repetition_penalty` for oMLX, vLLM, and SGLang
+- `repetition_penalty` for Basalt, oMLX, vLLM, and SGLang
 - `repetition_penalty` as a best-effort fallback for unknown OpenAI-compatible servers
 - no field for Ollama (see "Servers")
 
@@ -453,7 +455,7 @@ A sampling value of a preset is sent as it is. A sampling key that the preset do
 
 ### Servers
 
-oMLX, llama.cpp, vLLM, SGLang and other OpenAI-compatible servers get the thinking values in `chat_template_kwargs`.
+oMLX, llama.cpp, Basalt, vLLM, SGLang and other OpenAI-compatible servers get the thinking values in `chat_template_kwargs`. On Basalt, stored `preserve_thinking` is sent as `chat_template_kwargs.preserve_reasoning` (Basalt ignores `preserve_thinking`). On a mixed `llama-swap` source, each model uses the wire keys of its underlying engine (`Basalt` vs `llama.cpp`).
 
 Ollama and LM Studio get a top-level `reasoning_effort` and no `chat_template_kwargs`.
 

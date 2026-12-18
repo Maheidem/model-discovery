@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.15.0] - 2026-12-18
+
+### Added
+
+- Native **Basalt** (`jesdga95/basalt`) provider support (verified live against Basalt `0.8.0` serving `Qwen4-35B-A3B-NVFP4` on RTX 5090).
+  - Detection: `detectServerType()` detects `"Basalt"` via `Server` header containing `basalt`, `/v1/models` `owned_by: "basalt"`, or the entry-level `basalt` object (works both direct and behind proxies).
+  - Native enrichment (`enrichModels`): probes `GET /props` for runtime `default_generation_settings.n_ctx` (`1000000`), `modalities.vision`, and `chat_template_caps.supports_preserve_reasoning`, and reads `/v1/models` `reasoning.supported_efforts` + `default_effort` to build the thinking profile (multi-effort, switch-only, and non-reasoning `["none"]` models). `"Basalt"` is included in `ENGINES_WITH_CAPABILITY_LIST` and `LOCAL_ENGINES` (for local tool-schema repair).
+  - Wire parameters: sends `repetition_penalty` (Basalt validates `repetition_penalty` and ignores `repeat_penalty`) and translates stored `preserve_thinking` to `chat_template_kwargs.preserve_reasoning` on the wire (Basalt validates `preserve_reasoning` and ignores `preserve_thinking`).
+- Mixed **`llama-swap`** source enrichment (`detectServerType` -> `"llama-swap"` via `owned_by: "llama-swap"` or `meta.llamaswap`):
+  - Strictly fail-closed (`L019`): reads `GET /running` first (starts no engine) and probes `/upstream/<member>/v1/models` and `/props` **only** for members listed as `state: "ready"`. Unloaded members are never probed and keep earlier cached enrichment (without `loaded`).
+  - Tags each model with its underlying engine (`ModelEnrichment.serverType` / `ModelConfig.serverType`), so a single mixed `llama-swap` source serving both Basalt (`qwen4-35b`, `1000000` ctx, `vision: true` overriding llama-swap's synthetic `["text"]`) and `llama.cpp` (`qwen3.8-27b`, `gemma4-*`, `inkling-2-mini`) sends `repetition_penalty` + `preserve_reasoning` to Basalt models and `repeat_penalty` + `preserve_thinking` to `llama.cpp` models (including base models, fixed aliases, and adaptive routers via `ProfileExpansionOptions.levelOptionsByModel`).
+- `llama-server` multi-model router `GET /models` probing (`extensions/providers.ts`): when `GET /props` returns `{ role: "router" }`, probes native `GET /models` (strictly read-only, never loads models) to append unloaded models omitted by `/v1/models` and merge per-model `status` (`value`, `args` including `--ctx-size` / `-c` / `--flag=value` / `--mmproj` / `--reasoning-budget`, `preset`) and `architecture`. Ready `llama.cpp` router members behind mixed `llama-swap` also fall back to `/upstream/<member>/models` when `/upstream/<member>/v1/models` omits unloaded aliases or `status`.
+- Provider documentation: `docs/providers/basalt.md` with live-verified `2026-12-17` captures, refreshed `docs/providers/llama-cpp.md` (`/props` and router `/models` status), plus updates to `docs/providers/README.md` and `README.md`.
+- Regression coverage: trimmed live-captured fixtures in `tests/fixtures/engines/`, unit tests in `tests/enrichment.test.ts`, `tests/engines.test.ts`, `tests/profiles.test.ts`, and offline end-to-end tests in `tests/offline.e2e.ts` (direct Basalt, `/upstream/basalt-qwen4` fail-closed + ready, and mixed `llama-swap`).
+
+### Fixed
+
+- `llama.cpp` runtime context precedence (`b13432` live shakedown): positive runtime `--ctx-size`, preset `ctx-size`, `meta.n_ctx`, and native `/props` / upstream enrichment now take priority over training `context_length` (`--ctx-size 0` still falls through to `context_length`).
+- Mixed `llama-swap` per-model load state and cold vision fallback: upstream `llama.cpp` router `status.value` (`loaded` / `unloaded`) overrides the proxy's blanket `loaded` flag; single-model `/props` matching no longer applies to non-matching models; and synthetic text-only `architecture.input_modalities` on unloaded `llama-swap` entries leaves `vision` unknown so family defaults (for example Qwen 4 image input) still apply.
+- Updated three `tests/offline.e2e.ts` assertions (`reduced profile`, `Ollama Inkling`, `LM Studio Inkling`) to match the `0.14.0` stored preset auto-rewrite behavior.
+
 ## [0.14.0] - 2026-12-06
 
 ### Added

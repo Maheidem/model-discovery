@@ -1,0 +1,9 @@
+{
+ "running": [
+  {
+   "model": "basalt-qwen4",
+   "state": "ready",
+   "name": "Basalt v0.8.0 — Qwen4-35B-A3B NVFP4 (DFlash 2, int8 KV, 1M, vision)"
+  }
+ ]
+}

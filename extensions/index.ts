@@ -40,6 +40,7 @@ import {
 	repetitionPenaltyKeyForServer,
 	routingLevelsFromProfiles,
 	THINKING_LEVELS,
+	type LevelParamOptions,
 	type ModelProfile,
 	type ModelProfileRouting,
 	type ModelThinkingPlan,
@@ -224,7 +225,7 @@ export default async function (pi: ExtensionAPI) {
 
 	/** The effective settings of one model. All screens and `registerProvider` use this result. */
 	function resolveFor(source: ModelPlanSource, config: ModelConfig, serverType: string | undefined): ResolvedModel {
-		const type = serverType ?? "OpenAI-compatible";
+		const type = config.serverType ?? serverType ?? "OpenAI-compatible";
 		return resolveModel(source, config, familyRegistry, type, {
 			repetitionPenaltyKey: repetitionPenaltyKeyForServer(type),
 		});
@@ -317,7 +318,7 @@ export default async function (pi: ExtensionAPI) {
 		if (provider.repairToolSchemas === false) return false;
 		if (process.env.PI_MODEL_DISCOVERY_NO_SCHEMA_REPAIR) return false;
 		if (provider.repairToolSchemas === true) return true;
-		const LOCAL_ENGINES = ["llama.cpp", "oMLX", "Ollama", "vLLM", "SGLang", "LM Studio", "llama-swap"];
+		const LOCAL_ENGINES = ["llama.cpp", "Basalt", "oMLX", "Ollama", "vLLM", "SGLang", "LM Studio", "llama-swap"];
 		return LOCAL_ENGINES.some((needle) => serverType.toLowerCase().includes(needle.toLowerCase())) || isLocalEndpointUrl(provider.baseUrl);
 	}
 
@@ -456,17 +457,31 @@ export default async function (pi: ExtensionAPI) {
 		const repetitionPenaltyKey = repetitionPenaltyKeyForServer(serverType);
 		const configs = models.map(extractModelConfig);
 		const plans = new Map<string, ModelThinkingPlan>();
+		const levelOptionsByModel = new Map<string, LevelParamOptions>();
+		const repetitionPenaltyKeyByModel = new Map<string, ReturnType<typeof repetitionPenaltyKeyForServer>>();
 		const registeredConfigs: ModelConfig[] = [];
 		const baseModels: RegisteredBaseModel[] = [];
 		const profileRewriteChanges: ProfileRewriteChange[] = [];
 		for (const config of configs) {
-			const resolved = resolveModel(provider, config, familyRegistry, serverType, { repetitionPenaltyKey });
+			const modelServerType = config.serverType ?? serverType;
+			const modelRepetitionPenaltyKey = repetitionPenaltyKeyForServer(modelServerType);
+			const resolved = resolveModel(provider, config, familyRegistry, modelServerType, {
+				repetitionPenaltyKey: modelRepetitionPenaltyKey,
+			});
 			// A hidden model (for example an embedding model) is not registered.
 			if (resolved.hidden) continue;
 			const rewrite = profileRewriteChange(provider, config.id, resolved);
 			if (rewrite) profileRewriteChanges.push(rewrite);
 			registeredConfigs.push(config);
 			if (resolved.plan) plans.set(config.id, resolved.plan);
+			if (config.serverType) {
+				levelOptionsByModel.set(config.id, {
+					repetitionPenaltyKey: modelRepetitionPenaltyKey,
+					thinkingTransport: thinkingTransportForServer(familyRegistry, modelServerType),
+					serverType: modelServerType,
+				});
+				repetitionPenaltyKeyByModel.set(config.id, modelRepetitionPenaltyKey);
+			}
 			const base: RegisteredBaseModel = {
 				id: config.id,
 				name: config.name,
@@ -497,6 +512,7 @@ export default async function (pi: ExtensionAPI) {
 			thinkingTransport: thinkingTransportForServer(familyRegistry, serverType),
 			serverType,
 			plans,
+			levelOptionsByModel: levelOptionsByModel.size > 0 ? levelOptionsByModel : undefined,
 		};
 		const expandedProfiles = expandModelProfiles(baseModels, provider.modelProfiles, expansionOptions);
 		const expandedRouters = expandAdaptiveProfileRouters(
@@ -510,7 +526,11 @@ export default async function (pi: ExtensionAPI) {
 		}
 
 		for (const [modelId, routes] of expandedRouters.runtimeRoutes) {
-			thinkingRoutes.set(routeKey(provider.name, modelId), { routes, repetitionPenaltyKey });
+			const baseId = modelId.includes("@") ? modelId.slice(0, modelId.lastIndexOf("@")) : modelId;
+			thinkingRoutes.set(routeKey(provider.name, modelId), {
+				routes,
+				repetitionPenaltyKey: repetitionPenaltyKeyByModel.get(baseId) ?? repetitionPenaltyKey,
+			});
 		}
 		for (const base of baseModels) {
 			for (const profile of app.profiles(provider, base.id)) {
@@ -1956,7 +1976,7 @@ export default async function (pi: ExtensionAPI) {
 				version: modelDiscoveryVersion(),
 				sourceName: provider.name,
 				modelId: config.id,
-				presets: presets.map((p) => ({ slug: p.slug, summary: profileDescription(p, prefetched.serverType, app.profileRouting(provider, config.id) ?? undefined) })),
+				presets: presets.map((p) => ({ slug: p.slug, summary: profileDescription(p, config.serverType ?? prefetched.serverType, app.profileRouting(provider, config.id) ?? undefined) })),
 				routingSummary: routingSummaryOf(provider, config.id),
 				defaults: presetDefaultsOf(provider, config, prefetched.serverType)?.panel,
 				armed: [...armed],

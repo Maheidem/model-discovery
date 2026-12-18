@@ -1,0 +1,75 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "basalt-qwen4",
+   "object": "model",
+   "created": 1797542680,
+   "owned_by": "llama-swap",
+   "name": "Basalt v0.8.0 — Qwen4-35B-A3B NVFP4 (DFlash 2, int8 KV, 1M, vision)",
+   "meta": {
+    "llamaswap": {
+     "aliases": [
+      "qwen4-35b",
+      "qwen4-35b-a3b"
+     ],
+     "type": "model"
+    }
+   },
+   "status": {
+    "value": "unloaded"
+   }
+  },
+  {
+   "id": "qwen4-35b",
+   "object": "model",
+   "created": 1797542680,
+   "owned_by": "llama-swap",
+   "name": "Basalt v0.8.0 — Qwen4-35B-A3B NVFP4 (DFlash 2, int8 KV, 1M, vision)",
+   "meta": {
+    "llamaswap": {
+     "modelID": "basalt-qwen4",
+     "type": "alias"
+    }
+   },
+   "status": {
+    "value": "unloaded"
+   }
+  },
+  {
+   "id": "llamacpp",
+   "object": "model",
+   "created": 1797542680,
+   "owned_by": "llama-swap",
+   "name": "llama.cpp router (all presets.ini models)",
+   "meta": {
+    "llamaswap": {
+     "aliases": [
+      "qwen3.8-27b",
+      "gemma4-26b"
+     ],
+     "type": "model"
+    }
+   },
+   "status": {
+    "value": "unloaded"
+   }
+  },
+  {
+   "id": "qwen3.8-27b",
+   "object": "model",
+   "created": 1797542680,
+   "owned_by": "llama-swap",
+   "name": "llama.cpp router (all presets.ini models)",
+   "meta": {
+    "llamaswap": {
+     "modelID": "llamacpp",
+     "type": "alias"
+    }
+   },
+   "status": {
+    "value": "unloaded"
+   }
+  }
+ ]
+}

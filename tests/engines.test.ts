@@ -725,7 +725,460 @@ test("the result is ok for a call that gives data and none for an engine with no
 		assert.equal(await enrichModels(server.url, undefined, "vLLM", [{ id: "m" }]), "none");
 		// A llama.cpp server with no /props, and an Ollama id rule on a server that is not Ollama.
 		assert.equal(await enrichModels(server.url, undefined, "llama.cpp", [{ id: "m" }]), "none");
+		assert.equal(await enrichModels(server.url, undefined, "Basalt", [{ id: "m" }]), "none");
 		assert.equal(await enrichModels(server.url, undefined, "Ollama", [{ id: "m:1" }]), "none");
 	});
 	assert.equal(await enrichModels("http://127.0.0.1:1", undefined, "oMLX", [{ id: "m" }]), "failed");
+});
+
+// ---------------------------------------------------------------------------
+// Basalt (direct and behind mixed llama-swap)
+// ---------------------------------------------------------------------------
+
+test("Basalt direct: detects Basalt, enriches 1M context, vision, thinking and preserve_reasoning", async () => {
+	await withServer(
+		{
+			"/v1/models": fixture("basalt-v1-models.json"),
+			"/props": fixture("basalt-props.json"),
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			assert.equal(scan.serverType, "Basalt");
+			assert.equal(scan.enrichment, "ok");
+			const cfg = configOf(scan.models, "qwen4-35b");
+			assert.equal(cfg.contextWindow, 1000000);
+			assert.equal(cfg.vision, true);
+			assert.deepEqual(cfg.input, ["text", "image"]);
+			assert.equal(cfg.loaded, true);
+			assert.deepEqual(cfg.thinking, {
+				thinkingDefault: true,
+				preserveThinkingDefault: true,
+				reasoningEfforts: ["max", "high", "low"],
+			});
+
+			const resolved = resolveModel({}, cfg, registry, scan.serverType);
+			assert.equal(resolved.family?.id, "qwen4");
+			assert.equal(resolved.contextWindow, 1000000);
+			assert.equal(resolved.contextWindowSource, "server");
+			assert.equal(resolved.vision, true);
+			assert.equal(resolved.visionSource, "server");
+			assert.deepEqual(resolved.thinking, {
+				toggle: true,
+				efforts: ["low", "high", "max"],
+				preserveThinking: true,
+				defaultOn: true,
+				source: "server",
+			});
+			assert.deepEqual(resolved.baseLevelParams?.off?.chat_template_kwargs, {
+				enable_thinking: false,
+				preserve_reasoning: true,
+			});
+			assert.deepEqual(resolved.baseLevelParams?.low?.chat_template_kwargs, {
+				enable_thinking: true,
+				reasoning_effort: "low",
+				preserve_reasoning: true,
+			});
+			assert.deepEqual(resolved.baseLevelParams?.high?.chat_template_kwargs, {
+				enable_thinking: true,
+				reasoning_effort: "high",
+				preserve_reasoning: true,
+			});
+			assert.deepEqual(resolved.baseLevelParams?.max?.chat_template_kwargs, {
+				enable_thinking: true,
+				reasoning_effort: "max",
+				preserve_reasoning: true,
+			});
+		},
+	);
+});
+
+test("Basalt: switch-only and non-reasoning models map cleanly from supported_efforts", async () => {
+	const v1 = {
+		object: "list",
+		data: [
+			{
+				id: "gemma4-26b",
+				owned_by: "basalt",
+				reasoning: { supported_efforts: ["max", "none"], default_effort: "none" },
+				basalt: { gpus: 1 },
+			},
+			{
+				id: "plain-chat",
+				owned_by: "basalt",
+				reasoning: { supported_efforts: ["none"], default_effort: null },
+				basalt: { gpus: 1 },
+			},
+		],
+	};
+	await withServer({ "/v1/models": v1 }, async (server) => {
+		const scan = await fetchModels(server.url);
+		assert.equal(scan.serverType, "Basalt");
+		const gemma = resolveModel({}, configOf(scan.models, "gemma4-26b"), registry, "Basalt");
+		assert.deepEqual(gemma.thinking, {
+			toggle: true,
+			efforts: [],
+			preserveThinking: false,
+			defaultOn: false,
+			source: "server",
+		});
+		assert.deepEqual(gemma.levelMap?.offered, ["off", "high"]);
+		assert.deepEqual(gemma.baseLevelParams?.off?.chat_template_kwargs, { enable_thinking: false });
+		assert.deepEqual(gemma.baseLevelParams?.high?.chat_template_kwargs, { enable_thinking: true });
+
+		const plain = resolveModel({}, configOf(scan.models, "plain-chat"), registry, "Basalt");
+		assert.deepEqual(plain.thinking, {
+			toggle: false,
+			efforts: [],
+			preserveThinking: false,
+			defaultOn: true,
+			source: "server",
+		});
+		assert.equal(plain.reasoning, false);
+		assert.equal(plain.reasoningSource, "server");
+		assert.deepEqual(plain.baseLevelParams?.high, {});
+	});
+});
+
+test("mixed llama-swap: probes ONLY ready members, enriches Basalt 1M+vision, never wakes unloaded members", async () => {
+	await withServer(
+		{
+			"/v1/models": fixture("llamaswap-v1-models-basalt-loaded.json"),
+			"/running": fixture("llamaswap-running-basalt.json"),
+			"/upstream/basalt-qwen4/v1/models": fixture("basalt-v1-models.json"),
+			"/upstream/basalt-qwen4/props": fixture("basalt-props.json"),
+			"/upstream/llamacpp/v1/models": 500,
+			"/upstream/llamacpp/props": 500,
+			"/upstream/embed-gemma2/v1/models": 500,
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			assert.equal(scan.serverType, "llama-swap");
+			assert.equal(scan.enrichment, "ok");
+			// L019: ONLY basalt-qwen4 was ready; unloaded members got zero requests.
+			assert.deepEqual(server.requests.sort(), [
+				"GET /running",
+				"GET /upstream/basalt-qwen4/props",
+				"GET /upstream/basalt-qwen4/v1/models",
+				"GET /v1/models",
+			]);
+
+			// Basalt alias: 1M ctx, vision true (overriding llama-swap's ["text"]), preserve_reasoning.
+			const qwen4 = configOf(scan.models, "qwen4-35b");
+			assert.equal(qwen4.serverType, "Basalt");
+			assert.equal(qwen4.contextWindow, 1000000);
+			assert.equal(qwen4.vision, true);
+			assert.deepEqual(qwen4.input, ["text", "image"]);
+			const resolved4 = resolveModel({}, qwen4, registry, scan.serverType);
+			assert.deepEqual(resolved4.baseLevelParams?.high?.chat_template_kwargs, {
+				enable_thinking: true,
+				reasoning_effort: "high",
+				preserve_reasoning: true,
+			});
+
+			// Unloaded llama.cpp alias on the same source: inferred llama.cpp, sends preserve_thinking.
+			const qwen38 = configOf(scan.models, "qwen3.8-27b");
+			assert.equal(qwen38.serverType, "llama.cpp");
+			const resolved38 = resolveModel({}, qwen38, registry, scan.serverType);
+			assert.deepEqual(resolved38.baseLevelParams?.high?.chat_template_kwargs, {
+				enable_thinking: true,
+				reasoning_effort: "xhigh",
+				preserve_thinking: true,
+			});
+		},
+	);
+});
+
+test("mixed llama-swap: idle or failing /running probes zero members and preserves cached Basalt enrichment", async () => {
+	// First scan with basalt-qwen4 ready.
+	const readyScan = await withServer(
+		{
+			"/v1/models": fixture("llamaswap-v1-models-basalt-loaded.json"),
+			"/running": fixture("llamaswap-running-basalt.json"),
+			"/upstream/basalt-qwen4/v1/models": fixture("basalt-v1-models.json"),
+			"/upstream/basalt-qwen4/props": fixture("basalt-props.json"),
+		},
+		(server) => fetchModels(server.url),
+	);
+
+	// Second scan when nothing is running: zero /upstream/* probes, cached 1M+vision+Basalt kept (without loaded).
+	await withServer(
+		{
+			"/v1/models": fixture("llamaswap-v1-models-unloaded.json"),
+			"/running": { running: [] },
+		},
+		async (server) => {
+			const idle = await fetchModels(server.url, undefined, undefined, { previous: readyScan.models });
+			assert.equal(idle.serverType, "llama-swap");
+			assert.equal(idle.enrichment, "none");
+			assert.deepEqual(server.requests.sort(), ["GET /running", "GET /v1/models"]);
+			const qwen4 = configOf(idle.models, "qwen4-35b");
+			assert.equal(qwen4.serverType, "Basalt");
+			assert.equal(qwen4.contextWindow, 1000000);
+			assert.equal(qwen4.vision, true);
+			assert.notEqual(qwen4.loaded, true);
+		},
+	);
+
+	// Third scan when /running fails (HTTP 500): fail closed, zero /upstream/* probes, cached enrichment restored.
+	await withServer(
+		{
+			"/v1/models": fixture("llamaswap-v1-models-unloaded.json"),
+			"/running": 500,
+		},
+		async (server) => {
+			const broken = await fetchModels(server.url, undefined, undefined, { previous: readyScan.models });
+			assert.equal(broken.serverType, "llama-swap");
+			assert.equal(broken.enrichment, "failed");
+			assert.deepEqual(server.requests.sort(), ["GET /running", "GET /v1/models"]);
+			const qwen4 = configOf(broken.models, "qwen4-35b");
+			assert.equal(qwen4.serverType, "Basalt");
+			assert.equal(qwen4.contextWindow, 1000000);
+			assert.equal(qwen4.vision, true);
+		},
+	);
+});
+
+test("mixed llama-swap: ready llama.cpp router enriches per-model args and tags llama.cpp without waking Basalt", async () => {
+	await withServer(
+		{
+			"/v1/models": {
+				object: "list",
+				data: [
+					{
+						id: "basalt-qwen4",
+						owned_by: "llama-swap",
+						name: "Basalt v0.8.0 — Qwen4-35B-A3B",
+						// llama-swap keeps synthetic text-only architecture even after unload.
+						architecture: { input_modalities: ["text"], modality: "text->text", output_modalities: ["text"] },
+						meta: { llamaswap: { aliases: ["qwen4-35b"], type: "model" } },
+						status: { value: "unloaded" },
+					},
+					{
+						id: "qwen4-35b",
+						owned_by: "llama-swap",
+						name: "Basalt v0.8.0 — Qwen4-35B-A3B",
+						architecture: { input_modalities: ["text"], modality: "text->text", output_modalities: ["text"] },
+						meta: { llamaswap: { modelID: "basalt-qwen4", type: "alias" } },
+						status: { value: "unloaded" },
+					},
+					{
+						id: "llamacpp",
+						owned_by: "llama-swap",
+						name: "llama.cpp router",
+						meta: { llamaswap: { aliases: ["qwen3.8-27b", "inkling-2-mini", "gemma4-26b"], type: "model" } },
+						status: { value: "loaded" },
+					},
+					{
+						id: "qwen3.8-27b",
+						owned_by: "llama-swap",
+						name: "llama.cpp router",
+						// llama-swap marks every alias of a ready member "loaded" and may expose n_ctx_train.
+						context_length: 262144,
+						meta: { llamaswap: { modelID: "llamacpp", type: "alias" } },
+						status: { value: "loaded" },
+					},
+					{
+						id: "inkling-2-mini",
+						owned_by: "llama-swap",
+						name: "llama.cpp router",
+						context_length: 1048576,
+						meta: { llamaswap: { modelID: "llamacpp", type: "alias" } },
+						status: { value: "loaded" },
+					},
+					{
+						id: "gemma4-26b",
+						owned_by: "llama-swap",
+						name: "llama.cpp router",
+						meta: { llamaswap: { modelID: "llamacpp", type: "alias" } },
+						status: { value: "loaded" },
+					},
+				],
+			},
+			"/running": fixture("llamaswap-running.json"),
+			"/upstream/llamacpp/v1/models": {
+				object: "list",
+				data: [
+					{
+						id: "qwen3.8-27b",
+						owned_by: "llamacpp",
+						context_length: 262144,
+						status: { value: "loaded", args: ["--ctx-size", "204800", "--mmproj", "mmproj.gguf"] },
+					},
+					{
+						id: "inkling-2-mini",
+						owned_by: "llamacpp",
+						context_length: 1048576,
+						status: { value: "unloaded", preset: "ctx-size = 204800" },
+					},
+					{
+						id: "gemma4-26b",
+						owned_by: "llamacpp",
+						context_length: 262144,
+						status: { value: "unloaded", args: ["--ctx-size", "0"] },
+					},
+				],
+			},
+			"/upstream/llamacpp/props": { role: "router" },
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			assert.equal(scan.serverType, "llama-swap");
+			assert.equal(scan.enrichment, "ok");
+			assert.deepEqual(server.requests.sort(), [
+				"GET /running",
+				"GET /upstream/llamacpp/props",
+				"GET /upstream/llamacpp/v1/models",
+				"GET /v1/models",
+			]);
+
+			// Bug #1 + #2: runtime --ctx-size (204800) beats n_ctx_train, and upstream loaded/unloaded overrides proxy status.
+			const qwen38 = configOf(scan.models, "qwen3.8-27b");
+			assert.equal(qwen38.serverType, "llama.cpp");
+			assert.equal(qwen38.contextWindow, 204800);
+			assert.equal(qwen38.vision, true);
+			assert.equal(qwen38.loaded, true);
+
+			const inkling = configOf(scan.models, "inkling-2-mini");
+			assert.equal(inkling.contextWindow, 204800);
+			assert.equal(inkling.loaded, false);
+
+			const gemma = configOf(scan.models, "gemma4-26b");
+			assert.equal(gemma.contextWindow, 262144);
+			assert.equal(gemma.loaded, false);
+
+			// Bug #4: cold unloaded Basalt with llama-swap synthetic ["text"] leaves vision null so qwen4 family gives vision: true.
+			const qwen4 = configOf(scan.models, "qwen4-35b");
+			assert.equal(qwen4.serverType, "Basalt");
+			assert.equal(qwen4.vision, null);
+			const resolved4 = resolveModel({}, qwen4, registry, scan.serverType);
+			assert.equal(resolved4.vision, true);
+			assert.equal(resolved4.visionSource, "family");
+			assert.deepEqual(resolved4.input, ["text", "image"]);
+		},
+	);
+});
+
+test("mixed llama-swap: non-router /props with multiple upstream models applies only to the matching model", async () => {
+	await withServer(
+		{
+			"/v1/models": {
+				object: "list",
+				data: [
+					{ id: "model-a", owned_by: "llama-swap", meta: { llamaswap: { modelID: "llamacpp", type: "alias" } } },
+					{ id: "model-b", owned_by: "llama-swap", meta: { llamaswap: { modelID: "llamacpp", type: "alias" } } },
+				],
+			},
+			"/running": fixture("llamaswap-running.json"),
+			"/upstream/llamacpp/v1/models": {
+				object: "list",
+				data: [
+					{ id: "model-a", owned_by: "llamacpp", status: { value: "loaded", args: ["--ctx-size", "32768"] } },
+					{ id: "model-b", owned_by: "llamacpp", status: { value: "unloaded", args: ["--ctx-size", "8192"] } },
+				],
+			},
+			"/upstream/llamacpp/props": {
+				model_alias: "model-a",
+				default_generation_settings: { n_ctx: 65536 },
+				modalities: { vision: true },
+			},
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			const a = configOf(scan.models, "model-a");
+			const b = configOf(scan.models, "model-b");
+			assert.equal(a.contextWindow, 65536);
+			assert.equal(a.vision, true);
+			// Bug #3: model-b must NOT receive model-a's /props; it gets its own upstream /v1/models entry.
+			assert.equal(b.contextWindow, 8192);
+			assert.equal(b.vision, null);
+			assert.equal(b.loaded, false);
+		},
+	);
+});
+
+test("mixed llama-swap: ready llama.cpp router falls back to /upstream/<member>/models when /v1/models omits unloaded aliases", async () => {
+	await withServer(
+		{
+			"/v1/models": {
+				object: "list",
+				data: [
+					{
+						id: "llamacpp",
+						owned_by: "llama-swap",
+						meta: { llamaswap: { aliases: ["qwen3.8-27b", "gemma4-26b"], type: "model" } },
+						status: { value: "loaded" },
+					},
+					{
+						id: "qwen3.8-27b",
+						owned_by: "llama-swap",
+						meta: { llamaswap: { modelID: "llamacpp", type: "alias" } },
+						status: { value: "loaded" },
+					},
+					{
+						id: "gemma4-26b",
+						owned_by: "llama-swap",
+						meta: { llamaswap: { modelID: "llamacpp", type: "alias" } },
+						status: { value: "loaded" },
+					},
+					{
+						id: "basalt-qwen4",
+						owned_by: "llama-swap",
+						meta: { llamaswap: { aliases: ["qwen4-35b"], type: "model" } },
+						status: { value: "unloaded" },
+					},
+				],
+			},
+			"/running": fixture("llamaswap-running.json"),
+			// Upstream /v1/models lists only the loaded model.
+			"/upstream/llamacpp/v1/models": {
+				object: "list",
+				data: [
+					{
+						id: "qwen3.8-27b",
+						owned_by: "llamacpp",
+						status: { value: "loaded", args: ["--ctx-size", "204800"] },
+					},
+				],
+			},
+			"/upstream/llamacpp/props": { role: "router" },
+			// Native /models lists both loaded and unloaded models.
+			"/upstream/llamacpp/models": {
+				object: "list",
+				data: [
+					{
+						id: "qwen3.8-27b",
+						owned_by: "llamacpp",
+						status: { value: "loaded", args: ["--ctx-size", "204800"] },
+					},
+					{
+						id: "gemma4-26b",
+						owned_by: "llamacpp",
+						status: { value: "unloaded", args: ["-c", "131072", "--mmproj", "mm.gguf"] },
+					},
+				],
+			},
+			"/upstream/basalt-qwen4/v1/models": 500,
+			"/upstream/basalt-qwen4/models": 500,
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			assert.equal(scan.serverType, "llama-swap");
+			assert.equal(scan.enrichment, "ok");
+			assert.deepEqual(server.requests.sort(), [
+				"GET /running",
+				"GET /upstream/llamacpp/models",
+				"GET /upstream/llamacpp/props",
+				"GET /upstream/llamacpp/v1/models",
+				"GET /v1/models",
+			]);
+			const qwen = configOf(scan.models, "qwen3.8-27b");
+			assert.equal(qwen.contextWindow, 204800);
+			assert.equal(qwen.loaded, true);
+
+			const gemma = configOf(scan.models, "gemma4-26b");
+			assert.equal(gemma.contextWindow, 131072);
+			assert.equal(gemma.vision, true);
+			assert.equal(gemma.loaded, false);
+		},
+	);
 });
