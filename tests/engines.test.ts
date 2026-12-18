@@ -1182,3 +1182,171 @@ test("mixed llama-swap: ready llama.cpp router falls back to /upstream/<member>/
 		},
 	);
 });
+
+test("Basalt standalone --lazy: unloaded with is_sleeping=true keeps full metadata and starting/503 preserves cache", async () => {
+	// 1. Idle --lazy: /v1/models status=unloaded + /props 200 is_sleeping=true.
+	const lazyScan = await withServer(
+		{
+			"/v1/models": fixture("basalt-lazy-v1-models.json"),
+			"/props": fixture("basalt-lazy-props.json"),
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			assert.equal(scan.serverType, "Basalt");
+			assert.equal(scan.enrichment, "ok");
+			const cfg = configOf(scan.models, "qwen4-35b");
+			assert.equal(cfg.contextWindow, 1000000);
+			assert.equal(cfg.vision, true);
+			assert.equal(cfg.loaded, false);
+			assert.deepEqual(cfg.thinking, {
+				thinkingDefault: true,
+				preserveThinkingDefault: true,
+				reasoningEfforts: ["max", "high", "low"],
+			});
+			return scan;
+		},
+	);
+
+	// 2. Boot window (~3.5 s --gpu-plan): /v1/models status=starting + /props 503.
+	await withServer(
+		{
+			"/v1/models": fixture("basalt-starting-v1-models.json"),
+			"/props": 503,
+		},
+		async (server) => {
+			const starting = await fetchModels(server.url, undefined, undefined, { previous: lazyScan.models });
+			assert.equal(starting.serverType, "Basalt");
+			assert.equal(starting.enrichment, "failed");
+			const cfg = configOf(starting.models, "qwen4-35b");
+			assert.equal(cfg.contextWindow, 1000000);
+			assert.equal(cfg.vision, true);
+			assert.equal(cfg.loaded, undefined);
+			// Cached preserveThinkingDefault=true from earlier /props MUST survive 503.
+			assert.deepEqual(cfg.thinking, {
+				thinkingDefault: true,
+				preserveThinkingDefault: true,
+				reasoningEfforts: ["max", "high", "low"],
+			});
+		},
+	);
+});
+
+test("Basalt multi-model (--config): probes /props?model=<id> per model instead of only plain /props", async () => {
+	await withServer(
+		{
+			"/v1/models": fixture("basalt-multi-v1-models.json"),
+			"/props": fixture("basalt-props.json"),
+			"/props?model=qwen4-35b": fixture("basalt-props.json"),
+			"/props?model=gemma4-26b": fixture("basalt-multi-props-gemma4.json"),
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			assert.equal(scan.serverType, "Basalt");
+			assert.equal(scan.enrichment, "ok");
+			assert.deepEqual(server.requests.sort(), [
+				"GET /props?model=gemma4-26b",
+				"GET /props?model=qwen4-35b",
+				"GET /v1/models",
+			]);
+
+			const qwen = configOf(scan.models, "qwen4-35b");
+			assert.equal(qwen.contextWindow, 1000000);
+			assert.equal(qwen.vision, true);
+			assert.equal(qwen.loaded, true);
+			assert.equal(qwen.thinking?.preserveThinkingDefault, true);
+			const resolvedQwen = resolveModel({}, qwen, registry, "Basalt");
+			assert.deepEqual(resolvedQwen.baseLevelParams?.high?.chat_template_kwargs, {
+				enable_thinking: true,
+				reasoning_effort: "high",
+				preserve_reasoning: true,
+			});
+
+			const gemma = configOf(scan.models, "gemma4-26b");
+			assert.equal(gemma.contextWindow, 262144);
+			assert.equal(gemma.vision, true);
+			assert.equal(gemma.loaded, false);
+			assert.equal(gemma.thinking?.preserveThinkingDefault, null);
+			const resolvedGemma = resolveModel({}, gemma, registry, "Basalt");
+			assert.deepEqual(resolvedGemma.levelMap?.offered, ["off", "high"]);
+			assert.deepEqual(resolvedGemma.baseLevelParams?.high?.chat_template_kwargs, {
+				enable_thinking: true,
+			});
+		},
+	);
+});
+
+test("llama-swap cold metadata (issue #264): reads meta.llamaswap for unloaded model + alias without waking, live ready overrides", async () => {
+	// 1. Cold scan (nothing running): zero /upstream/* probes, full metadata from meta.llamaswap.
+	await withServer(
+		{
+			"/v1/models": fixture("llamaswap-v1-models-metadata-cold.json"),
+			"/running": { running: [] },
+			"/upstream/basalt-qwen4/v1/models": 500,
+			"/upstream/basalt-qwen4/props": 500,
+			"/upstream/custom-text-member/v1/models": 500,
+		},
+		async (server) => {
+			const cold = await fetchModels(server.url);
+			assert.equal(cold.serverType, "llama-swap");
+			assert.equal(cold.enrichment, "none");
+			assert.deepEqual(server.requests.sort(), ["GET /running", "GET /v1/models"]);
+
+			for (const id of ["basalt-qwen4", "qwen4-35b"]) {
+				const cfg = configOf(cold.models, id);
+				assert.equal(cfg.serverType, "Basalt", id);
+				assert.equal(cfg.contextWindow, 1000000, id);
+				assert.equal(cfg.vision, true, id);
+				assert.deepEqual(cfg.thinking, {
+					thinkingDefault: true,
+					preserveThinkingDefault: undefined,
+					reasoningEfforts: ["max", "high", "low"],
+				});
+				// Even with source.defaultContextWindow=128000, server metadata 1M wins.
+				const resolved = resolveModel({ defaultContextWindow: 128000 }, cfg, registry, cold.serverType);
+				assert.equal(resolved.contextWindow, 1000000, id);
+				assert.equal(resolved.contextWindowSource, "server", id);
+				assert.equal(resolved.vision, true, id);
+			}
+
+			// Alias without duplicated fields inherits from parent type="model" meta.llamaswap.
+			const plain = configOf(cold.models, "my-plain-chat");
+			assert.equal(plain.serverType, "llama.cpp");
+			assert.equal(plain.contextWindow, 65536);
+			assert.equal(plain.vision, false);
+		},
+	);
+
+	// 2. When member is ready, live /upstream/<member>/* takes highest priority over static meta.llamaswap.
+	await withServer(
+		{
+			"/v1/models": fixture("llamaswap-v1-models-metadata-cold.json"),
+			"/running": fixture("llamaswap-running-basalt.json"),
+			"/upstream/basalt-qwen4/v1/models": fixture("basalt-v1-models.json"),
+			"/upstream/basalt-qwen4/props": {
+				...fixture("basalt-props.json"),
+				default_generation_settings: { n_ctx: 524288 },
+			},
+			"/upstream/custom-text-member/v1/models": 500,
+		},
+		async (server) => {
+			const ready = await fetchModels(server.url);
+			assert.equal(ready.enrichment, "ok");
+			assert.deepEqual(server.requests.sort(), [
+				"GET /running",
+				"GET /upstream/basalt-qwen4/props",
+				"GET /upstream/basalt-qwen4/v1/models",
+				"GET /v1/models",
+			]);
+			const qwen4 = configOf(ready.models, "qwen4-35b");
+			// Live /props n_ctx (524288) + preserve_reasoning (true) win over static meta.llamaswap (1000000).
+			assert.equal(qwen4.contextWindow, 524288);
+			assert.equal(qwen4.thinking?.preserveThinkingDefault, true);
+			assert.equal(qwen4.loaded, true);
+
+			// Unloaded sibling still uses meta.llamaswap with zero upstream requests.
+			const plain = configOf(ready.models, "my-plain-chat");
+			assert.equal(plain.serverType, "llama.cpp");
+			assert.equal(plain.contextWindow, 65536);
+		},
+	);
+});

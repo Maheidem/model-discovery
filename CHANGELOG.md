@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.15.2] - 2026-12-18
+
+### Added
+
+- **Basalt multi-model (`--config`) enrichment:** probes `GET /props?model=<id>` per model in parallel (direct and behind ready `llama-swap` members) when `/v1/models` exposes more than one model, with fallback to plain `GET /props` if every per-model call returns 404.
+- **`llama-swap` official `metadata:` cold discovery (`issue #264`):** reads `meta.llamaswap.{server_type, context_length, n_ctx, architecture, reasoning, preserve_reasoning, chat_template_caps}` on both `type: "model"` and `type: "alias"` entries (aliases inherit missing fields from their parent `type: "model"`) strictly for unloaded members without sending any `/upstream/*` request. Live enrichment for ready members still takes highest priority.
+- Live-verified fixtures and regression tests (`tests/engines.test.ts` + `tests/offline.e2e.ts`) for Basalt standalone `--lazy` (`unloaded` + `starting`/`503`), Basalt multi-model (`/props?model=<id>`), and `llama-swap` cold `meta.llamaswap` discovery.
+
+### Fixed
+
+- **Basalt `--lazy` idle and boot (`starting`/`503`) handling:** records `loaded: false` when `status.value === "unloaded"` or `is_sleeping: true` (including behind `llama-swap`), and leaves `preserveThinkingDefault` unset when `/props` returns `503` during `--gpu-plan` boot so `restoreEnrichment()` preserves previously cached `preserve_reasoning` metadata instead of clearing it.
+- Refreshed `docs/providers/llama-cpp.md`, `docs/providers/basalt.md`, and `docs/providers/README.md` in ASD-STE100 English.
+
 ## [0.15.1] - 2026-12-18
 
 ### Notes

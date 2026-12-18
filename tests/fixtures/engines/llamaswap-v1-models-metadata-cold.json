@@ -1,0 +1,140 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "basalt-qwen4",
+   "object": "model",
+   "created": 1797596195,
+   "owned_by": "llama-swap",
+   "name": "Qwen4 35B",
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ]
+   },
+   "meta": {
+    "llamaswap": {
+     "aliases": [
+      "qwen4-35b"
+     ],
+     "type": "model",
+     "server_type": "Basalt",
+     "context_length": 1000000,
+     "architecture": {
+      "input_modalities": [
+       "text",
+       "image",
+       "video"
+      ],
+      "output_modalities": [
+       "text"
+      ]
+     },
+     "reasoning": {
+      "supported_efforts": [
+       "max",
+       "high",
+       "low",
+       "none"
+      ],
+      "default_effort": "high"
+     }
+    }
+   },
+   "status": {
+    "value": "unloaded"
+   }
+  },
+  {
+   "id": "qwen4-35b",
+   "object": "model",
+   "created": 1797596195,
+   "owned_by": "llama-swap",
+   "name": "Qwen4 35B",
+   "architecture": {
+    "input_modalities": [
+     "text"
+    ],
+    "modality": "text->text",
+    "output_modalities": [
+     "text"
+    ]
+   },
+   "meta": {
+    "llamaswap": {
+     "modelID": "basalt-qwen4",
+     "type": "alias",
+     "server_type": "Basalt",
+     "context_length": 1000000,
+     "architecture": {
+      "input_modalities": [
+       "text",
+       "image",
+       "video"
+      ],
+      "output_modalities": [
+       "text"
+      ]
+     },
+     "reasoning": {
+      "supported_efforts": [
+       "max",
+       "high",
+       "low",
+       "none"
+      ],
+      "default_effort": "high"
+     }
+    }
+   },
+   "status": {
+    "value": "unloaded"
+   }
+  },
+  {
+   "id": "custom-text-member",
+   "object": "model",
+   "created": 1797596195,
+   "owned_by": "llama-swap",
+   "name": "Custom Text Model",
+   "meta": {
+    "llamaswap": {
+     "aliases": [
+      "my-plain-chat"
+     ],
+     "type": "model",
+     "server_type": "llama-server",
+     "n_ctx": 65536,
+     "architecture": {
+      "input_modalities": [
+       "text"
+      ]
+     }
+    }
+   },
+   "status": {
+    "value": "unloaded"
+   }
+  },
+  {
+   "id": "my-plain-chat",
+   "object": "model",
+   "created": 1797596195,
+   "owned_by": "llama-swap",
+   "name": "Custom Text Model",
+   "meta": {
+    "llamaswap": {
+     "modelID": "custom-text-member",
+     "type": "alias"
+    }
+   },
+   "status": {
+    "value": "unloaded"
+   }
+  }
+ ]
+}

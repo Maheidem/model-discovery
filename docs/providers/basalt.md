@@ -1,8 +1,8 @@
 # Basalt (`jesdga95/basalt`)
 
-- **Source:** Live captures and server code inspection on Basalt `0.8.0` (`Qwen4-35B-A3B-NVFP4.basalt`, RTX 5090 Blackwell, verified `2026-12-17`).
-- **Default port:** `8084` (configurable via `--port`; single or multi-model server, also served behind `llama-swap`).
-- **Purpose:** Blackwell-native CUDA inference engine for NVFP4/FP16/INT8 KV cache, speculative drafting (DFlash 2), 1M context, vision, video, and OpenAI / Anthropic / llama.cpp-compatible endpoints.
+- **Source:** Live captures and server checks on Basalt `0.8.0` (`Qwen4-35B-A3B-NVFP4.basalt`, RTX 5090 Blackwell, verified `2026-12-17` and `2026-12-18`).
+- **Default port:** `8084` (configurable with `--port`; standalone single-model, `--config` multi-model, `--lazy` idle mode, or behind `llama-swap`).
+- **Purpose:** Blackwell-native CUDA inference engine with NVFP4/FP16/INT8 KV cache, speculative drafting (DFlash 2), 1M context, vision, video, and OpenAI / Anthropic / llama.cpp-compatible endpoints.
 
 ## Detection
 
@@ -12,9 +12,9 @@
   - `basalt` object on a `/v1/models` entry -> `"Basalt"`
 - Behind a mixed `llama-swap` root source (`owned_by: "llama-swap"`):
   - The extension reads `GET /running` first (starts no engine, fail closed).
-  - For each member listed as `state: "ready"`, it probes `/upstream/<member>/v1/models` and `/upstream/<member>/props`.
+  - For each member listed as `state: "ready"`, it probes `/upstream/<member>/v1/models` and `/upstream/<member>/props` (plus `/upstream/<member>/props?model=<id>` when a Basalt member exposes more than one model).
   - `owned_by: "basalt"` on `/upstream/<member>/v1/models`, or `props.basalt` / `props.build_info` starting with `"basalt"`, identifies the member as `"Basalt"` and tags all aliases of that member with `serverType: "Basalt"`.
-  - Unloaded members are never probed. Cached enrichment is kept (without `loaded`), and uncached members with a `basalt*` member id or `Basalt` display name infer `serverType: "Basalt"`.
+  - Unloaded members get zero `/upstream/*` requests. The extension reads static cold metadata from `meta.llamaswap` (`llama-swap` `metadata:` block, issue `#264`: `server_type`, `context_length`, `n_ctx`, `architecture`, `reasoning`, optional `preserve_reasoning` / `chat_template_caps`), keeps any earlier live enrichment on top (without `loaded`), and falls back to name-based engine inference only when `serverType` is still unknown.
 
 ## Model discovery
 
@@ -62,9 +62,9 @@ Live capture from Basalt `0.8.0` (`2026-12-17`):
   - Switch-only model: one active tier plus `"none"` (for example `["max", "none"]`).
   - Non-reasoning model: `["none"]`, `default_effort: null` (no thinking control).
 
-### `GET /props` (native metadata endpoint)
+### `GET /props` and `GET /props?model=<id>` (native metadata endpoint)
 
-Live capture from Basalt `0.8.0` (`2026-12-17`):
+Live capture from Basalt `0.8.0` (`2026-12-18`, identical on `/props` and `/props?model=qwen4-35b`):
 
 ```json
 {
@@ -91,10 +91,14 @@ Live capture from Basalt `0.8.0` (`2026-12-17`):
 }
 ```
 
-- `default_generation_settings.n_ctx` reports the real runtime context (`1000000`).
-- `modalities.vision` reports the authoritative VLM flag (`true`). This is critical behind `llama-swap`, because `llama-swap` synthesizes `architecture.input_modalities: ["text"]` on its root `/v1/models` response.
-- `chat_template` can be a human-readable Python encoder description rather than Jinja text, so the extension reads `reasoning.supported_efforts` and `chat_template_caps` instead of parsing `chat_template` unless it contains Jinja syntax.
-- `chat_template_caps.supports_preserve_reasoning` indicates whether Basalt honors `chat_template_kwargs.preserve_reasoning`.
+- `default_generation_settings.n_ctx` reports the runtime context (`1000000`).
+- `modalities.vision` reports the authoritative VLM flag (`true`). Behind `llama-swap`, this overrides the synthetic `architecture.input_modalities: ["text"]` on the proxy's root `/v1/models` response.
+- `chat_template` can be a human-readable Python encoder description rather than Jinja text. The extension reads `reasoning.supported_efforts` and `chat_template_caps` first, and parses `chat_template` only when it contains Jinja syntax (`{%`).
+- `chat_template_caps.supports_preserve_reasoning` shows whether Basalt honors `chat_template_kwargs.preserve_reasoning`.
+- **Multi-model mode (`--config`):** plain `GET /props` returns only the active model (`router.shown()`). When `/v1/models` lists more than one model, the extension probes `GET /props?model=<id>` for each model in parallel and falls back to plain `/props` only if every `/props?model=<id>` request returns 404.
+- **Lazy mode (`--lazy`, 0 VRAM when idle):**
+  - While idle, `/v1/models` reports `status.value: "unloaded"` with `context_length`, `meta.n_ctx`, `architecture.input_modalities`, and `reasoning.supported_efforts`; `GET /props` returns `HTTP 200` with `is_sleeping: true` and uses 0 VRAM. The extension records `loaded: false` and keeps full context, vision, and thinking metadata.
+  - During the initial boot window (`~3.5 s` `--gpu-plan`), `/v1/models` can report `status.value: "starting"` while `/props` returns `HTTP 503`. The extension keeps all `/v1/models` fields, marks enrichment as `"failed"`, and restores missing `/props` fields (such as `preserveThinkingDefault`) from the earlier cache without overwriting good cached data.
 
 ### `GET /health`
 
@@ -143,7 +147,7 @@ Verified live on `2026-12-17`:
 - `response_format` `json_schema` with nested `$defs` / root-relative `$ref` and `maxLength: 2000` returned HTTP 400 (`grammar: schema: JSON schema conversion failed:`).
 - `"Basalt"` is included in `LOCAL_ENGINES` for local tool-schema repair so nested `$defs`/`$ref` schemas are normalized before reaching the server.
 
-## Support status (`0.15.0`)
+## Support status (`0.15.x`)
 
-- Direct Basalt (`http://host:8084` or `/upstream/<member>`): detected as `"Basalt"`, enriched via `GET /props` + `/v1/models` `reasoning.supported_efforts`.
-- Mixed `llama-swap` root (`http://host`): detected as `"llama-swap"`, reads `GET /running` fail-closed, probes only ready members, enriches Basalt `1000000` context + `vision: true` + thinking controls, and tags each model with its underlying engine so Basalt models send `repetition_penalty` + `preserve_reasoning` while `llama.cpp` models on the same source keep sending `repeat_penalty` + `preserve_thinking`.
+- **Direct Basalt standalone (`http://host:8084` or `/upstream/<member>`):** detected as `"Basalt"`, enriched via `GET /props` (single-model) or `GET /props?model=<id>` (`--config` multi-model) plus `/v1/models` `reasoning.supported_efforts`. Supports `--lazy` (`unloaded` / `is_sleeping: true`) and boot `starting`/`503` without corrupting cached metadata.
+- **Mixed `llama-swap` root (`http://host`):** detected as `"llama-swap"`, reads `GET /running` fail-closed, probes only ready members, reads official `meta.llamaswap` cold metadata (`server_type`, `context_length`, `n_ctx`, `architecture`, `reasoning`) for unloaded members without waking them, and tags each model with its engine so Basalt models send `repetition_penalty` + `preserve_reasoning` while `llama.cpp` models on the same source send `repeat_penalty` + `preserve_thinking`.

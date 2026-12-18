@@ -1,34 +1,35 @@
 # llama.cpp (`llama-server`)
 
-- **Source:** ggml-org/llama.cpp — `tools/server/README.md` (master, researched 2026-08-28)
-- **Default port:** 8080 · single-binary, single or multi-model (router) server
-- **Best local-LLM backend on every OS** — the baseline for the plugin
+- **Source:** ggml-org/llama.cpp `tools/server/README.md` and live `llama-server b13432` verification (updated 2026-12-18)
+- **Default port:** 8080 (single-model or multi-model router server)
+- **Role:** Primary local-LLM backend across platforms
 
 ## Detection
 
-- `Server` header contains `llama-cpp` / `llama.cpp` → `"llama.cpp"` (works today)
-- `owned_by: "llamacpp"` fallback on `/v1/models` entries (works today)
-- MTPLX/Jan are also llama.cpp-based but don't set the header (see [mtplx.md](mtplx.md), [other.md](other.md))
+- `Server` header contains `llama-cpp` or `llama.cpp` -> `"llama.cpp"`.
+- `/v1/models` entry has `owned_by: "llamacpp"` -> `"llama.cpp"`.
+- MTPLX and Jan also use llama.cpp, but do not set that header (see [mtplx.md](mtplx.md) and [other.md](other.md)).
 
 ## Model discovery
 
-### `GET /v1/models` (OpenAI layer — what the plugin probes)
+### `GET /v1/models` (OpenAI catalogue)
 
 ```json
 { "object": "list", "data": [{
-  "id": "../models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",   // file path unless --alias
+  "id": "../models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
   "object": "model", "created": 1735142223, "owned_by": "llamacpp",
   "meta": { "vocab_type": 2, "n_vocab": 128256, "n_ctx_train": 131072,
             "n_embd": 4096, "n_params": 8030261312, "size": 4912898304 }
 }]}
 ```
 
-- Always **one element** on a single-model server. `meta` can be `null` while loading.
-- `meta.n_ctx_train` is the *training* context, not the server's `--ctx-size` — the plugin does not read `meta.n_ctx_train`. Since `0.7.0` single-model servers get the real runtime context from `GET /props` (`default_generation_settings.n_ctx`), and since `0.15.0` runtime `--ctx-size` / `-c`, preset `ctx-size`, `meta.n_ctx`, and `/props` beat `context_length` (while `--ctx-size 0` falls through to `context_length`).
+- A single-model server returns one item. `meta` can be `null` while the model loads.
+- `meta.n_ctx_train` is the training context, not the runtime `--ctx-size`. The extension ignores `meta.n_ctx_train`.
+- Runtime context precedence: native `/props` (`default_generation_settings.n_ctx`), positive `--ctx-size` or `-c` in `status.args`, positive `ctx-size` in `status.preset`, and `meta.n_ctx` take priority over `context_length`. `--ctx-size 0` falls through to `context_length`.
 
-### `GET /props` (native, read-only by default — probed since `0.7.0`)
+### `GET /props` (native single-model metadata — probed since `0.7.0`)
 
-Single-model servers expose runtime state via `GET /props`, which the plugin probes during enrichment:
+A single-model server reports runtime state on `GET /props`:
 
 ```json
 {
@@ -48,11 +49,11 @@ Single-model servers expose runtime state via `GET /props`, which the plugin pro
 }
 ```
 
-- `n_ctx` here is the **real** runtime context (matched only to the single model, or by `model_alias` / `model_path` basename; ignored when `role: "router"`).
-- `modalities.vision` is the authoritative VLM flag.
-- `chat_template` is read for thinking-control detection.
+- `default_generation_settings.n_ctx` gives the runtime context. The extension applies `/props` only to the single model, or to the model that matches `model_alias` or the `model_path` file name. When `/props` returns `role: "router"`, the extension applies `/props` to no model.
+- `modalities.vision` gives the authoritative image-input flag.
+- `chat_template` gives the Jinja template text for thinking-control detection.
 
-### `GET /models` (native, multi-model router — probed since `0.15.0`)
+### `GET /models` (native multi-model router — probed since `0.15.0`)
 
 ```json
 { "data": [{
@@ -64,9 +65,10 @@ Single-model servers expose runtime state via `GET /props`, which the plugin pro
 }]}
 ```
 
-- When `GET /props` returns `{ "role": "router" }`, the plugin probes `GET /models` (strictly read-only; never loads models) to append any unloaded models omitted by `/v1/models` and merge per-model `status` (`value`, `args` incl. `--ctx-size` / `-c` / `--mmproj` / `--reasoning-budget`, `preset`) and `architecture`. Behind a mixed `llama-swap` source, a ready `llama.cpp` router member falls back to `GET /upstream/<member>/models` whenever `/upstream/<member>/v1/models` omits unloaded aliases or `status`.
-- `?reload=1` refreshes from sources; `POST /models/load`, `POST /models/unload`,
-  `GET /models/sse` (events), `POST /models` (download from source), `DELETE /models`.
+- When `GET /props` returns `{ "role": "router" }`, the extension probes `GET /models` (read-only; loads no models). It appends unloaded models that `/v1/models` omits and merges `status` (`value`, `args`, `preset`) and `architecture` onto existing models.
+- Supported `status.args` flags: `--ctx-size`, `-c`, `--n-predict`, `--predict`, `--mmproj`, `--vision`, and `--reasoning-budget` (both `--flag value` and `--flag=value` forms), plus `ctx-size`, `n-predict`, `reasoning-budget`, and `mmproj`/`vision` in `status.preset` (`--models-preset`).
+- Behind a mixed `llama-swap` source, a ready `llama.cpp` router member falls back to `GET /upstream/<member>/models` when `/upstream/<member>/v1/models` omits unloaded aliases or `status`.
+- Router management endpoints (not called by discovery): `?reload=1`, `POST /models/load`, `POST /models/unload`, `GET /models/sse`, `POST /models`, and `DELETE /models`.
 
 ### Other native endpoints
 
@@ -107,12 +109,9 @@ Token counting: `POST /v1/chat/completions/input_tokens`, `POST /v1/responses/in
   The plugin's generic `chatTemplateKwargs` storage already supports this; the opportunity is
   **auto-detecting** which templates accept it via `chat_template_caps` from `/props`.
 
-## Gaps / tuning work
+## Support status and remaining work
 
-> **Status 0.7.0:** `/props` is probed during enrichment — runtime `n_ctx`, `modalities.vision`, and `chat_template` feed context, vision, and thinking detection.
->
-> **Status 0.15.0:** Multi-model router mode (`GET /props` returning `role: "router"`) now probes `GET /models` (direct and ready `llama-swap` members) so unloaded models and per-model `status.args` / `status.preset` / `architecture` are discovered without loading models; positive runtime `--ctx-size` / `-c` / preset `ctx-size` / `meta.n_ctx` / `/props` beat training `context_length`.
-
-1. Consider `GET /health` for the re-scan "last success" UX and `/metrics` for a future
-   "is it actually busy" indicator.
-2. Keep the existing `repeat_penalty` wire key (llama.cpp expects `repeat_penalty`).
+- **Single-model server:** `GET /props` supplies runtime `n_ctx`, `modalities.vision`, and `chat_template`.
+- **Multi-model router (`--models-preset` / `--models-dir`):** `GET /props` (`role: "router"`) triggers read-only `GET /models` probing for unloaded models and per-model `status.args` / `status.preset` / `architecture`.
+- **Wire keys:** sends `repeat_penalty` and `chat_template_kwargs.preserve_thinking`, and applies local tool-schema repair.
+- **Future candidates:** `GET /health` for scan-status UX and `GET /metrics` for server-load display.

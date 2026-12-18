@@ -1,0 +1,47 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "qwen4-35b",
+   "object": "model",
+   "created": 1797596195,
+   "owned_by": "basalt",
+   "source": "preset",
+   "status": {
+    "value": "unloaded"
+   },
+   "asleep": true,
+   "meta": {
+    "n_ctx": 1000000
+   },
+   "architecture": {
+    "input_modalities": [
+     "text",
+     "image",
+     "video"
+    ],
+    "output_modalities": [
+     "text"
+    ]
+   },
+   "reasoning": {
+    "supported_efforts": [
+     "max",
+     "high",
+     "low",
+     "none"
+    ],
+    "default_effort": "high"
+   },
+   "basalt": {
+    "gpus": 1,
+    "gpu_ids": [
+     0
+    ],
+    "kv": "int8",
+    "video": true
+   },
+   "context_length": 1000000
+  }
+ ]
+}

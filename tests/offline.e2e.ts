@@ -1414,3 +1414,145 @@ test("mixed llama-swap: ready Basalt and unloaded llama.cpp get distinct wire ke
 		fixture.cleanup();
 	}
 });
+
+test("Basalt standalone --lazy and starting/503: registers 1M+vision idle and preserves cache during boot 503", { concurrency: false }, async () => {
+	let booting = false;
+	const lazyModels = engineFixture("basalt-lazy-v1-models.json");
+	const startingModels = engineFixture("basalt-starting-v1-models.json");
+	const lazyProps = engineFixture("basalt-lazy-props.json");
+	const mock = await startFakeServer({
+		models: lazyModels.data as Body[],
+		headers: { server: "BaseHTTP/0.6 Python/3.12.13" },
+		routes: {
+			"/v1/models": () => (booting ? startingModels : lazyModels),
+			"/props": () => (booting ? 503 : lazyProps),
+		},
+	});
+	const fixture = makeHome([{ name: "basalt-lazy", baseUrl: mock.baseUrl }]);
+	try {
+		// 1. Idle --lazy: 1M context, vision, thinking, preserve_reasoning.
+		const idle = await runPi(fixture.home, "basalt-lazy");
+		const cols = listedColumns(idle.stdout, "basalt-lazy", "qwen4-35b");
+		assert.ok(cols, `missing qwen4-35b in:\n${idle.stdout}`);
+		assert.equal(cols[2], "1M");
+		assert.deepEqual(cols.slice(4, 6), ["yes", "yes"]);
+
+		// 2. Booting (--gpu-plan): status=starting and /props=503 must NOT break scan or drop preserve_reasoning.
+		booting = true;
+		const duringBoot = await runPi(fixture.home, "basalt-lazy");
+		const bootCols = listedColumns(duringBoot.stdout, "basalt-lazy", "qwen4-35b");
+		assert.ok(bootCols);
+		assert.equal(bootCols[2], "1M");
+		assert.deepEqual(bootCols.slice(4, 6), ["yes", "yes"]);
+
+		await runInference(fixture.home, "basalt-lazy", "qwen4-35b", "medium");
+		assert.deepEqual(controlled(mock.lastChat()), {
+			temperature: 1,
+			top_p: 0.95,
+			top_k: 20,
+			min_p: 0,
+			presence_penalty: 0,
+			chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high", preserve_reasoning: true },
+		});
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("Basalt multi-model (--config): enriches each model via /props?model=<id>", { concurrency: false }, async () => {
+	const mock = await startFakeServer({
+		models: engineFixture("basalt-multi-v1-models.json").data as Body[],
+		headers: { server: "BaseHTTP/0.6 Python/3.12.13" },
+		routes: {
+			"/props": engineFixture("basalt-props.json"),
+			"/props?model=qwen4-35b": engineFixture("basalt-props.json"),
+			"/props?model=gemma4-26b": engineFixture("basalt-multi-props-gemma4.json"),
+		},
+	});
+	const fixture = makeHome([{ name: "basalt-multi", baseUrl: mock.baseUrl }]);
+	try {
+		const listed = await runPi(fixture.home, "basalt-multi");
+		const q4 = listedColumns(listed.stdout, "basalt-multi", "qwen4-35b");
+		const g4 = listedColumns(listed.stdout, "basalt-multi", "gemma4-26b");
+		assert.ok(q4 && g4, `missing models in:\n${listed.stdout}`);
+		assert.equal(q4[2], "1M");
+		assert.equal(g4[2], "262.1K");
+		assert.deepEqual([...new Set(mock.requests)].sort(), [
+			"/props?model=gemma4-26b",
+			"/props?model=qwen4-35b",
+			"/v1/models",
+		]);
+
+		await runInference(fixture.home, "basalt-multi", "qwen4-35b", "medium");
+		assert.deepEqual(controlled(mock.lastChat()).chat_template_kwargs, {
+			enable_thinking: true,
+			reasoning_effort: "high",
+			preserve_reasoning: true,
+		});
+
+		await runInference(fixture.home, "basalt-multi", "gemma4-26b", "max");
+		assert.deepEqual(controlled(mock.lastChat()).chat_template_kwargs, {
+			enable_thinking: true,
+		});
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("llama-swap cold metadata (issue #264): registers 1M+vision+Basalt wire keys on cold start with zero upstream probes", { concurrency: false }, async () => {
+	const mock = await startFakeServer({
+		models: engineFixture("llamaswap-v1-models-metadata-cold.json").data as Body[],
+		routes: {
+			"/running": { running: [] },
+			"/upstream/basalt-qwen4/v1/models": 500,
+			"/upstream/basalt-qwen4/props": 500,
+			"/upstream/custom-text-member/v1/models": 500,
+		},
+	});
+	const tuned = {
+		slug: "tuned",
+		chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "high" },
+		sampling: { repetitionPenalty: 1.06 },
+		exposeAsModel: true,
+	};
+	const fixture = makeHome([
+		{
+			name: "swap-cold",
+			baseUrl: mock.baseUrl,
+			defaultContextWindow: 128000,
+			modelProfiles: {
+				"qwen4-35b": [tuned],
+				"my-plain-chat": [{ slug: "plain", sampling: { repetitionPenalty: 1.06 }, exposeAsModel: true }],
+			},
+		},
+	]);
+	try {
+		const listed = await runPi(fixture.home, "swap-cold");
+		assert.deepEqual([...new Set(mock.requests)].sort(), ["/running", "/v1/models"]);
+		const q4 = listedColumns(listed.stdout, "swap-cold", "qwen4-35b");
+		const plain = listedColumns(listed.stdout, "swap-cold", "my-plain-chat");
+		assert.ok(q4 && plain, `missing models in:\n${listed.stdout}`);
+		assert.equal(q4[2], "1M");
+		assert.deepEqual(q4.slice(4, 6), ["yes", "yes"]);
+		assert.equal(plain[2], "65.5K");
+		assert.deepEqual(plain.slice(4, 6), ["no", "no"]);
+
+		// Cold Basalt alias sends repetition_penalty (never repeat_penalty).
+		await runInference(fixture.home, "swap-cold", "qwen4-35b@tuned", "max");
+		assert.deepEqual(controlled(mock.lastChat()), {
+			repetition_penalty: 1.06,
+			chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high" },
+		});
+
+		// Cold llama.cpp alias (inherited from parent type="model") sends repeat_penalty.
+		await runInference(fixture.home, "swap-cold", "my-plain-chat@plain", "off");
+		assert.deepEqual(controlled(mock.lastChat()), {
+			repeat_penalty: 1.06,
+		});
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});

@@ -1,0 +1,35 @@
+{
+ "default_generation_settings": {
+  "n_ctx": 262144,
+  "params": {
+   "temperature": 1,
+   "top_p": 0.95,
+   "top_k": 64,
+   "n_predict": -1
+  }
+ },
+ "total_slots": 1,
+ "model_alias": "gemma4-26b",
+ "chat_template": "gemma4 encoder (serve/models/gemma4_encoding.py)",
+ "modalities": {
+  "vision": true,
+  "video": false
+ },
+ "models_autoload": true,
+ "is_sleeping": true,
+ "chat_template_caps": {
+  "supports_tool_calls": true,
+  "supports_parallel_tool_calls": true,
+  "supports_reasoning_effort": true,
+  "supports_system_role": true,
+  "supports_preserve_reasoning": false
+ },
+ "model_path": "/models/Gemma4-26B-A4B-NVFP4.basalt",
+ "build_info": "basalt 0.8.0",
+ "basalt": {
+  "version": "0.8.0",
+  "capabilities": [
+   "logprobs"
+  ]
+ }
+}

@@ -43,8 +43,8 @@ mlx-lm / MTPLX) the server source code.
    scan that the user starts for one source). The result is `ok`, `failed` or `none`. After
    `failed`, each model with the same id keeps the native values of the earlier scan:
    - llama.cpp `GET /props` → runtime `n_ctx`, `modalities.vision` and `chat_template` (single-model); when `role: "router"`, probes `GET /models` for unloaded models and per-model `status.args`/`status.preset`/`architecture`
-   - Basalt `GET /props` + `/v1/models` `reasoning.supported_efforts` → runtime `n_ctx`, `modalities.vision`, thinking controls, and `supports_preserve_reasoning`
-   - llama-swap `GET /running` (fail closed) → probes `/upstream/<member>/v1/models` and `/props` only for ready members; enriches Basalt / llama.cpp members and keeps per-model `serverType` so mixed sources send the right wire keys without waking unloaded members
+   - Basalt `GET /props` (or `GET /props?model=<id>` on `--config` multi-model servers) + `/v1/models` `reasoning.supported_efforts` → runtime `n_ctx`, `modalities.vision`, `--lazy` load state, thinking controls, and `supports_preserve_reasoning`
+   - llama-swap `GET /running` (fail closed) → probes `/upstream/<member>/v1/models` and `/props` only for ready members; reads official `meta.llamaswap` cold metadata (`issue #264`) for unloaded members without waking them; keeps per-model `serverType` so mixed sources send the right wire keys
    - oMLX `GET /v1/models/status` → effective `max_context_window`, `max_tokens`,
      `loaded`, `thinking_default` (matched by physical id *and* user alias)
    - Ollama `GET /api/ps` → loaded set and the context of each load; `GET /api/tags` →

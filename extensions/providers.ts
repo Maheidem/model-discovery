@@ -695,6 +695,54 @@ function matchPropsTarget(
 	return models.find((m) => names.has(String(m.id ?? "")));
 }
 
+function normalizeServerTypeName(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	if (!trimmed) return undefined;
+	const lower = trimmed.toLowerCase();
+	if (lower === "basalt") return "Basalt";
+	if (lower === "llama.cpp" || lower === "llamacpp" || lower === "llama-cpp" || lower === "llama-server") {
+		return "llama.cpp";
+	}
+	if (lower === "omlx") return "oMLX";
+	if (lower === "ollama") return "Ollama";
+	if (lower === "lm studio" || lower === "lmstudio" || lower === "lm-studio") return "LM Studio";
+	if (lower === "vllm") return "vLLM";
+	if (lower === "sglang") return "SGLang";
+	if (lower === "mtplx") return "MTPLX";
+	return trimmed;
+}
+
+function applyReasoningEfforts(
+	e: ModelEnrichment,
+	reasoning: Record<string, unknown>,
+	preserveDefault: boolean | null | undefined,
+): boolean {
+	const supportedEfforts = asStrings(reasoning.supported_efforts);
+	if (supportedEfforts === undefined) return false;
+	const hasOff = supportedEfforts.includes("none") || supportedEfforts.includes("off");
+	const activeEfforts = supportedEfforts.filter((v) => v !== "none" && v !== "off");
+	const defaultEffort = typeof reasoning.default_effort === "string" ? reasoning.default_effort : null;
+	const defaultOn = defaultEffort !== null && defaultEffort !== "none" && defaultEffort !== "off";
+	e.hasThinkingReport = true;
+	if (activeEfforts.length === 0) {
+		// Model has no reasoning control (supported_efforts: ["none"]).
+		e.thinkingDefault = null;
+		e.reasoningEfforts = null;
+		e.preserveThinkingDefault = null;
+	} else if (activeEfforts.length === 1 && hasOff) {
+		// Switch-only model (one thinking-on tier plus "none").
+		e.thinkingDefault = defaultOn;
+		e.reasoningEfforts = null;
+		if (preserveDefault !== undefined) e.preserveThinkingDefault = preserveDefault;
+	} else {
+		e.thinkingDefault = hasOff ? defaultOn : null;
+		e.reasoningEfforts = activeEfforts;
+		if (preserveDefault !== undefined) e.preserveThinkingDefault = preserveDefault;
+	}
+	return true;
+}
+
 /**
  * Extract thinking controls from Basalt's `/v1/models` `reasoning` object
  * (`{ supported_efforts, default_effort }`) and `/props` `chat_template_caps`.
@@ -723,33 +771,25 @@ function buildBasaltEnrichment(
 				});
 			}
 		}
-		if (asRecord(rawModel.status).value === "loaded") e.loaded = true;
-	}
-	const caps = props ? asRecord(props.chat_template_caps) : {};
-	const preserveSupported = caps.supports_preserve_reasoning === true;
-	const reasoning = rawModel ? asRecord(rawModel.reasoning) : {};
-	const supportedEfforts = asStrings(reasoning.supported_efforts);
-	if (supportedEfforts !== undefined) {
-		const hasOff = supportedEfforts.includes("none") || supportedEfforts.includes("off");
-		const activeEfforts = supportedEfforts.filter((v) => v !== "none" && v !== "off");
-		const defaultEffort = typeof reasoning.default_effort === "string" ? reasoning.default_effort : null;
-		const defaultOn = defaultEffort !== null && defaultEffort !== "none" && defaultEffort !== "off";
-		e.hasThinkingReport = true;
-		if (activeEfforts.length === 0) {
-			// Model has no reasoning control on Basalt (supported_efforts: ["none"]).
-			e.thinkingDefault = null;
-			e.reasoningEfforts = null;
-			e.preserveThinkingDefault = null;
-		} else if (activeEfforts.length === 1 && hasOff) {
-			// Switch-only model (one thinking-on tier plus "none").
-			e.thinkingDefault = defaultOn;
-			e.reasoningEfforts = null;
-			e.preserveThinkingDefault = preserveSupported ? true : null;
-		} else {
-			e.thinkingDefault = hasOff ? defaultOn : null;
-			e.reasoningEfforts = activeEfforts;
-			e.preserveThinkingDefault = preserveSupported ? true : null;
+		const statusValue = asRecord(rawModel.status).value;
+		if (statusValue === "loaded" && props?.is_sleeping !== true && rawModel.asleep !== true) {
+			e.loaded = true;
+		} else if (statusValue === "unloaded" || props?.is_sleeping === true || rawModel.asleep === true) {
+			e.loaded = false;
 		}
+	} else if (props?.is_sleeping === true) {
+		e.loaded = false;
+	}
+	const hasPropsCaps =
+		!!props &&
+		!!props.chat_template_caps &&
+		typeof props.chat_template_caps === "object" &&
+		!Array.isArray(props.chat_template_caps);
+	const caps = hasPropsCaps ? asRecord(props.chat_template_caps) : {};
+	const preserveDefault = hasPropsCaps ? (caps.supports_preserve_reasoning === true ? true : null) : undefined;
+	const reasoning = rawModel ? asRecord(rawModel.reasoning) : {};
+	if (applyReasoningEfforts(e, reasoning, preserveDefault)) {
+		// Reasoning controls extracted from supported_efforts.
 	} else if (caps.supports_reasoning_effort === false) {
 		e.hasThinkingReport = true;
 		e.thinkingDefault = null;
@@ -759,6 +799,42 @@ function buildBasaltEnrichment(
 		// Only parse actual Jinja templates; Basalt's Python encoders put a description string here.
 		e.chatTemplate = props.chat_template;
 	}
+	return e;
+}
+
+/**
+ * Extract cold fallback metadata from llama-swap's official `metadata:` block
+ * (issue #264), surfaced under `raw.meta.llamaswap` on both `type: "model"`
+ * and `type: "alias"` entries. Used ONLY when the member is unloaded.
+ */
+function buildLlamaSwapMetadataEnrichment(
+	model: Record<string, unknown>,
+	parentModel?: Record<string, unknown>,
+): ModelEnrichment {
+	const ls = asRecord(asRecord(model.meta).llamaswap);
+	const parentLs = parentModel && parentModel !== model ? asRecord(asRecord(parentModel.meta).llamaswap) : {};
+	const pick = (key: string): unknown => (ls[key] !== undefined ? ls[key] : parentLs[key]);
+
+	const e: ModelEnrichment = {};
+	const serverType = normalizeServerTypeName(pick("server_type") ?? pick("serverType"));
+	if (serverType) e.serverType = serverType;
+
+	const ctx = positive(pick("context_length")) ?? positive(pick("n_ctx"));
+	if (ctx !== undefined) e.contextWindow = ctx;
+
+	const arch = asRecord(pick("architecture"));
+	const modalities = asStrings(arch.input_modalities);
+	if (modalities && modalities.length > 0) {
+		e.vision = modalities.some((m) => {
+			const l = m.toLowerCase();
+			return l.includes("image") || l.includes("vision");
+		});
+	}
+
+	const caps = asRecord(pick("chat_template_caps"));
+	const preserveFlag = pick("preserve_reasoning") ?? caps.supports_preserve_reasoning;
+	const preserveDefault = typeof preserveFlag === "boolean" ? (preserveFlag ? true : null) : undefined;
+	applyReasoningEfforts(e, asRecord(pick("reasoning")), preserveDefault);
 	return e;
 }
 
@@ -906,14 +982,42 @@ export async function enrichModels(
 		if (serverType === "Basalt") {
 			// Native /props: runtime n_ctx, modalities.vision and chat_template_caps
 			// (supports_preserve_reasoning). Combined with /v1/models reasoning.supported_efforts.
-			const answer = await call("/props");
-			const props = answer.state === "ok" && answer.data.role !== "router" ? answer.data : undefined;
-			const propsTarget = props ? matchPropsTarget(models, props) : undefined;
-			for (const m of models) {
-				const e = buildBasaltEnrichment(m, m === propsTarget ? props : undefined);
+			// Single-model servers serve GET /props directly; multi-model (--config) servers
+			// expose per-model props via GET /props?model=<id> (plain /props returns only the
+			// currently active model).
+			if (models.length <= 1) {
+				const answer = await call("/props");
+				const props = answer.state === "ok" && answer.data.role !== "router" ? answer.data : undefined;
+				const propsTarget = props ? matchPropsTarget(models, props) : undefined;
+				for (const m of models) {
+					const e = buildBasaltEnrichment(m, m === propsTarget ? props : undefined);
+					if (Object.keys(e).length > 0) mergeEnrichment(m, e);
+				}
+				return enrichmentResult(answer);
+			}
+			const perModelAnswers = await Promise.all(
+				models.map(async (m) => {
+					const id = String(m.id ?? "");
+					const ans = id ? await call(`/props?model=${encodeURIComponent(id)}`) : ({ state: "missing" } as NativeAnswer);
+					return { model: m, answer: ans };
+				}),
+			);
+			if (perModelAnswers.every((item) => item.answer.state === "missing")) {
+				const fallback = await call("/props");
+				const props = fallback.state === "ok" && fallback.data.role !== "router" ? fallback.data : undefined;
+				const propsTarget = props ? matchPropsTarget(models, props) : undefined;
+				for (const m of models) {
+					const e = buildBasaltEnrichment(m, m === propsTarget ? props : undefined);
+					if (Object.keys(e).length > 0) mergeEnrichment(m, e);
+				}
+				return enrichmentResult(fallback);
+			}
+			for (const { model: m, answer } of perModelAnswers) {
+				const props = answer.state === "ok" && answer.data.role !== "router" ? answer.data : undefined;
+				const e = buildBasaltEnrichment(m, props);
 				if (Object.keys(e).length > 0) mergeEnrichment(m, e);
 			}
-			return enrichmentResult(answer);
+			return enrichmentResult(...perModelAnswers.map((item) => item.answer));
 		}
 		if (serverType === "llama-swap") {
 			// Fail-closed rule (L019): read GET /running first, which starts no engine.
@@ -924,8 +1028,6 @@ export async function enrichModels(
 				signal: options.signal,
 				timeoutMs: options.nativeTimeoutMs,
 			});
-			if (running.state === "unknown") return "failed";
-			if (running.state !== "llama-swap") return "none";
 
 			const byMember = new Map<string, Record<string, unknown>[]>();
 			for (const m of models) {
@@ -936,17 +1038,38 @@ export async function enrichModels(
 				byMember.set(member, group);
 			}
 			const earlier = enrichmentById(options.previous);
-			const answers: NativeAnswer[] = [];
-
-			// Unloaded members: zero network calls. Keep earlier enrichment (without
-			// `loaded`) and infer the underlying engine only when uncached.
-			for (const [member, memberModels] of byMember) {
-				if (running.ready.includes(member)) continue;
+			const applyUnloadedMember = (member: string, memberModels: Record<string, unknown>[]): void => {
+				const parent = memberModels.find((m) => asRecord(asRecord(m.meta).llamaswap).type === "model");
 				const inferred = inferLlamaSwapMemberServerType(member, memberModels);
 				for (const m of memberModels) {
-					restoreModelEnrichment(m, earlier);
+					const staticMeta = buildLlamaSwapMetadataEnrichment(m, parent);
+					const old = earlier.get(String(m.id ?? ""));
+					if (old) {
+						const { loaded: _loaded, ...kept } = old;
+						if (kept.contextWindowFrom === "loaded") kept.contextWindowFrom = "last-seen";
+						// Static meta.llamaswap fills gaps; earlier live enrichment wins over static hints.
+						const merged = { ...withoutUndefined(staticMeta), ...withoutUndefined(kept) };
+						if (Object.keys(merged).length > 0) mergeEnrichment(m, merged);
+					} else if (Object.keys(staticMeta).length > 0) {
+						mergeEnrichment(m, staticMeta);
+					}
 					if (!enrichmentOf(m)?.serverType && inferred) mergeEnrichment(m, { serverType: inferred });
 				}
+			};
+
+			if (running.state !== "llama-swap") {
+				// Fail closed: zero /upstream/* probes, but still read in-body meta.llamaswap.
+				for (const [member, memberModels] of byMember) applyUnloadedMember(member, memberModels);
+				return running.state === "unknown" ? "failed" : "none";
+			}
+
+			const answers: NativeAnswer[] = [];
+
+			// Unloaded members: zero network calls. Read official meta.llamaswap metadata,
+			// keep earlier live enrichment (without `loaded`), and infer engine only if unknown.
+			for (const [member, memberModels] of byMember) {
+				if (running.ready.includes(member)) continue;
+				applyUnloadedMember(member, memberModels);
 			}
 
 			// Ready members: probe /upstream/<member>/v1/models and /props in parallel.
@@ -978,6 +1101,18 @@ export async function enrichModels(
 					if (memberServerType === "Basalt") {
 						const singleUp = upModels.length === 1 ? upModels[0] : undefined;
 						const propsSingle = props && props.role !== "router" ? props : undefined;
+						const perModelProps = new Map<string, Record<string, unknown>>();
+						if (upModels.length > 1) {
+							await Promise.all(
+								upModels.map(async (u) => {
+									const uid = String(u.id ?? "");
+									if (!uid) return;
+									const ans = await call(`${prefix}/props?model=${encodeURIComponent(uid)}`);
+									answers.push(ans);
+									if (ans.state === "ok" && ans.data.role !== "router") perModelProps.set(uid, ans.data);
+								}),
+							);
+						}
 						for (const m of memberModels) {
 							const id = String(m.id ?? "");
 							const matchedUp =
@@ -986,9 +1121,12 @@ export async function enrichModels(
 								(propsSingle && typeof propsSingle.model_alias === "string"
 									? upModels.find((u) => String(u.id ?? "") === propsSingle.model_alias)
 									: undefined);
-							const e = buildBasaltEnrichment(matchedUp, propsSingle);
+							const matchedProps =
+								(matchedUp ? perModelProps.get(String(matchedUp.id ?? "")) : undefined) ??
+								(upModels.length <= 1 ? propsSingle : propsSingle && propsSingle.model_alias === id ? propsSingle : undefined);
+							const e = buildBasaltEnrichment(matchedUp, matchedProps);
 							e.serverType = "Basalt";
-							e.loaded = true;
+							if (e.loaded === undefined) e.loaded = true;
 							mergeEnrichment(m, e);
 						}
 					} else if (memberServerType === "llama.cpp") {
