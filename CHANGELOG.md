@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.18.0] - 2026-12-19
+
+### Added
+
+- **First-class native Splash (`splash serve`) provider support (`extensions/providers.ts`, `extensions/profiles.ts`, `extensions/model-plan.ts`, `extensions/index.ts`, `extensions/ui-model.ts`, `families/index.json` rev `5`, `docs/providers/splash.md`):**
+  - Detection via `Server: Splash` header or `/v1/models` `owned_by: "splash"` (runs before the `id.includes(":")` Ollama heuristic so Splash GGUF tags like `unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL` are never misdetected as Ollama behind proxies).
+  - Native `/v1/models` extraction for top-level `vision`, `input_modalities` (filtering non-Pi modalities such as `"pdf"`), and `reasoning` (`{ thinks, efforts, default }`, accurately recognizing `NO_REASONING` `{ thinks: null, efforts: [], default: null }` via `ENGINES_WITH_CAPABILITY_LIST` without false family fallback).
+  - Read-only `GET /status` enrichment (direct and ready `llama-swap` members) capturing runtime context, `reasoning_switch`, `chat_template.later_system` (`"native" | "patched" | "unsupported"`), `later_tools`, `weights.released`, `prep_slots`, `gpu_share`, and SSD disk usage.
+  - Wire & caching adapter: `chat_template_kwargs` transport (`families/index.json`), `repetition_penalty`, `llguidance` deterministic `$defs`/`$ref` + `maxLength` schema repair (`LOCAL_ENGINES`), and `later_system`-gated `supportsMidConvoSystemMessages` (`true` only when `"native"` or `"patched"`).
+  - Live `/discover doctor` Splash telemetry (`GET /status`, strict L019 fail-closed): hit rate %, reused / disk-reused tokens, prefill/decode t/s, draft acceptance %, SSD used/capacity GiB, and warnings for gated disk writes, memory pressure, and thermal state.
+- **Revamped `README.md` (627 → 154 lines) & scrubbed personal hostnames/paths** across public docs (`README.md`, `docs/model-families.md`, `docs/providers/splash.md`).
+
+### Fixed
+
+- **oMLX `reasoning_levels` thinking report (fixes #1):** when oMLX `/v1/models/status` returns `null` for template-probed fields (`thinking_default`, `preserve_thinking_default`, `reasoning_efforts`) on Python-rendered checkpoints (such as `qwen4_moe`, `mistral_large5`, `deepseek_v4*`, and Splash-backed models without a Jinja file), `applyOmlxThinking` now parses authoritative `reasoning_levels` (`"off"`/`"on"` as toggle stops, effort names as efforts, `[]` as non-thinking), leaves `hasThinkingReport` unset when all four fields are `null`/absent, and falls back to `family.thinking.readsPreserve` when `preserveThinkingDefault === undefined`.
+
 ## [0.17.1] - 2026-12-18
 
 ### Added

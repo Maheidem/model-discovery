@@ -498,7 +498,10 @@ export function resolveThinkingProfile(
 			{
 				toggle: typeof report.thinkingDefault === "boolean",
 				efforts,
-				readsPreserve: typeof report.preserveThinkingDefault === "boolean",
+				readsPreserve:
+					report.preserveThinkingDefault === undefined
+						? (family?.thinking?.readsPreserve ?? false)
+						: typeof report.preserveThinkingDefault === "boolean",
 				sendWhenNoFamily: report.preserveThinkingDefault === true,
 			},
 			defaultOn,

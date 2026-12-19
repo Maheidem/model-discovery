@@ -113,9 +113,10 @@ export const FALLBACK_MAX_TOKENS = 16_384;
  * The engines that list the capabilities of each model. For these engines, a
  * report with no thinking capability means "no thinking control" (Ollama
  * `capabilities` with no "thinking", LM Studio `capabilities` with no "reasoning",
- * 2026-11-28; Basalt `reasoning.supported_efforts: ["none"]`, 2026-12-17).
+ * 2026-11-28; Basalt `reasoning.supported_efforts: ["none"]`, 2026-12-17;
+ * Splash `reasoning: { thinks: null, efforts: [], default: null }`, 2026-12-19).
  */
-export const ENGINES_WITH_CAPABILITY_LIST: ReadonlySet<string> = new Set(["Ollama", "LM Studio", "Basalt"]);
+export const ENGINES_WITH_CAPABILITY_LIST: ReadonlySet<string> = new Set(["Ollama", "LM Studio", "Basalt", "Splash"]);
 
 export function thinkingTransportForServer(registry: FamilyRegistry, serverType: string): ThinkingTransport {
 	return registry.index.servers?.[serverType]?.thinking ?? "chat-template";

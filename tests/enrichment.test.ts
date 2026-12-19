@@ -255,54 +255,207 @@ test("oMLX: status supplies the model type, the vision fact and the thinking fie
 					reasoning_efforts: [],
 				},
 				{ id: "text-only", engine_type: "batched", model_type: "llm", thinking_default: null },
+				{
+					id: "non-thinking",
+					engine_type: "batched",
+					model_type: "llm",
+					thinking_default: null,
+					preserve_thinking_default: null,
+					reasoning_efforts: null,
+					reasoning_levels: [],
+				},
 				{ id: "Qwen3-ASR", engine_type: "audio_stt", model_type: "audio_stt" },
 				{ id: "engine-only", engine_type: "embedding" },
 			],
 		},
 	});
-	const models = [
-		{ id: "Qwen3.8-27B" },
-		{ id: "gemma-4-e4b" },
-		{ id: "Inkling-2-Mini" },
-		{ id: "text-only" },
-		{ id: "Qwen3-ASR" },
-		{ id: "engine-only" },
-	];
-	await enrichModels(url, undefined, "oMLX", models);
-	const [qwen, gemma, inkling, textOnly, asr, engineOnly] = models.map(extractModelConfig);
+	try {
+		const models = [
+			{ id: "Qwen3.8-27B" },
+			{ id: "gemma-4-e4b" },
+			{ id: "Inkling-2-Mini" },
+			{ id: "text-only" },
+			{ id: "non-thinking" },
+			{ id: "Qwen3-ASR" },
+			{ id: "engine-only" },
+		];
+		await enrichModels(url, undefined, "oMLX", models);
+		const [qwen, gemma, inkling, textOnly, nonThinking, asr, engineOnly] = models.map(extractModelConfig);
 
-	// The alias of /v1/models gets the status entry of the real name.
-	assert.equal(qwen.modelType, "vlm");
-	assert.equal(qwen.vision, true);
-	assert.deepEqual(qwen.input, ["text", "image"]);
-	assert.equal(qwen.reasoning, true);
-	assert.deepEqual(qwen.thinking, {
-		thinkingDefault: true,
-		preserveThinkingDefault: true,
-		reasoningEfforts: ["low", "medium", "xhigh"],
+		// The alias of /v1/models gets the status entry of the real name.
+		assert.equal(qwen.modelType, "vlm");
+		assert.equal(qwen.vision, true);
+		assert.deepEqual(qwen.input, ["text", "image"]);
+		assert.equal(qwen.reasoning, true);
+		assert.deepEqual(qwen.thinking, {
+			thinkingDefault: true,
+			preserveThinkingDefault: true,
+			reasoningEfforts: ["low", "medium", "xhigh"],
+		});
+
+		assert.deepEqual(gemma.thinking, { thinkingDefault: false, preserveThinkingDefault: true, reasoningEfforts: null });
+		assert.equal(gemma.reasoning, null);
+
+		// null and [] stay as they are: they have a meaning.
+		assert.deepEqual(inkling.thinking, { thinkingDefault: null, preserveThinkingDefault: null, reasoningEfforts: [] });
+
+		// All-null template fields without reasoning_levels produce no report so family fallbacks are not suppressed.
+		assert.equal(textOnly.modelType, "llm");
+		assert.equal(textOnly.vision, false);
+		assert.deepEqual(textOnly.input, ["text"]);
+		assert.equal(textOnly.thinking, null);
+
+		// Explicit empty reasoning_levels: [] reports no thinking control.
+		assert.deepEqual(nonThinking.thinking, {
+			thinkingDefault: null,
+			preserveThinkingDefault: null,
+			reasoningEfforts: null,
+		});
+
+		// An entry with no thinking field gives no thinking report.
+		assert.equal(asr.modelType, "audio_stt");
+		assert.equal(asr.vision, null);
+		assert.equal(asr.thinking, null);
+		assert.equal(engineOnly.modelType, "embedding");
+	} finally {
+		await close();
+	}
+});
+
+test("oMLX: reasoning_levels populates thinking controls when template probes are all null", async () => {
+	const { url, close } = await jsonServer({
+		"/v1/models/status": {
+			models: [
+				{
+					id: "qwen4-35b-a3b",
+					model_type: "vlm",
+					thinking_default: null,
+					preserve_thinking_default: null,
+					reasoning_efforts: null,
+					reasoning_levels: ["off", "low", "high", "xhigh"],
+				},
+				{
+					id: "efforts-only",
+					model_type: "vlm",
+					thinking_default: null,
+					preserve_thinking_default: null,
+					reasoning_efforts: null,
+					reasoning_levels: ["low", "high", "max"],
+				},
+				{
+					id: "toggle-only",
+					model_type: "llm",
+					thinking_default: null,
+					preserve_thinking_default: null,
+					reasoning_efforts: null,
+					reasoning_levels: ["off", "on"],
+				},
+				{
+					id: "none-effort",
+					model_type: "llm",
+					thinking_default: null,
+					preserve_thinking_default: null,
+					reasoning_efforts: null,
+					reasoning_levels: ["none", "low", "high"],
+				},
+				{
+					id: "all-null-explicit",
+					model_type: "vlm",
+					thinking_default: null,
+					preserve_thinking_default: null,
+					reasoning_efforts: null,
+					reasoning_levels: null,
+				},
+				{
+					id: "only-off",
+					model_type: "llm",
+					thinking_default: null,
+					preserve_thinking_default: null,
+					reasoning_efforts: null,
+					reasoning_levels: ["off"],
+				},
+				{
+					id: "template-wins",
+					model_type: "vlm",
+					thinking_default: false,
+					preserve_thinking_default: true,
+					reasoning_efforts: ["low"],
+					reasoning_levels: ["off", "low", "medium", "xhigh"],
+				},
+				{
+					id: "empty-efforts-wins",
+					model_type: "vlm",
+					thinking_default: null,
+					preserve_thinking_default: null,
+					reasoning_efforts: [],
+					reasoning_levels: ["low", "medium", "high", "xhigh", "max"],
+				},
+			],
+		},
 	});
+	try {
+		const models = [
+			{ id: "qwen4-35b-a3b" },
+			{ id: "efforts-only" },
+			{ id: "toggle-only" },
+			{ id: "none-effort" },
+			{ id: "all-null-explicit" },
+			{ id: "only-off" },
+			{ id: "template-wins" },
+			{ id: "empty-efforts-wins" },
+		];
+		await enrichModels(url, undefined, "oMLX", models);
+		const [qwen4, effortsOnly, toggleOnly, noneEffort, allNull, onlyOff, templateWins, emptyEffortsWins] =
+			models.map(extractModelConfig);
 
-	assert.deepEqual(gemma.thinking, { thinkingDefault: false, preserveThinkingDefault: true, reasoningEfforts: null });
-	assert.equal(gemma.reasoning, null);
+		assert.equal(qwen4.reasoning, true);
+		assert.equal(qwen4.vision, true);
+		assert.deepEqual(qwen4.thinking, {
+			thinkingDefault: true,
+			preserveThinkingDefault: undefined,
+			reasoningEfforts: ["low", "high", "xhigh"],
+		});
 
-	// null and [] stay as they are: they have a meaning.
-	assert.deepEqual(inkling.thinking, { thinkingDefault: null, preserveThinkingDefault: null, reasoningEfforts: [] });
+		assert.deepEqual(effortsOnly.thinking, {
+			thinkingDefault: null,
+			preserveThinkingDefault: undefined,
+			reasoningEfforts: ["low", "high", "max"],
+		});
 
-	assert.equal(textOnly.modelType, "llm");
-	assert.equal(textOnly.vision, false);
-	assert.deepEqual(textOnly.input, ["text"]);
-	assert.deepEqual(textOnly.thinking, {
-		thinkingDefault: null,
-		preserveThinkingDefault: null,
-		reasoningEfforts: null,
-	});
+		assert.deepEqual(toggleOnly.thinking, {
+			thinkingDefault: true,
+			preserveThinkingDefault: undefined,
+			reasoningEfforts: null,
+		});
 
-	// An entry with no thinking field gives no thinking report.
-	assert.equal(asr.modelType, "audio_stt");
-	assert.equal(asr.vision, null);
-	assert.equal(asr.thinking, null);
-	assert.equal(engineOnly.modelType, "embedding");
-	await close();
+		assert.deepEqual(noneEffort.thinking, {
+			thinkingDefault: null,
+			preserveThinkingDefault: undefined,
+			reasoningEfforts: ["none", "low", "high"],
+		});
+
+		assert.equal(allNull.thinking, null);
+
+		assert.deepEqual(onlyOff.thinking, {
+			thinkingDefault: null,
+			preserveThinkingDefault: null,
+			reasoningEfforts: null,
+		});
+
+		assert.deepEqual(templateWins.thinking, {
+			thinkingDefault: false,
+			preserveThinkingDefault: true,
+			reasoningEfforts: ["low"],
+		});
+
+		assert.deepEqual(emptyEffortsWins.thinking, {
+			thinkingDefault: null,
+			preserveThinkingDefault: null,
+			reasoningEfforts: [],
+		});
+	} finally {
+		await close();
+	}
 });
 
 test("oMLX: model_type on a /v1/models entry gives the model type and vision with no enrichment", () => {
@@ -903,6 +1056,180 @@ test("llama.cpp router /models passive cache enrichment: parses status.args and 
 			cacheDisk: true,
 			swaFull: false,
 			noContextShift: false,
+		});
+	} finally {
+		await close();
+	}
+});
+
+// ---------------------------------------------------------------------------
+// Splash standalone enrichment (/v1/models + GET /status)
+// ---------------------------------------------------------------------------
+
+test("Splash: extractModelConfig handles top-level vision, input_modalities (filtering pdf), and reasoning modes directly", () => {
+	// Multi-effort VLM with pdf modality
+	const qwen4 = extractModelConfig({
+		id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
+		owned_by: "splash",
+		context_length: 1048576,
+		vision: true,
+		input_modalities: ["text", "image", "pdf"],
+		reasoning: { thinks: true, efforts: ["low", "high", "xhigh"], default: "high" },
+	});
+	assert.equal(qwen4.contextWindow, 1048576);
+	assert.equal(qwen4.vision, true);
+	assert.deepEqual(qwen4.input, ["text", "image"]);
+	assert.equal(qwen4.reasoning, true);
+	assert.deepEqual(qwen4.thinking, {
+		thinkingDefault: true,
+		preserveThinkingDefault: undefined,
+		reasoningEfforts: ["low", "high", "xhigh"],
+	});
+
+	// Toggle-only model
+	const toggleOnly = extractModelConfig({
+		id: "Qwen3.6-35B-A3B",
+		owned_by: "splash",
+		vision: false,
+		input_modalities: ["text", "pdf"],
+		reasoning: { thinks: true, efforts: [], default: null },
+	});
+	assert.equal(toggleOnly.vision, false);
+	assert.deepEqual(toggleOnly.input, ["text"]);
+	assert.equal(toggleOnly.reasoning, true);
+	assert.deepEqual(toggleOnly.thinking, {
+		thinkingDefault: true,
+		preserveThinkingDefault: undefined,
+		reasoningEfforts: null,
+	});
+
+	// NO_REASONING ({ thinks: null, efforts: [], default: null }) must NEVER become reasoning: true
+	const noReasoning = extractModelConfig({
+		id: "flint-chat",
+		owned_by: "splash",
+		vision: false,
+		reasoning: { thinks: null, efforts: [], default: null },
+	});
+	assert.equal(noReasoning.vision, false);
+	assert.equal(noReasoning.reasoning, false);
+	assert.deepEqual(noReasoning.thinking, {
+		thinkingDefault: null,
+		preserveThinkingDefault: null,
+		reasoningEfforts: null,
+	});
+});
+
+test("Splash: GET /status enriches runtime context, later_system, later_tools, weights.released, prep_slots, gpu_share, and SSD disk info", async () => {
+	const seenAuth: Array<string | undefined> = [];
+	const { url, close } = await jsonServer({
+		"/v1/models": {
+			object: "list",
+			data: [
+				{
+					id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
+					owned_by: "splash",
+					max_model_len: 1048576,
+					context_length: 1048576,
+					vision: true,
+					input_modalities: ["text", "image", "pdf"],
+					reasoning: { thinks: true, efforts: ["low", "high", "xhigh"], default: "high" },
+				},
+			],
+		},
+		"/status": (req: IncomingMessage) => {
+			seenAuth.push(req.headers.authorization);
+			return {
+				ready: true,
+				capabilities: { max_context_tokens: 524288 },
+				vision: true,
+				reasoning_switch: true,
+				chat_template: { later_system: "patched", later_tools: "in_place" },
+				weights: { released: true, restoring: false },
+				frontend: { preparation_capacity: 4 },
+				gpu_share: { percent: 80 },
+				disk: { used_bytes: 4 * 1024 ** 3, capacity_bytes: 32 * 1024 ** 3 },
+			};
+		},
+	});
+	try {
+		const { models, serverType, enrichment } = await fetchModels(url, "splash-secret");
+		assert.equal(serverType, "Splash");
+		assert.equal(enrichment, "ok");
+		assert.deepEqual(seenAuth, ["Bearer splash-secret"]);
+		const cfg = extractModelConfig(models[0]);
+		assert.equal(cfg.contextWindow, 524288);
+		assert.equal(cfg.vision, true);
+		assert.deepEqual(cfg.input, ["text", "image"]);
+		assert.equal(cfg.loaded, false);
+		assert.equal(cfg.reasoning, true);
+		assert.deepEqual(cfg.thinking, {
+			thinkingDefault: true,
+			preserveThinkingDefault: undefined,
+			reasoningEfforts: ["low", "high", "xhigh"],
+		});
+		assert.deepEqual(cfg.cache, {
+			splashLaterSystem: "patched",
+			splashLaterTools: "in_place",
+			splashWeightsReleased: true,
+			splashPrepCapacity: 4,
+			splashGpuSharePercent: 80,
+			splashDiskUsedBytes: 4 * 1024 ** 3,
+			splashDiskCapacityBytes: 32 * 1024 ** 3,
+		});
+	} finally {
+		await close();
+	}
+});
+
+test("Splash: GET /status named-template later_system dict and 404 -> none fallback", async () => {
+	// 1. Named template dict with all native/patched -> "patched"; one unsupported -> "unsupported".
+	const cases: Array<{ laterSystem: unknown; expected: "native" | "patched" | "unsupported" }> = [
+		{ laterSystem: { default: "native", tool: "native" }, expected: "native" },
+		{ laterSystem: { default: "native", tool: "patched" }, expected: "patched" },
+		{ laterSystem: { default: "native", tool: "unsupported" }, expected: "unsupported" },
+	];
+	for (const item of cases) {
+		const { url, close } = await jsonServer({
+			"/status": { ready: true, chat_template: { later_system: item.laterSystem } },
+		});
+		try {
+			const models: Record<string, unknown>[] = [{ id: "m", owned_by: "splash" }];
+			const res = await enrichModels(url, undefined, "Splash", models);
+			assert.equal(res, "ok");
+			assert.equal(extractModelConfig(models[0]).cache?.splashLaterSystem, item.expected);
+		} finally {
+			await close();
+		}
+	}
+
+	// 2. Missing /status (404) -> enrichment "none", keeps /v1/models reasoning & vision.
+	const { url, close } = await jsonServer({
+		"/v1/models": {
+			object: "list",
+			data: [
+				{
+					id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
+					owned_by: "splash",
+					context_length: 1048576,
+					vision: true,
+					input_modalities: ["text", "image", "pdf"],
+					reasoning: { thinks: true, efforts: ["low", "high", "xhigh"], default: "high" },
+				},
+			],
+		},
+	});
+	try {
+		const { models, serverType, enrichment } = await fetchModels(url);
+		assert.equal(serverType, "Splash");
+		assert.equal(enrichment, "none");
+		const cfg = extractModelConfig(models[0]);
+		assert.equal(cfg.contextWindow, 1048576);
+		assert.equal(cfg.vision, true);
+		assert.deepEqual(cfg.input, ["text", "image"]);
+		assert.deepEqual(cfg.thinking, {
+			thinkingDefault: true,
+			preserveThinkingDefault: undefined,
+			reasoningEfforts: ["low", "high", "xhigh"],
 		});
 	} finally {
 		await close();

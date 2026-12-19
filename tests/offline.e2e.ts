@@ -1872,3 +1872,186 @@ test("response_format.json_schema.schema with nested $defs/$ref and maxLength=20
 		fixture.cleanup();
 	}
 });
+
+test("oMLX issue #1: qwen4-35b-a3b with only reasoning_levels registers thinking: yes and sends Qwen 4 controls and sampling", { concurrency: false }, async () => {
+	const mock = await omlxServer([
+		{
+			id: "qwen4-35b-a3b",
+			modelType: "vlm",
+			status: {
+				thinking_default: null,
+				preserve_thinking_default: null,
+				reasoning_efforts: null,
+				reasoning_levels: ["off", "low", "high", "xhigh"],
+			},
+		},
+	]);
+	const fixture = makeHome([{ name: "omlx-qwen4", baseUrl: mock.baseUrl }]);
+	try {
+		const listed = await runPi(fixture.home, "omlx-qwen4");
+		const header = listed.stdout.split("\n").find((line) => /\bthinking\b/.test(line) && /\bimages\b/.test(line));
+		const line = listed.stdout.split("\n").find((entry) => entry.includes("qwen4-35b-a3b"));
+		assert.ok(header && line, `missing qwen4-35b-a3b row in:\n${listed.stdout}`);
+		const thinkingCol = line.slice(header.indexOf("thinking")).trim().split(/\s+/)[0];
+		const imagesCol = line.slice(header.indexOf("images")).trim().split(/\s+/)[0];
+		assert.equal(thinkingCol, "yes", `expected thinking: yes in:\n${listed.stdout}`);
+		assert.equal(imagesCol, "yes", `expected images: yes in:\n${listed.stdout}`);
+
+		const expectedByLevel: Record<Level, Body> = {
+			off: {
+				chat_template_kwargs: { enable_thinking: false, preserve_thinking: true },
+				...QWEN38_OFF,
+			},
+			low: {
+				chat_template_kwargs: { enable_thinking: true, reasoning_effort: "low", preserve_thinking: true },
+				...QWEN38_ON,
+			},
+			medium: {
+				chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: true },
+				...QWEN38_ON,
+			},
+			max: {
+				chat_template_kwargs: { enable_thinking: true, reasoning_effort: "xhigh", preserve_thinking: true },
+				...QWEN38_ON,
+			},
+		};
+		for (const level of LEVELS) {
+			await runInference(fixture.home, "omlx-qwen4", "qwen4-35b-a3b", level);
+			assert.equal(mock.lastChat().model, "qwen4-35b-a3b");
+			assert.deepEqual(controlled(mock.lastChat()), expectedByLevel[level], `qwen4-35b-a3b at ${level}`);
+		}
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("Splash standalone: detects Splash despite GGUF colon ID, registers thinking/image/1M ctx, sends chat_template_kwargs + repetition_penalty, and handles NO_REASONING", { concurrency: false }, async () => {
+	const qwen4Id = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL";
+	const flintId = "flint-chat";
+	const mock = await startFakeServer({
+		headers: { server: "Splash" },
+		models: [
+			{
+				id: qwen4Id,
+				object: "model",
+				created: 0,
+				owned_by: "splash",
+				max_model_len: 1048576,
+				context_length: 1048576,
+				vision: true,
+				input_modalities: ["text", "image", "pdf"],
+				reasoning: { thinks: true, efforts: ["low", "high", "xhigh"], default: "high" },
+			},
+			{
+				id: flintId,
+				object: "model",
+				created: 0,
+				owned_by: "splash",
+				max_model_len: 262144,
+				context_length: 262144,
+				vision: false,
+				input_modalities: ["text"],
+				reasoning: { thinks: null, efforts: [], default: null },
+			},
+		],
+		routes: {
+			"/status": {
+				ready: true,
+				capabilities: { max_context_tokens: 1048576 },
+				vision: true,
+				reasoning_switch: true,
+				chat_template: { later_system: "patched", later_tools: "in_place" },
+				weights: { released: false, restoring: false },
+				frontend: { preparation_capacity: 4 },
+				gpu_share: { percent: 100 },
+				disk: { used_bytes: 2 * 1024 ** 3, capacity_bytes: 32 * 1024 ** 3, writes_gated: "no" },
+				cache: { token_hit_rate: 0.9, reused_tokens: 9000, prompt_tokens: 10000, reused_disk_tokens: 1000 },
+				metrics: { prefill_tokens_per_second: 500, decode_tokens_per_second: 75, draft_acceptance_rate: 0.72 },
+				memory_pressure: "normal",
+				thermal_state: "nominal",
+			},
+		},
+	});
+	const fixture = makeHome([
+		{
+			name: "splash-e2e",
+			baseUrl: mock.baseUrl,
+			profileSchemaVersion: 3,
+			modelProfiles: {
+				[qwen4Id]: [
+					{
+						slug: "rep-check",
+						chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: true },
+						sampling: { temperature: 1, repetitionPenalty: 1.05 },
+						exposeAsModel: true,
+					},
+				],
+			},
+		},
+	]);
+	const env = { PI_CACHE_RETENTION: "long" };
+	try {
+		const listed = await runPi(fixture.home, "splash-e2e");
+		const saved = readConfig(fixture.configPath)[0];
+		assert.equal(saved.serverType, "Splash", "GGUF colon ID must be detected as Splash, not Ollama");
+
+		const header = listed.stdout.split("\n").find((line) => /\bthinking\b/.test(line) && /\bimages\b/.test(line));
+		assert.ok(header, `missing header in:\n${listed.stdout}`);
+		const col = (id: string, name: string) => {
+			const row = listed.stdout.split("\n").find((entry) => entry.includes(` ${id} `) || entry.includes(`\t${id}\t`));
+			assert.ok(row, `missing row for ${id} in:\n${listed.stdout}`);
+			return row.slice(header.indexOf(name)).trim().split(/\s+/)[0];
+		};
+
+		// Qwen4: thinking yes, images yes (pdf stripped), 1M context
+		assert.equal(col(qwen4Id, "thinking"), "yes");
+		assert.equal(col(qwen4Id, "images"), "yes");
+		assert.match(col(qwen4Id, "context"), /^1(?:\.0)?M$/);
+
+		// Flint NO_REASONING: thinking no, images no
+		assert.equal(col(flintId, "thinking"), "no");
+		assert.equal(col(flintId, "images"), "no");
+
+		// Qwen4 inference at off/low/medium/max sends exact chat_template_kwargs + zero cloud cache fields / zero x-session-id
+		const expectedByLevel: Record<Level, Body> = {
+			off: { chat_template_kwargs: { enable_thinking: false, preserve_thinking: true }, ...QWEN38_OFF },
+			low: { chat_template_kwargs: { enable_thinking: true, reasoning_effort: "low", preserve_thinking: true }, ...QWEN38_ON },
+			medium: { chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: true }, ...QWEN38_ON },
+			max: { chat_template_kwargs: { enable_thinking: true, reasoning_effort: "xhigh", preserve_thinking: true }, ...QWEN38_ON },
+		};
+		for (const level of LEVELS) {
+			await runInference(fixture.home, "splash-e2e", qwen4Id, level, env);
+			const body = mock.lastChat();
+			const headers = mock.lastChatHeaders();
+			assert.equal(body.model, qwen4Id);
+			assert.deepEqual(controlled(body), expectedByLevel[level], `Splash Qwen4 at ${level}`);
+			assert.equal("store" in body, false);
+			assert.equal("prompt_cache_key" in body, false);
+			assert.equal("prompt_cache_retention" in body, false);
+			assert.equal(headers["x-session-id"], undefined);
+		}
+
+		// Fixed alias with repetitionPenalty sends repetition_penalty (not repeat_penalty)
+		await runInference(fixture.home, "splash-e2e", `${qwen4Id}@rep-check`, "off", env);
+		const repBody = mock.lastChat();
+		assert.equal(repBody.model, qwen4Id);
+		assert.equal(repBody.repetition_penalty, 1.05);
+		assert.equal(repBody.repeat_penalty, undefined);
+		assert.deepEqual(repBody.chat_template_kwargs, {
+			enable_thinking: true,
+			reasoning_effort: "high",
+			preserve_thinking: true,
+		});
+
+		// NO_REASONING model sends zero thinking fields on inference
+		await runInference(fixture.home, "splash-e2e", flintId, "off", env);
+		const flintBody = mock.lastChat();
+		assert.equal(flintBody.model, flintId);
+		assert.equal(flintBody.chat_template_kwargs, undefined);
+		assert.equal(flintBody.reasoning_effort, undefined);
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});

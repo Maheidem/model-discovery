@@ -816,3 +816,101 @@ test("doctor diagnostics emits token-0 cache note for Muse Glimmer 1.5 and Mistr
 	];
 	assert.doesNotMatch(buildDiagnosticsLines(cascadeOnly).join("\n"), /Cache note:/);
 });
+
+test("doctor diagnostics renders Splash live telemetry, warnings, and passive model cache metadata", () => {
+	const splashProviders: DiscoveredProvider[] = [
+		{
+			name: "splash-healthy",
+			baseUrl: "http://127.0.0.1:8000",
+			serverType: "Splash",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
+					[ENRICH_KEY]: {
+						cache: {
+							splashLaterSystem: "patched",
+							splashLaterTools: "in_place",
+							splashWeightsReleased: true,
+							splashPrepCapacity: 4,
+							splashGpuSharePercent: 80,
+							splashDiskUsedBytes: 4.5 * 1024 ** 3,
+							splashDiskCapacityBytes: 32 * 1024 ** 3,
+						},
+					},
+				},
+			],
+		},
+		{
+			name: "splash-warn",
+			baseUrl: "http://127.0.0.1:8001",
+			serverType: "Splash",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "custom-model",
+					[ENRICH_KEY]: {
+						cache: {
+							splashLaterSystem: "unsupported",
+							splashPrepCapacity: 2,
+							splashGpuSharePercent: 100,
+						},
+					},
+				},
+			],
+		},
+	];
+
+	const text = buildDiagnosticsLines(splashProviders, [], {
+		adapterNotesByProvider: {
+			"splash-healthy": "mid-convo system preserved · cloud cache keys off",
+			"splash-warn": "cloud cache keys off",
+		},
+		telemetryByProvider: {
+			"splash-healthy": {
+				engine: "Splash",
+				cacheEfficiency: 88.5,
+				cachedTokens: 14_200,
+				promptTokens: 16_000,
+				diskCachedTokens: 3_100,
+				avgPrefillTps: 720.4,
+				avgDecodeTps: 84.2,
+				draftAcceptanceRate: 0.764,
+				diskUsedBytes: 4.5 * 1024 ** 3,
+				diskCapacityBytes: 32 * 1024 ** 3,
+				diskWritesGated: "no",
+				memoryPressure: "normal",
+				thermalState: "nominal",
+			},
+			"splash-warn": {
+				engine: "Splash",
+				cacheEfficiency: 50,
+				diskWritesGated: "daily_cap",
+				memoryPressure: "warn",
+				thermalState: "serious",
+			},
+		},
+	}).join("\n");
+
+	assert.match(text, /adapter: mid-convo system preserved · cloud cache keys off/);
+	assert.match(
+		text,
+		/live cache: hit rate 88\.5% · 14\.2K\/16\.0K reused tok \(3\.1K disk\) · prefill 720 t\/s · decode 84 t\/s · draft accept 76\.4% · SSD 4\.5 GiB\/32\.0 GiB/,
+	);
+	assert.doesNotMatch(text, /warning: disk writes gated \(no\)/);
+	assert.match(
+		text,
+		/unsloth\/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL: cache · later_system patched · later_tools in_place · weights released \(idle\) · prep slots 4 · GPU share 80% · SSD 4\.5 GiB\/32\.0 GiB/,
+	);
+
+	// Warnings on splash-warn
+	assert.match(
+		text,
+		/live cache: hit rate 50% · warning: disk writes gated \(daily_cap\) · warning: memory pressure warn · warning: thermal serious/,
+	);
+	assert.match(
+		text,
+		/custom-model: cache warning · later_system unsupported \(mid-convo system messages rejected\) · prep slots 2/,
+	);
+	assert.doesNotMatch(text, /GPU share 100%/);
+});

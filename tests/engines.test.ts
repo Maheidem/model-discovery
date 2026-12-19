@@ -674,6 +674,260 @@ test("oMLX: a status entry with no thinking value keeps the earlier result (no p
 	assert.equal(resolved.reasoningSource, "default");
 });
 
+test("oMLX: qwen4-35b-a3b with only reasoning_levels resolves full Qwen 4 controls, preserve_thinking and sampling (issue #1)", async () => {
+	await withServer(
+		{
+			"/v1/models": {
+				object: "list",
+				data: [{ id: "qwen4-35b-a3b", owned_by: "omlx", model_type: "vlm" }],
+			},
+			"/v1/models/status": {
+				models: [
+					{
+						id: "qwen4-35b-a3b",
+						model_type: "vlm",
+						thinking_default: null,
+						preserve_thinking_default: null,
+						reasoning_efforts: null,
+						reasoning_levels: ["off", "low", "high", "xhigh"],
+					},
+				],
+			},
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			assert.equal(scan.serverType, "oMLX");
+			assert.equal(scan.enrichment, "ok");
+
+			const cfg = configOf(scan.models, "qwen4-35b-a3b");
+			const resolved = resolveModel({}, cfg, registry, scan.serverType);
+			assert.equal(resolved.family?.id, "qwen4");
+			assert.equal(resolved.reasoning, true);
+			assert.equal(resolved.reasoningSource, "server");
+			assert.equal(resolved.vision, true);
+			assert.deepEqual(resolved.thinking, {
+				toggle: true,
+				efforts: ["low", "high", "xhigh"],
+				preserveThinking: true,
+				defaultOn: true,
+				source: "server",
+			});
+			assert.deepEqual(resolved.levelMap?.offered, ["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+			assert.deepEqual(
+				resolved.defaults?.presets.map((p) => p.slug),
+				["instruct", "thinking-low", "thinking-high", "thinking-xhigh"],
+			);
+			assert.equal(resolved.defaults?.routing.aliasSlug, "adaptive");
+
+			const qwen4Off = { temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0, presence_penalty: 1.5 };
+			const qwen4On = { temperature: 1, top_p: 0.95, top_k: 20, min_p: 0, presence_penalty: 0 };
+			assert.deepEqual(resolved.baseLevelParams?.off, {
+				...qwen4Off,
+				chat_template_kwargs: { enable_thinking: false, preserve_thinking: true },
+			});
+			for (const [level, effort] of [
+				["minimal", "low"],
+				["low", "low"],
+				["medium", "high"],
+				["high", "high"],
+				["xhigh", "xhigh"],
+				["max", "xhigh"],
+			] as const) {
+				assert.deepEqual(
+					resolved.baseLevelParams?.[level],
+					{
+						...qwen4On,
+						chat_template_kwargs: { enable_thinking: true, reasoning_effort: effort, preserve_thinking: true },
+					},
+					`qwen4 level ${level}`,
+				);
+			}
+		},
+	);
+});
+
+test("oMLX: unknown models with only reasoning_levels, all-null fallbacks, non-thinking models and precedence", async () => {
+	await withServer(
+		{
+			"/v1/models": {
+				object: "list",
+				data: [
+					{ id: "mystery-toggle-efforts", owned_by: "omlx", model_type: "llm" },
+					{ id: "mystery-efforts-only", owned_by: "omlx", model_type: "llm" },
+					{ id: "mystery-toggle-only", owned_by: "omlx", model_type: "llm" },
+					{ id: "qwen4-all-null-omitted", owned_by: "omlx", model_type: "vlm" },
+					{ id: "qwen4-all-null-explicit", owned_by: "omlx", model_type: "vlm" },
+					{ id: "plain-instruct-8b", owned_by: "omlx", model_type: "llm" },
+					{ id: "Qwen3-30B-A3B-Instruct-2507", owned_by: "omlx", model_type: "llm" },
+					{ id: "Inkling-2-Mini", owned_by: "omlx", model_type: "vlm" },
+					{ id: "Qwen3.8-27B", owned_by: "omlx", model_type: "vlm" },
+				],
+			},
+			"/v1/models/status": {
+				models: [
+					{
+						id: "mystery-toggle-efforts",
+						model_type: "llm",
+						thinking_default: null,
+						preserve_thinking_default: null,
+						reasoning_efforts: null,
+						reasoning_levels: ["off", "low", "high", "xhigh"],
+					},
+					{
+						id: "mystery-efforts-only",
+						model_type: "llm",
+						thinking_default: null,
+						preserve_thinking_default: null,
+						reasoning_efforts: null,
+						reasoning_levels: ["low", "high", "max"],
+					},
+					{
+						id: "mystery-toggle-only",
+						model_type: "llm",
+						thinking_default: null,
+						preserve_thinking_default: null,
+						reasoning_efforts: null,
+						reasoning_levels: ["off", "on"],
+					},
+					{
+						id: "qwen4-all-null-omitted",
+						model_type: "vlm",
+						thinking_default: null,
+						preserve_thinking_default: null,
+						reasoning_efforts: null,
+					},
+					{
+						id: "qwen4-all-null-explicit",
+						model_type: "vlm",
+						thinking_default: null,
+						preserve_thinking_default: null,
+						reasoning_efforts: null,
+						reasoning_levels: null,
+					},
+					{
+						id: "plain-instruct-8b",
+						model_type: "llm",
+						thinking_default: null,
+						preserve_thinking_default: null,
+						reasoning_efforts: null,
+						reasoning_levels: [],
+					},
+					{
+						id: "Qwen3-30B-A3B-Instruct-2507",
+						model_type: "llm",
+						thinking_default: null,
+						preserve_thinking_default: null,
+						reasoning_efforts: null,
+						reasoning_levels: [],
+					},
+					{
+						id: "Inkling-2-Mini",
+						model_type: "vlm",
+						thinking_default: null,
+						preserve_thinking_default: null,
+						reasoning_efforts: [],
+						reasoning_levels: ["low", "medium", "high", "xhigh", "max"],
+					},
+					{
+						id: "Qwen3.8-27B",
+						model_type: "vlm",
+						thinking_default: true,
+						preserve_thinking_default: true,
+						reasoning_efforts: ["low", "medium"],
+						reasoning_levels: ["off", "low", "medium", "xhigh"],
+					},
+				],
+			},
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			const resolve = (id: string) => resolveModel({}, configOf(scan.models, id), registry, scan.serverType);
+
+			// Unknown model with "off" + efforts in reasoning_levels
+			const toggleEfforts = resolve("mystery-toggle-efforts");
+			assert.equal(toggleEfforts.family, undefined);
+			assert.equal(toggleEfforts.reasoning, true);
+			assert.equal(toggleEfforts.reasoningSource, "server");
+			assert.deepEqual(toggleEfforts.thinking, {
+				toggle: true,
+				efforts: ["low", "high", "xhigh"],
+				preserveThinking: false,
+				defaultOn: true,
+				source: "server",
+			});
+			assert.deepEqual(toggleEfforts.baseLevelParams?.off, { chat_template_kwargs: { enable_thinking: false } });
+			assert.deepEqual(toggleEfforts.baseLevelParams?.medium, {
+				chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high" },
+			});
+			assert.deepEqual(toggleEfforts.baseLevelParams?.max, {
+				chat_template_kwargs: { enable_thinking: true, reasoning_effort: "xhigh" },
+			});
+
+			// Unknown model with efforts only (no "off") in reasoning_levels
+			const effortsOnly = resolve("mystery-efforts-only");
+			assert.equal(effortsOnly.family, undefined);
+			assert.equal(effortsOnly.reasoning, true);
+			assert.equal(effortsOnly.reasoningSource, "server");
+			assert.deepEqual(effortsOnly.thinking, {
+				toggle: false,
+				efforts: ["low", "high", "max"],
+				preserveThinking: false,
+				defaultOn: true,
+				source: "server",
+			});
+			assert.deepEqual(effortsOnly.baseLevelParams?.off, { chat_template_kwargs: { reasoning_effort: "low" } });
+			assert.deepEqual(effortsOnly.baseLevelParams?.medium, { chat_template_kwargs: { reasoning_effort: "high" } });
+			assert.deepEqual(effortsOnly.baseLevelParams?.max, { chat_template_kwargs: { reasoning_effort: "max" } });
+
+			// Unknown model with ["off", "on"] toggle-only reasoning_levels
+			const toggleOnly = resolve("mystery-toggle-only");
+			assert.equal(toggleOnly.reasoning, true);
+			assert.deepEqual(toggleOnly.thinking, {
+				toggle: true,
+				efforts: [],
+				preserveThinking: false,
+				defaultOn: true,
+				source: "server",
+			});
+			assert.deepEqual(toggleOnly.levelMap?.offered, ["off", "high"]);
+
+			// All-null status entries (reasoning_levels omitted or null) MUST NOT suppress family file
+			for (const id of ["qwen4-all-null-omitted", "qwen4-all-null-explicit"]) {
+				const qwen4 = resolve(id);
+				assert.equal(qwen4.family?.id, "qwen4", id);
+				assert.equal(qwen4.reasoning, true, id);
+				assert.equal(qwen4.reasoningSource, "family", id);
+				assert.deepEqual(
+					qwen4.thinking,
+					{
+						toggle: true,
+						efforts: ["low", "high", "xhigh"],
+						preserveThinking: true,
+						defaultOn: true,
+						source: "family",
+					},
+					id,
+				);
+			}
+
+			// Genuine non-thinking models on oMLX (reasoning_levels: []) get no thinking controls (no false positives)
+			for (const id of ["plain-instruct-8b", "Qwen3-30B-A3B-Instruct-2507"]) {
+				const nonThinking = resolve(id);
+				assert.equal(nonThinking.thinking, undefined, id);
+				assert.equal(nonThinking.reasoning, false, id);
+			}
+
+			// Precedence: existing reasoning_efforts ([] or explicit list) wins over reasoning_levels
+			const inkling = resolve("Inkling-2-Mini");
+			assert.deepEqual(inkling.thinking?.efforts, ["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+			assert.equal(inkling.thinking?.toggle, false);
+
+			const qwen38 = resolve("Qwen3.8-27B");
+			assert.deepEqual(qwen38.thinking?.efforts, ["low", "medium"]);
+		},
+	);
+});
+
 test("no thinking control: a reasoning flag of /v1/models and the user setting win over the report", () => {
 	const raw = { id: INKLING_OLLAMA, capabilities: ["reasoning"], __md: { hasThinkingReport: true, thinkingDefault: null, preserveThinkingDefault: null, reasoningEfforts: null } };
 	const flagged = resolveModel({}, extractModelConfig(raw), registry, "Ollama");
@@ -1743,4 +1997,329 @@ test("fetchDoctorCacheTelemetry: never throws on timeout, network error or HTTP 
 	} finally {
 		await silent.close();
 	}
+});
+
+// ---------------------------------------------------------------------------
+// Splash standalone + behind llama-swap (detection, reasoning modes, telemetry)
+// ---------------------------------------------------------------------------
+
+test("Splash: detectServerType recognizes Server: Splash and owned_by: splash BEFORE the colon Ollama heuristic", () => {
+	const ggufModel = { id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL", owned_by: "splash" };
+	assert.equal(detectServerType(new Headers({ server: "Splash" }), [{ id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL" }]), "Splash");
+	// Behind a reverse proxy that strips Server: Splash, owned_by: "splash" still beats id.includes(":") -> Ollama.
+	assert.equal(detectServerType(new Headers({ server: "nginx" }), [ggufModel]), "Splash");
+	assert.equal(detectServerType(new Headers(), [ggufModel]), "Splash");
+});
+
+test("Splash: Qwen4 multi-effort, Qwen3.6 toggle-only, Inkling-2-Mini (reasoning_switch: false), and NO_REASONING resolution", async () => {
+	// 1. Qwen4 multi-effort with reasoning_switch: true
+	await withServer(
+		{
+			"/v1/models": {
+				object: "list",
+				data: [
+					{
+						id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
+						owned_by: "splash",
+						max_model_len: 1048576,
+						context_length: 1048576,
+						vision: true,
+						input_modalities: ["text", "image", "pdf"],
+						reasoning: { thinks: true, efforts: ["low", "high", "xhigh"], default: "high" },
+					},
+				],
+			},
+			"/status": {
+				ready: true,
+				capabilities: { max_context_tokens: 1048576 },
+				vision: true,
+				reasoning_switch: true,
+				chat_template: { later_system: "native", later_tools: "in_place" },
+				weights: { released: false, restoring: false },
+			},
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			assert.equal(scan.serverType, "Splash");
+			assert.equal(scan.enrichment, "ok");
+			const cfg = configOf(scan.models, "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL");
+			const resolved = resolveModel({}, cfg, registry, scan.serverType);
+			assert.equal(resolved.family?.id, "qwen4");
+			assert.equal(resolved.contextWindow, 1048576);
+			assert.equal(resolved.vision, true);
+			assert.deepEqual(resolved.input, ["text", "image"]);
+			assert.equal(resolved.reasoning, true);
+			assert.equal(resolved.reasoningSource, "server");
+			assert.deepEqual(resolved.thinking, {
+				toggle: true,
+				efforts: ["low", "high", "xhigh"],
+				preserveThinking: true,
+				defaultOn: true,
+				source: "server",
+			});
+			assert.deepEqual(resolved.baseLevelParams?.off?.chat_template_kwargs, {
+				enable_thinking: false,
+				preserve_thinking: true,
+			});
+			assert.deepEqual(resolved.baseLevelParams?.low?.chat_template_kwargs, {
+				enable_thinking: true,
+				reasoning_effort: "low",
+				preserve_thinking: true,
+			});
+			assert.deepEqual(resolved.baseLevelParams?.medium?.chat_template_kwargs, {
+				enable_thinking: true,
+				reasoning_effort: "high",
+				preserve_thinking: true,
+			});
+			assert.deepEqual(resolved.baseLevelParams?.max?.chat_template_kwargs, {
+				enable_thinking: true,
+				reasoning_effort: "xhigh",
+				preserve_thinking: true,
+			});
+			assert.equal(resolved.baseLevelParams?.off?.reasoning_effort, undefined);
+		},
+	);
+
+	// 2. Qwen3.6 toggle-only (thinks: true, efforts: [])
+	await withServer(
+		{
+			"/v1/models": {
+				object: "list",
+				data: [
+					{
+						id: "Qwen3.6-35B-A3B",
+						owned_by: "splash",
+						context_length: 262144,
+						vision: true,
+						reasoning: { thinks: true, efforts: [], default: null },
+					},
+				],
+			},
+			"/status": { ready: true, reasoning_switch: true, chat_template: { later_system: "patched" } },
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			const resolved = resolveModel({}, configOf(scan.models, "Qwen3.6-35B-A3B"), registry, scan.serverType);
+			assert.equal(resolved.reasoning, true);
+			assert.deepEqual(resolved.thinking, {
+				toggle: true,
+				efforts: [],
+				preserveThinking: true,
+				defaultOn: true,
+				source: "server",
+			});
+			assert.deepEqual(resolved.levelMap?.offered, ["off", "high"]);
+			assert.deepEqual(resolved.baseLevelParams?.off?.chat_template_kwargs, {
+				enable_thinking: false,
+				preserve_thinking: true,
+			});
+			assert.deepEqual(resolved.baseLevelParams?.high?.chat_template_kwargs, {
+				enable_thinking: true,
+				preserve_thinking: true,
+			});
+		},
+	);
+
+	// 3. Inkling-2-Mini on Splash (reasoning_switch: false -> no enable_thinking toggle; off sends reasoning_effort: "none")
+	await withServer(
+		{
+			"/v1/models": {
+				object: "list",
+				data: [
+					{
+						id: "Inkling-2-Mini",
+						owned_by: "splash",
+						context_length: 1010000,
+						vision: true,
+						reasoning: {
+							thinks: true,
+							efforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
+							default: "high",
+						},
+					},
+				],
+			},
+			"/status": { ready: true, reasoning_switch: false, chat_template: { later_system: "native" } },
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			const resolved = resolveModel({}, configOf(scan.models, "Inkling-2-Mini"), registry, scan.serverType);
+			assert.equal(resolved.family?.id, "inkling2-mini");
+			assert.equal(resolved.reasoning, true);
+			assert.deepEqual(resolved.thinking, {
+				toggle: false,
+				efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+				preserveThinking: false,
+				defaultOn: true,
+				source: "server",
+			});
+			assert.deepEqual(resolved.baseLevelParams?.off?.chat_template_kwargs, { reasoning_effort: "none" });
+			assert.deepEqual(resolved.baseLevelParams?.low?.chat_template_kwargs, { reasoning_effort: "low" });
+			assert.deepEqual(resolved.baseLevelParams?.max?.chat_template_kwargs, { reasoning_effort: "max" });
+		},
+	);
+
+	// 4. NO_REASONING (even on a Qwen4 model ID locked with --reasoning-effort) must NOT fall back to family thinking!
+	await withServer(
+		{
+			"/v1/models": {
+				object: "list",
+				data: [
+					{
+						id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
+						owned_by: "splash",
+						context_length: 262144,
+						vision: false,
+						reasoning: { thinks: null, efforts: [], default: null },
+					},
+				],
+			},
+			"/status": { ready: true, reasoning_switch: false, chat_template: { later_system: "native" } },
+		},
+		async (server) => {
+			const scan = await fetchModels(server.url);
+			const resolved = resolveModel(
+				{},
+				configOf(scan.models, "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL"),
+				registry,
+				scan.serverType,
+			);
+			assert.equal(resolved.family?.id, "qwen4");
+			assert.equal(resolved.reasoning, false);
+			assert.equal(resolved.reasoningSource, "server");
+			assert.deepEqual(resolved.thinking, {
+				toggle: false,
+				efforts: [],
+				preserveThinking: false,
+				defaultOn: true,
+				source: "server",
+			});
+			assert.equal(resolved.baseThinkingLevelMap, undefined);
+			assert.equal(resolved.baseLevelParams?.off?.chat_template_kwargs, undefined);
+			assert.equal(resolved.baseLevelParams?.high?.chat_template_kwargs, undefined);
+		},
+	);
+});
+
+test("fetchDoctorCacheTelemetry: Splash direct probes GET /status with Bearer auth and respects L019 fail-closed behind llama-swap", async () => {
+	const seen: Array<{ path: string; auth?: string }> = [];
+	const server = createServer((req, res) => {
+		const path = req.url ?? "";
+		seen.push({ path, auth: req.headers.authorization });
+		if (path === "/status") {
+			res.writeHead(200, { "content-type": "application/json", server: "Splash" });
+			res.end(
+				JSON.stringify({
+					ready: true,
+					cache: {
+						token_hit_rate: 0.885,
+						reused_tokens: 14200,
+						prompt_tokens: 16000,
+						reused_disk_tokens: 3100,
+					},
+					metrics: {
+						prefill_tokens_per_second: 720.4,
+						decode_tokens_per_second: 84.2,
+						draft_acceptance_rate: 0.764,
+					},
+					disk: {
+						used_bytes: 4.5 * 1024 ** 3,
+						capacity_bytes: 32 * 1024 ** 3,
+						writes_gated: "daily_cap",
+					},
+					scheduler: { prefilling: 1, decoding: 1, queued: 0 },
+					gpu_share: { percent: 85 },
+					memory_pressure: "warn",
+					thermal_state: "serious",
+				}),
+			);
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const { port } = server.address() as AddressInfo;
+	try {
+		const telemetry = await fetchDoctorCacheTelemetry({
+			name: "splash-local",
+			baseUrl: `http://127.0.0.1:${port}`,
+			apiKey: "splash-secret-key",
+			serverType: "Splash",
+		});
+		assert.deepEqual(telemetry, {
+			engine: "Splash",
+			cacheEfficiency: 88.5,
+			cachedTokens: 14200,
+			promptTokens: 16000,
+			diskCachedTokens: 3100,
+			avgPrefillTps: 720.4,
+			avgDecodeTps: 84.2,
+			draftAcceptanceRate: 0.764,
+			diskUsedBytes: 4.5 * 1024 ** 3,
+			diskCapacityBytes: 32 * 1024 ** 3,
+			diskWritesGated: "daily_cap",
+			serving: 2,
+			gpuSharePercent: 85,
+			memoryPressure: "warn",
+			thermalState: "serious",
+		});
+		assert.deepEqual(seen, [{ path: "/status", auth: "Bearer splash-secret-key" }]);
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+
+	// Strict L019 fail-closed when Splash is behind /upstream/<member> and not running
+	await withServer(
+		{
+			"/running": fixture("llamaswap-running.json"), // only llamacpp ready
+			"/upstream/splash-qwen4/status": { cache: { token_hit_rate: 0.9 } },
+		},
+		async (srv) => {
+			const blocked = await fetchDoctorCacheTelemetry({
+				name: "swap-splash",
+				baseUrl: `${srv.url}/upstream/splash-qwen4`,
+				serverType: "Splash",
+			});
+			assert.equal(blocked, undefined);
+			assert.deepEqual(srv.requests, ["GET /running"]);
+		},
+	);
+
+	// Ready Splash member in mixed llama-swap probes /upstream/splash-qwen4/status
+	await withServer(
+		{
+			"/running": { running: [{ model: "splash-qwen4", state: "ready" }] },
+			"/upstream/splash-qwen4/status": {
+				cache: { token_hit_rate: 0.75, reused_tokens: 6000, prompt_tokens: 8000 },
+				disk: { used_bytes: 2 * 1024 ** 3, capacity_bytes: 16 * 1024 ** 3, writes_gated: "no" },
+			},
+		},
+		async (srv) => {
+			const live = await fetchDoctorCacheTelemetry({
+				name: "swap-root",
+				baseUrl: srv.url,
+				serverType: "llama-swap",
+				cachedModels: [
+					{
+						id: "qwen4-splash",
+						owned_by: "llama-swap",
+						meta: { llamaswap: { modelID: "splash-qwen4", type: "alias" } },
+						[ENRICH_KEY]: { serverType: "Splash" },
+					},
+				],
+			});
+			assert.deepEqual(live, {
+				engine: "Splash",
+				member: "splash-qwen4",
+				cacheEfficiency: 75,
+				cachedTokens: 6000,
+				promptTokens: 8000,
+				diskUsedBytes: 2 * 1024 ** 3,
+				diskCapacityBytes: 16 * 1024 ** 3,
+				diskWritesGated: "no",
+			});
+			assert.deepEqual(srv.requests, ["GET /running", "GET /upstream/splash-qwen4/status"]);
+		},
+	);
 });

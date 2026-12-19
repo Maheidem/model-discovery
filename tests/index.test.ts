@@ -1686,3 +1686,134 @@ test("before_provider_request repairs response_format.json_schema.schema on loca
 		assert.equal(hook({ payload: cleanPayload }, { model: { provider: "local-basalt", id: QWEN } }), undefined);
 	});
 });
+
+test("Splash: registration gates supportsMidConvoSystemMessages by later_system, repairs schemas, and doctor probes GET /status with Bearer auth", { concurrency: false }, async () => {
+	const secret = "splash-token-9988";
+	let laterSystemValue: string = "patched";
+	const seen: Array<{ path: string; auth?: string }> = [];
+	const server = createServer((req, res) => {
+		const path = req.url ?? "";
+		seen.push({ path, auth: req.headers.authorization });
+		const json = (body: unknown) => {
+			res.writeHead(200, { "content-type": "application/json", server: "Splash" });
+			res.end(JSON.stringify(body));
+		};
+		if (path === "/v1/models") {
+			return json({
+				object: "list",
+				data: [
+					{
+						id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
+						owned_by: "splash",
+						max_model_len: 1048576,
+						context_length: 1048576,
+						vision: true,
+						input_modalities: ["text", "image", "pdf"],
+						reasoning: { thinks: true, efforts: ["low", "high", "xhigh"], default: "high" },
+					},
+				],
+			});
+		}
+		if (path === "/status") {
+			return json({
+				ready: true,
+				capabilities: { max_context_tokens: 1048576 },
+				vision: true,
+				reasoning_switch: true,
+				chat_template: { later_system: laterSystemValue, later_tools: "in_place" },
+				weights: { released: false, restoring: false },
+				frontend: { preparation_capacity: 4 },
+				gpu_share: { percent: 90 },
+				disk: { used_bytes: 2 * 1024 ** 3, capacity_bytes: 32 * 1024 ** 3, writes_gated: "no" },
+				cache: { token_hit_rate: 0.91, reused_tokens: 18_200, prompt_tokens: 20_000, reused_disk_tokens: 4_000 },
+				metrics: { prefill_tokens_per_second: 650, decode_tokens_per_second: 78, draft_acceptance_rate: 0.8 },
+				memory_pressure: "normal",
+				thermal_state: "nominal",
+			});
+		}
+		res.writeHead(404);
+		res.end();
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const addr = server.address();
+	assert.ok(addr && typeof addr !== "string");
+	const baseUrl = `http://127.0.0.1:${addr.port}`;
+	try {
+		const { h, run } = await startWith({
+			name: "splash-local",
+			baseUrl,
+			apiKey: secret,
+			profileSchemaVersion: 3,
+		});
+		const registered = h.registered.get("splash-local");
+		assert.ok(registered && registered.length === 1);
+		assert.equal(registered[0]!.id, "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL");
+		const registeredCompat = registered[0]!.compat as Record<string, unknown> | undefined;
+		assert.equal(registeredCompat?.supportsMidConvoSystemMessages, true);
+		assert.equal(registeredCompat?.supportsMidConvoToolAdditions, false);
+		assert.equal(registeredCompat?.sendSessionAffinityHeaders, false);
+		assert.equal(registeredCompat?.promptCacheKeyMode, "disabled");
+
+		// Schema repair hook is active for Splash (llguidance strict tools / response_format).
+		const hook = (h.eventHandlers.get("before_provider_request") ?? [])[0]!;
+		const dirty = {
+			model: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
+			messages: [{ role: "user", content: "hi" }],
+			tools: [
+				{
+					type: "function",
+					function: {
+						name: "t",
+						strict: true,
+						parameters: {
+							type: "object",
+							properties: {
+								items: {
+									type: "array",
+									items: { $ref: "#/$defs/X", $defs: { X: { type: "string", maxLength: 2000 } } },
+								},
+							},
+						},
+					},
+				},
+			],
+		};
+		const repaired = hook({ payload: dirty }, { model: { provider: "splash-local", id: dirty.model } }) as
+			| {
+					tools?: Array<{
+						function?: { parameters?: { properties?: { items?: { items?: Record<string, unknown> } } } };
+					}>;
+			  }
+			| undefined;
+		assert.ok(repaired, "Splash must repair nested $defs/$ref tool schemas");
+		assert.deepEqual(repaired.tools?.[0]?.function?.parameters?.properties?.items?.items, {
+			type: "string",
+			maxLength: 2001,
+		});
+
+		// Doctor reports adapter policy, live telemetry, passive cache metadata, and never leaks the API key.
+		seen.length = 0;
+		const report = await run("doctor");
+		assert.ok(seen.some((r) => r.path === "/status" && r.auth === `Bearer ${secret}`));
+		assert.match(report, /adapter: mid-convo system preserved · cloud cache keys off/);
+		assert.match(
+			report,
+			/live cache: hit rate 91% · 18\.2K\/20\.0K reused tok \(4\.0K disk\) · prefill 650 t\/s · decode 78 t\/s · draft accept 80% · SSD 2\.0 GiB\/32\.0 GiB/,
+		);
+		assert.match(report, /later_system patched · later_tools in_place · prep slots 4 · GPU share 90%/);
+		assert.doesNotMatch(report, new RegExp(secret));
+
+		// When /status reports later_system: "unsupported", rescan disables supportsMidConvoSystemMessages.
+		laterSystemValue = "unsupported";
+		await run("source rescan splash-local");
+		const updated = h.registered.get("splash-local");
+		const updatedCompat = updated?.[0]?.compat as Record<string, unknown> | undefined;
+		assert.equal(updatedCompat?.supportsMidConvoSystemMessages, false);
+		const reportUnsupported = await run("doctor");
+		assert.match(reportUnsupported, /adapter: cloud cache keys off/);
+		assert.match(reportUnsupported, /cache warning · later_system unsupported/);
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		saveProviders([]);
+	}
+});

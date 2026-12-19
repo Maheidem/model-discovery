@@ -323,7 +323,7 @@ export default async function (pi: ExtensionAPI) {
 		if (provider.repairToolSchemas === false) return false;
 		if (process.env.PI_MODEL_DISCOVERY_NO_SCHEMA_REPAIR) return false;
 		if (provider.repairToolSchemas === true) return true;
-		const LOCAL_ENGINES = ["llama.cpp", "Basalt", "oMLX", "Ollama", "vLLM", "SGLang", "LM Studio", "llama-swap"];
+		const LOCAL_ENGINES = ["llama.cpp", "Basalt", "Splash", "oMLX", "Ollama", "vLLM", "SGLang", "LM Studio", "llama-swap"];
 		return LOCAL_ENGINES.some((needle) => serverType.toLowerCase().includes(needle.toLowerCase())) || isLocalEndpointUrl(provider.baseUrl);
 	}
 
@@ -487,7 +487,9 @@ export default async function (pi: ExtensionAPI) {
 				});
 				repetitionPenaltyKeyByModel.set(config.id, modelRepetitionPenaltyKey);
 			}
-			const modelCompat = localModelCompat(modelServerType, provider.compat);
+			const splashLaterSystem =
+				config.cache?.splashLaterSystem === "native" || config.cache?.splashLaterSystem === "patched";
+			const modelCompat = localModelCompat(modelServerType, provider.compat, { laterSystem: splashLaterSystem });
 			const base: RegisteredBaseModel = {
 				id: config.id,
 				name: config.name,
@@ -1303,19 +1305,32 @@ export default async function (pi: ExtensionAPI) {
 	}
 
 	function adapterNoteForProvider(provider: DiscoveredProvider): string {
+		const isLaterSystemSupported = (raw: Record<string, unknown>): boolean => {
+			const later = extractModelConfig(raw).cache?.splashLaterSystem;
+			return later === "native" || later === "patched";
+		};
 		if (provider.serverType === "llama-swap" && provider.cachedModels?.length) {
 			const distinct: string[] = [];
+			const splashLaterByEngine = new Map<string, boolean>();
 			for (const raw of provider.cachedModels) {
-				const st = extractModelConfig(raw).serverType;
-				if (st && !distinct.includes(st)) distinct.push(st);
+				const cfg = extractModelConfig(raw);
+				const st = cfg.serverType;
+				if (st) {
+					if (!distinct.includes(st)) distinct.push(st);
+					if (st === "Splash" && isLaterSystemSupported(raw)) splashLaterByEngine.set(st, true);
+				}
 			}
 			if (distinct.length > 0) {
 				return distinct
-					.map((st) => `${st}: ${describeLocalModelCompat(st, provider.compat)}`)
+					.map(
+						(st) =>
+							`${st}: ${describeLocalModelCompat(st, provider.compat, { laterSystem: splashLaterByEngine.get(st) === true })}`,
+					)
 					.join("; ");
 			}
 		}
-		return describeLocalModelCompat(provider.serverType, provider.compat);
+		const laterSystem = (provider.cachedModels ?? []).some(isLaterSystemSupported);
+		return describeLocalModelCompat(provider.serverType, provider.compat, { laterSystem });
 	}
 
 	function diagnosticsLines(telemetryByProvider?: Record<string, DoctorCacheTelemetry>): string[] {

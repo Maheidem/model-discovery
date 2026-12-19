@@ -3,15 +3,16 @@
  *
  * Pure module (no TUI, no storage): reads what the servers actually report — the
  * OpenAI-layer `/v1/models` catalogue plus per-type *native* enrichment endpoints
- * (llama.cpp `/props` + router `/models`, Basalt `/props`, oMLX `/v1/models/status`,
- * Ollama `/api/tags` + `/api/ps` + `/api/show`, LM Studio `/api/v0/models` +
- * `/api/v1/models`, and ready llama-swap members via `/running` + `/upstream/<member>/*`)
+ * (llama.cpp `/props` + router `/models`, Basalt `/props`, Splash `/status`,
+ * oMLX `/v1/models/status`, Ollama `/api/tags` + `/api/ps` + `/api/show`,
+ * LM Studio `/api/v0/models` + `/api/v1/models`, and ready llama-swap members via
+ * `/running` + `/upstream/<member>/*`)
  * — and turns it into the ModelConfig that registerProvider() registers with Pi.
  *
  * The per-server API research this encodes lives in docs/providers/.
  */
 
-import { detectModelKind, type ServerThinkingReport } from "./families.ts";
+import { detectModelKind, EFFORT_SCALE, type ServerThinkingReport } from "./families.ts";
 
 export interface ModelCacheInfo {
 	// oMLX (/v1/models/status)
@@ -71,6 +72,22 @@ export interface ModelCacheInfo {
 	remainingTtlSeconds?: number;
 	/** Loaded backend engine in LM Studio (`engine`, for example `"llama.cpp"` or `"mlx"`). */
 	loadedEngine?: string;
+
+	// Splash (/status)
+	/** Mid-conversation system message support reported by Splash (`chat_template.later_system`). */
+	splashLaterSystem?: "native" | "patched" | "unsupported";
+	/** Mid-conversation tool declaration mode reported by Splash (`chat_template.later_tools`). */
+	splashLaterTools?: string;
+	/** Whether Splash has released weights while idle (`weights.released`). */
+	splashWeightsReleased?: boolean;
+	/** Preparation slot capacity (`frontend.preparation_capacity`). */
+	splashPrepCapacity?: number;
+	/** Active GPU duty-cycle share percentage (`gpu_share.percent`). */
+	splashGpuSharePercent?: number;
+	/** SSD prefix-cache bytes currently used (`disk.used_bytes`). */
+	splashDiskUsedBytes?: number;
+	/** SSD prefix-cache byte capacity (`disk.capacity_bytes`). */
+	splashDiskCapacityBytes?: number;
 }
 
 export interface ModelConfig {
@@ -331,6 +348,7 @@ export function detectServerType(headers: Headers, models: Record<string, unknow
 
 	if (server.includes("llama-cpp") || server.includes("llama.cpp")) return "llama.cpp";
 	if (server.includes("basalt")) return "Basalt";
+	if (server.includes("splash")) return "Splash";
 	if (server.includes("ollama")) return "Ollama";
 	if (server.includes("vllm")) return "vLLM";
 	if (server.includes("sglang")) return "SGLang";
@@ -341,6 +359,7 @@ export function detectServerType(headers: Headers, models: Record<string, unknow
 		const ownedBy = String(m.owned_by ?? "").toLowerCase();
 		if (ownedBy === "omlx") return "oMLX";
 		if (ownedBy === "basalt") return "Basalt";
+		if (ownedBy === "splash") return "Splash";
 		if (ownedBy === "vllm") return "vLLM";
 		if (ownedBy === "llamacpp") return "llama.cpp";
 		if (ownedBy === "llama-swap") return "llama-swap";
@@ -647,12 +666,14 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 		Object.keys(asRecord(asRecord(raw.meta).llamaswap)).length > 0;
 	const isLlamaCpp =
 		String(raw.owned_by ?? "").toLowerCase() === "llamacpp" || enriched.serverType === "llama.cpp";
+	const isSplash =
+		String(raw.owned_by ?? "").toLowerCase() === "splash" || enriched.serverType === "Splash";
 
 	// Context window: positive runtime args/preset/meta.n_ctx win over generic
 	// context_length (llama.cpp b13432 sets context_length to n_ctx_train even when
 	// --ctx-size is lower; --ctx-size 0 falls through to context_length). For
-	// llama.cpp and llama-swap, native enrichment (/props or /upstream/<member>)
-	// is the authoritative runtime window and also beats proxy/training context_length.
+	// llama.cpp, llama-swap, and Splash, native enrichment (/props, /status, or
+	// /upstream/<member>) is the authoritative runtime window and beats catalog defaults.
 	const runtimeContext =
 		positive(parseArgValue(args, "--ctx-size")) ??
 		positive(parseArgValue(args, "-c")) ??
@@ -666,7 +687,7 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 		tryNum(raw.max_context_len) ??
 		tryNum(raw.max_context_length);
 	const contextWindow =
-		isLlamaSwap || isLlamaCpp
+		isLlamaSwap || isLlamaCpp || isSplash
 			? (enriched.contextWindow ?? runtimeContext ?? catalogContext ?? null)
 			: (runtimeContext ?? catalogContext ?? enriched.contextWindow ?? null);
 
@@ -684,18 +705,23 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 	let reasoning: boolean | null = null;
 	if (Array.isArray(raw.capabilities)) reasoning = (raw.capabilities as string[]).includes("reasoning");
 	if (reasoning === null && raw.reasoning !== undefined) {
-		if (
-			typeof raw.reasoning === "object" &&
-			raw.reasoning !== null &&
-			!Array.isArray(raw.reasoning) &&
-			Array.isArray((raw.reasoning as Record<string, unknown>).supported_efforts)
-		) {
-			// Basalt reports `reasoning: { supported_efforts: [...], default_effort: ... }`.
-			// A model with only "none" has no reasoning control.
-			const active = ((raw.reasoning as Record<string, unknown>).supported_efforts as unknown[]).filter(
-				(v): v is string => typeof v === "string" && v !== "none" && v !== "off",
-			);
-			reasoning = active.length > 0;
+		if (typeof raw.reasoning === "object" && raw.reasoning !== null && !Array.isArray(raw.reasoning)) {
+			const r = raw.reasoning as Record<string, unknown>;
+			if (Array.isArray(r.supported_efforts)) {
+				// Basalt reports `reasoning: { supported_efforts: [...], default_effort: ... }`.
+				// A model with only "none" has no reasoning control.
+				const active = (r.supported_efforts as unknown[]).filter(
+					(v): v is string => typeof v === "string" && v !== "none" && v !== "off",
+				);
+				reasoning = active.length > 0;
+			} else if ("thinks" in r || Array.isArray(r.efforts)) {
+				// Splash reports `reasoning: { thinks: boolean | null, efforts: string[], default: string | null }`.
+				// `NO_REASONING` (`{ thinks: null, efforts: [], default: null }`) means no reasoning control.
+				const active = (asStrings(r.efforts) ?? []).filter((v) => v !== "none" && v !== "off");
+				reasoning = typeof r.thinks === "boolean" || active.length > 0;
+			} else {
+				reasoning = !!raw.reasoning;
+			}
 		} else {
 			reasoning = !!raw.reasoning;
 		}
@@ -731,11 +757,29 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 		}
 	}
 
-	// 2. Direct input array on the model object
+	// 2. Top-level input_modalities (Splash: ["text", "image", "pdf"] — filter out non-Pi modalities like "pdf")
+	if (!input && Array.isArray(raw.input_modalities) && raw.input_modalities.length > 0) {
+		const parsed: string[] = [];
+		for (const item of raw.input_modalities) {
+			if (typeof item !== "string") continue;
+			const l = item.toLowerCase();
+			if (l.includes("text") && !parsed.includes("text")) parsed.push("text");
+			if ((l.includes("image") || l.includes("vision")) && !parsed.includes("image")) {
+				parsed.push("image");
+				hasVision = true;
+			}
+		}
+		if (parsed.length > 0) input = parsed;
+	}
+
+	// 2b. Direct input array on the model object
 	if (!input && Array.isArray(raw.input)) {
 		input = raw.input as string[];
 		if (input.includes("image")) hasVision = true;
 	}
+
+	// 2c. Top-level vision boolean (Splash: `vision: true | false`)
+	if (!hasVision && raw.vision === true) hasVision = true;
 
 	// 3. llama.cpp: --mmproj flag in args or preset (multimodal projector file)
 	if (!hasVision && args) {
@@ -775,11 +819,16 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 	// an authoritative "no" — leave vision null so enrichment or family decides.
 	let vision: boolean | null = null;
 	if (hasVision) vision = true;
-	else if (enriched.vision === false || rawModelType?.toLowerCase() === "llm" || (input !== null && !isLlamaSwap)) {
+	else if (
+		enriched.vision === false ||
+		raw.vision === false ||
+		rawModelType?.toLowerCase() === "llm" ||
+		(input !== null && !isLlamaSwap)
+	) {
 		vision = false;
 	}
 
-	// Thinking controls that the server reports (oMLX status, Ollama, LM Studio, llama.cpp chat template)
+	// Thinking controls that the server reports (oMLX status, Basalt, Splash, Ollama, LM Studio, llama.cpp chat template)
 	let thinking: ServerThinkingReport | null = null;
 	if (enriched.hasThinkingReport || enriched.chatTemplate) {
 		thinking = {};
@@ -789,6 +838,15 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 			thinking.reasoningEfforts = enriched.reasoningEfforts;
 		}
 		if (enriched.chatTemplate) thinking.chatTemplate = enriched.chatTemplate;
+	} else {
+		const splashInline: ModelEnrichment = {};
+		if (applySplashReasoning(splashInline, raw, undefined) && splashInline.hasThinkingReport) {
+			thinking = {
+				thinkingDefault: splashInline.thinkingDefault,
+				preserveThinkingDefault: splashInline.preserveThinkingDefault,
+				reasoningEfforts: splashInline.reasoningEfforts,
+			};
+		}
 	}
 
 	// 7. Build final input array — always include "text", add "image" if vision detected
@@ -1010,6 +1068,7 @@ function normalizeServerTypeName(value: unknown): string | undefined {
 	if (!trimmed) return undefined;
 	const lower = trimmed.toLowerCase();
 	if (lower === "basalt") return "Basalt";
+	if (lower === "splash") return "Splash";
 	if (lower === "llama.cpp" || lower === "llamacpp" || lower === "llama-cpp" || lower === "llama-server") {
 		return "llama.cpp";
 	}
@@ -1020,6 +1079,68 @@ function normalizeServerTypeName(value: unknown): string | undefined {
 	if (lower === "sglang") return "SGLang";
 	if (lower === "mtplx") return "MTPLX";
 	return trimmed;
+}
+
+/**
+ * Parse thinking metadata from an oMLX `/v1/models/status` entry.
+ *
+ * oMLX populates `thinking_default`, `preserve_thinking_default` and
+ * `reasoning_efforts` by inspecting a Jinja chat template (`model_discovery.py`).
+ * Models whose prompt is rendered in code (such as `qwen4_moe` or `mistral_large5`)
+ * have all three set to `null`, while `reasoning_levels` (`admin/routes.py`)
+ * carries the authoritative stops (for example `["off", "low", "high", "xhigh"]`,
+ * `["low", "high", "max"]`, `["off", "on"]`, or `[]` for non-thinking models).
+ *
+ * - Template facts take precedence when any of them is non-null (for example
+ *   `reasoning_efforts: []` on Inkling 2 Mini stays `[]` so family efforts apply).
+ * - When all template fields are null/absent and `reasoning_levels` is present,
+ *   active levels yield a thinking report with `preserveThinkingDefault` left
+ *   `undefined` (template not probed, so the family can supply `readsPreserve`);
+ *   an empty list (or only `"off"`/`"none"`) reports no thinking control.
+ * - When all four fields are null/absent, no report is recorded so the family
+ *   file is not suppressed.
+ */
+function applyOmlxThinking(e: ModelEnrichment, entry: Record<string, unknown>): void {
+	const thinkingDefault = typeof entry.thinking_default === "boolean" ? entry.thinking_default : null;
+	const preserveThinkingDefault =
+		typeof entry.preserve_thinking_default === "boolean" ? entry.preserve_thinking_default : null;
+	const reasoningEfforts = asStrings(entry.reasoning_efforts) ?? null;
+	const rawLevels = asStrings(entry.reasoning_levels);
+	const hasTemplateFacts =
+		thinkingDefault !== null || preserveThinkingDefault !== null || reasoningEfforts !== null;
+
+	const normalizedLevels = rawLevels
+		? [...new Set(rawLevels.map((v) => v.trim().toLowerCase()).filter((v) => v.length > 0))]
+		: undefined;
+	const hasOff = normalizedLevels?.includes("off") ?? false;
+	const hasOn = normalizedLevels?.includes("on") ?? false;
+	const knownEfforts =
+		normalizedLevels?.filter((v) => (EFFORT_SCALE as readonly string[]).includes(v)) ?? [];
+	const activeEfforts = knownEfforts.filter((v) => v !== "none");
+	const levelsHaveControl = activeEfforts.length > 0 || (hasOff && hasOn);
+
+	if (hasTemplateFacts) {
+		e.hasThinkingReport = true;
+		e.thinkingDefault = thinkingDefault ?? (hasOff && levelsHaveControl ? true : null);
+		e.preserveThinkingDefault = preserveThinkingDefault;
+		e.reasoningEfforts =
+			reasoningEfforts ??
+			(activeEfforts.length > 0 ? (hasOff ? activeEfforts : knownEfforts) : null);
+		return;
+	}
+
+	if (normalizedLevels !== undefined) {
+		e.hasThinkingReport = true;
+		if (levelsHaveControl) {
+			e.thinkingDefault = hasOff ? true : null;
+			e.reasoningEfforts =
+				activeEfforts.length > 0 ? (hasOff ? activeEfforts : knownEfforts) : null;
+		} else {
+			e.thinkingDefault = null;
+			e.preserveThinkingDefault = null;
+			e.reasoningEfforts = null;
+		}
+	}
 }
 
 function applyReasoningEfforts(
@@ -1114,6 +1235,157 @@ function buildBasaltEnrichment(
 }
 
 /**
+ * Parse Splash's `chat_template.later_system` report from `GET /status`.
+ * Accepts either a single string (`"native" | "patched" | "unsupported"`) or
+ * a `{ templateName: status }` dict (matching `splash pi` launcher semantics:
+ * supported iff non-empty and every template reports `"native"` or `"patched"`).
+ */
+function parseSplashLaterSystem(value: unknown): "native" | "patched" | "unsupported" | undefined {
+	if (typeof value === "string") {
+		const normalized = value.trim().toLowerCase();
+		if (normalized === "native" || normalized === "patched" || normalized === "unsupported") {
+			return normalized;
+		}
+		return undefined;
+	}
+	if (value && typeof value === "object" && !Array.isArray(value)) {
+		const entries = Object.values(value as Record<string, unknown>);
+		if (entries.length === 0) return undefined;
+		let allNative = true;
+		for (const item of entries) {
+			if (typeof item !== "string") return "unsupported";
+			const normalized = item.trim().toLowerCase();
+			if (normalized === "native") continue;
+			if (normalized === "patched") {
+				allNative = false;
+				continue;
+			}
+			return "unsupported";
+		}
+		return allNative ? "native" : "patched";
+	}
+	return undefined;
+}
+
+/**
+ * Extract thinking controls from Splash's `/v1/models` `reasoning` object
+ * (`{ thinks: boolean | null, efforts: string[], default: string | null }`)
+ * combined with `/status` `reasoning_switch`.
+ */
+function applySplashReasoning(
+	e: ModelEnrichment,
+	rawModel: Record<string, unknown> | undefined,
+	status: Record<string, unknown> | undefined,
+): boolean {
+	if (!rawModel || typeof rawModel.reasoning !== "object" || rawModel.reasoning === null || Array.isArray(rawModel.reasoning)) {
+		return false;
+	}
+	const r = rawModel.reasoning as Record<string, unknown>;
+	if (!("thinks" in r) && !Array.isArray(r.efforts)) return false;
+
+	const thinks = typeof r.thinks === "boolean" ? r.thinks : null;
+	const rawEfforts = asStrings(r.efforts) ?? [];
+	const activeEfforts = rawEfforts.filter((v) => v !== "none" && v !== "off");
+
+	e.hasThinkingReport = true;
+	if (thinks === null && activeEfforts.length === 0) {
+		// Splash NO_REASONING (`{ thinks: null, efforts: [], default: null }` — non-reasoning
+		// model or server locked with `--reasoning-effort`).
+		e.thinkingDefault = null;
+		e.reasoningEfforts = null;
+		e.preserveThinkingDefault = null;
+		return true;
+	}
+	if (activeEfforts.length === 0) {
+		// Toggle-only model (`thinks: true | false, efforts: []`).
+		e.thinkingDefault = thinks;
+		e.reasoningEfforts = null;
+		// Leave `preserveThinkingDefault` undefined so the family file can supply `readsPreserve`.
+		return true;
+	}
+
+	// Multi-effort model (`efforts` on Splash excludes "none").
+	// When `/status` reports `reasoning_switch: false` (e.g. Inkling 2 Mini on Splash),
+	// the model has no `enable_thinking` toggle and instead uses effort `"none"` to disable thinking.
+	const promptSwitches = typeof status?.reasoning_switch === "boolean" ? status.reasoning_switch : undefined;
+	if (promptSwitches === false) {
+		e.thinkingDefault = null;
+		e.reasoningEfforts = rawEfforts.includes("none") ? [...rawEfforts] : ["none", ...activeEfforts];
+	} else {
+		e.thinkingDefault = thinks ?? true;
+		e.reasoningEfforts = activeEfforts;
+	}
+	// Leave `preserveThinkingDefault` undefined so the family file can supply `readsPreserve`.
+	return true;
+}
+
+function extractSplashCache(status: Record<string, unknown> | undefined): ModelCacheInfo | undefined {
+	if (!status) return undefined;
+	const cache: ModelCacheInfo = {};
+	const chatTemplate = asRecord(status.chat_template);
+	const laterSystem = parseSplashLaterSystem(chatTemplate.later_system);
+	if (laterSystem) cache.splashLaterSystem = laterSystem;
+	if (typeof chatTemplate.later_tools === "string" && chatTemplate.later_tools.trim()) {
+		cache.splashLaterTools = chatTemplate.later_tools.trim();
+	}
+	const weights = asRecord(status.weights);
+	if (typeof weights.released === "boolean") cache.splashWeightsReleased = weights.released;
+	const frontend = asRecord(status.frontend);
+	const prepCapacity = positive(frontend.preparation_capacity);
+	if (prepCapacity !== undefined) cache.splashPrepCapacity = prepCapacity;
+	const gpuShare = asRecord(status.gpu_share);
+	const gpuSharePercent = nonNegative(gpuShare.percent);
+	if (gpuSharePercent !== undefined) cache.splashGpuSharePercent = gpuSharePercent;
+	const disk = asRecord(status.disk);
+	const diskUsedBytes = nonNegative(disk.used_bytes);
+	if (diskUsedBytes !== undefined) cache.splashDiskUsedBytes = diskUsedBytes;
+	const diskCapacityBytes = nonNegative(disk.capacity_bytes);
+	if (diskCapacityBytes !== undefined) cache.splashDiskCapacityBytes = diskCapacityBytes;
+	return Object.keys(cache).length > 0 ? cache : undefined;
+}
+
+function buildSplashEnrichment(
+	rawModel: Record<string, unknown> | undefined,
+	status: Record<string, unknown> | undefined,
+): ModelEnrichment {
+	const e: ModelEnrichment = {};
+	const ctx =
+		positive(asRecord(status?.capabilities).max_context_tokens) ??
+		positive(status?.maximum_context_tokens) ??
+		positive(rawModel?.context_length) ??
+		positive(rawModel?.max_model_len);
+	if (ctx !== undefined) e.contextWindow = ctx;
+
+	if (typeof rawModel?.vision === "boolean") {
+		e.vision = rawModel.vision;
+	} else if (typeof status?.vision === "boolean") {
+		e.vision = status.vision;
+	} else {
+		const modalities = asStrings(rawModel?.input_modalities) ?? asStrings(status?.input_modalities);
+		if (modalities && modalities.length > 0) {
+			e.vision = modalities.some((m) => {
+				const l = m.toLowerCase();
+				return l.includes("image") || l.includes("vision");
+			});
+		}
+	}
+
+	if (status) {
+		const weights = asRecord(status.weights);
+		if (weights.released === true && weights.restoring !== true) {
+			e.loaded = false;
+		} else if (status.ready === true) {
+			e.loaded = true;
+		}
+	}
+
+	applySplashReasoning(e, rawModel, status);
+	const cache = extractSplashCache(status);
+	if (cache) e.cache = cache;
+	return e;
+}
+
+/**
  * Extract cold fallback metadata from llama-swap's official `metadata:` block
  * (issue #264), surfaced under `raw.meta.llamaswap` on both `type: "model"`
  * and `type: "alias"` entries. Used ONLY when the member is unloaded.
@@ -1167,10 +1439,12 @@ function inferLlamaSwapMemberServerType(
 	memberModels: readonly Record<string, unknown>[],
 ): string | undefined {
 	if (/^basalt(?:[-_.\s]|$)/i.test(member)) return "Basalt";
+	if (/^splash(?:[-_.\s]|$)/i.test(member)) return "Splash";
 	if (/^llama[-_.]?cpp(?:[-_.\s]|$)/i.test(member)) return "llama.cpp";
 	for (const m of memberModels) {
 		const name = String(m.name ?? "");
 		if (/\bbasalt\b/i.test(name)) return "Basalt";
+		if (/\bsplash\b/i.test(name)) return "Splash";
 		if (/\bllama\.cpp\b|\bllama-server\b/i.test(name)) return "llama.cpp";
 	}
 	return undefined;
@@ -1342,6 +1616,17 @@ export async function enrichModels(
 			}
 			return enrichmentResult(...perModelAnswers.map((item) => item.answer));
 		}
+		if (serverType === "Splash") {
+			// Native GET /status: runtime context, vision, reasoning_switch, chat_template.later_system,
+			// weights.released, frontend.preparation_capacity, gpu_share.percent, and SSD cache usage.
+			const answer = await call("/status");
+			const status = answer.state === "ok" ? answer.data : undefined;
+			for (const m of models) {
+				const e = buildSplashEnrichment(m, status);
+				if (Object.keys(e).length > 0) mergeEnrichment(m, e);
+			}
+			return enrichmentResult(answer);
+		}
 		if (serverType === "llama-swap") {
 			// Fail-closed rule (L019): read GET /running first, which starts no engine.
 			// Probe /upstream/<member> ONLY for members that /running lists as "ready".
@@ -1455,6 +1740,19 @@ export async function enrichModels(
 							if (e.loaded === undefined) e.loaded = true;
 							mergeEnrichment(m, e);
 						}
+					} else if (memberServerType === "Splash") {
+						const upStatusAns = await call(`${prefix}/status`);
+						answers.push(upStatusAns);
+						const upStatus = upStatusAns.state === "ok" ? upStatusAns.data : undefined;
+						const singleUp = upModels.length === 1 ? upModels[0] : undefined;
+						for (const m of memberModels) {
+							const id = String(m.id ?? "");
+							const matchedUp = singleUp ?? upModels.find((u) => String(u.id ?? "") === id);
+							const e = buildSplashEnrichment(matchedUp, upStatus);
+							e.serverType = "Splash";
+							if (e.loaded === undefined) e.loaded = true;
+							mergeEnrichment(m, e);
+						}
 					} else if (memberServerType === "llama.cpp") {
 						const upById = new Map(upModels.map((u) => [String(u.id ?? ""), u]));
 						const singleProps = props && props.role !== "router" ? props : undefined;
@@ -1535,16 +1833,7 @@ export async function enrichModels(
 				if (modelType) e.modelType = modelType;
 				if (entry.model_type === "vlm") e.vision = true;
 				else if (entry.model_type === "llm") e.vision = false;
-				// An older server has none of the thinking fields. Then there is no report.
-				if ("thinking_default" in entry || "preserve_thinking_default" in entry || "reasoning_efforts" in entry) {
-					const flag = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
-					e.hasThinkingReport = true;
-					e.thinkingDefault = flag(entry.thinking_default);
-					e.preserveThinkingDefault = flag(entry.preserve_thinking_default);
-					e.reasoningEfforts = Array.isArray(entry.reasoning_efforts)
-						? entry.reasoning_efforts.filter((v): v is string => typeof v === "string")
-						: null;
-				}
+				applyOmlxThinking(e, entry);
 				const omlxCache: ModelCacheInfo = {};
 				if ("external_engine" in entry) {
 					if (typeof entry.external_engine === "string" && entry.external_engine) {
@@ -1745,17 +2034,29 @@ export async function enrichModels(
 
 export interface DoctorCacheTelemetry {
 	/** Engine that produced this live telemetry snapshot. */
-	engine: "oMLX" | "Basalt" | "llama.cpp";
+	engine: "oMLX" | "Basalt" | "llama.cpp" | "Splash";
 	/** Ready llama-swap member name when probed via a mixed llama-swap source. */
 	member?: string;
 
-	// oMLX (GET /api/status)
+	// oMLX (GET /api/status) & Splash (GET /status)
 	cacheEfficiency?: number;
 	cachedTokens?: number;
 	promptTokens?: number;
 	avgPrefillTps?: number;
 
-	// Basalt (GET /v1/status)
+	// Splash (GET /status)
+	diskCachedTokens?: number;
+	avgDecodeTps?: number;
+	/** Draft acceptance ratio in [0, 1] (`metrics.draft_acceptance_rate`). */
+	draftAcceptanceRate?: number;
+	diskUsedBytes?: number;
+	diskCapacityBytes?: number;
+	diskWritesGated?: string;
+	gpuSharePercent?: number;
+	memoryPressure?: string;
+	thermalState?: string;
+
+	// Basalt (GET /v1/status) & Splash (GET /status)
 	elasticKvCeiling?: number;
 	serving?: number;
 	preemptions?: number;
@@ -1840,6 +2141,83 @@ function parseBasaltTelemetry(data: unknown, member?: string): DoctorCacheTeleme
 	});
 }
 
+function parseSplashTelemetry(data: unknown, member?: string): DoctorCacheTelemetry | undefined {
+	const rec = asRecord(data);
+	const cache = asRecord(rec.cache);
+	const metrics = asRecord(rec.metrics);
+	const disk = asRecord(rec.disk);
+	const scheduler = asRecord(rec.scheduler);
+	const gpuShare = asRecord(rec.gpu_share);
+
+	const rawHitRate = finiteNumber(cache.token_hit_rate);
+	const cacheEfficiency =
+		rawHitRate !== undefined && rawHitRate >= 0 && rawHitRate <= 1 ? rawHitRate * 100 : undefined;
+	const cachedTokens = nonNegative(cache.reused_tokens);
+	const promptTokens = nonNegative(cache.prompt_tokens);
+	const diskCachedTokens = nonNegative(cache.reused_disk_tokens);
+	const avgPrefillTps = nonNegative(metrics.prefill_tokens_per_second);
+	const avgDecodeTps = nonNegative(metrics.decode_tokens_per_second);
+	const rawDraftRate = finiteNumber(metrics.draft_acceptance_rate);
+	const draftAcceptanceRate =
+		rawDraftRate !== undefined && rawDraftRate >= 0 && rawDraftRate <= 1 ? rawDraftRate : undefined;
+	const diskUsedBytes = nonNegative(disk.used_bytes);
+	const diskCapacityBytes = nonNegative(disk.capacity_bytes);
+	const diskWritesGated =
+		typeof disk.writes_gated === "string" && disk.writes_gated.trim()
+			? disk.writes_gated.trim()
+			: typeof disk.writes_gated === "boolean"
+				? disk.writes_gated
+					? "yes"
+					: "no"
+				: undefined;
+	const prefilling = nonNegative(scheduler.prefilling);
+	const decoding = nonNegative(scheduler.decoding);
+	const serving =
+		prefilling !== undefined || decoding !== undefined ? (prefilling ?? 0) + (decoding ?? 0) : undefined;
+	const gpuSharePercent = nonNegative(gpuShare.percent);
+	const memoryPressure =
+		typeof rec.memory_pressure === "string" && rec.memory_pressure.trim() ? rec.memory_pressure.trim() : undefined;
+	const thermalState =
+		typeof rec.thermal_state === "string" && rec.thermal_state.trim() ? rec.thermal_state.trim() : undefined;
+
+	if (
+		cacheEfficiency === undefined &&
+		cachedTokens === undefined &&
+		promptTokens === undefined &&
+		diskCachedTokens === undefined &&
+		avgPrefillTps === undefined &&
+		avgDecodeTps === undefined &&
+		draftAcceptanceRate === undefined &&
+		diskUsedBytes === undefined &&
+		diskCapacityBytes === undefined &&
+		diskWritesGated === undefined &&
+		serving === undefined &&
+		gpuSharePercent === undefined &&
+		memoryPressure === undefined &&
+		thermalState === undefined
+	) {
+		return undefined;
+	}
+	return withoutUndefined<DoctorCacheTelemetry>({
+		engine: "Splash",
+		member,
+		cacheEfficiency,
+		cachedTokens,
+		promptTokens,
+		diskCachedTokens,
+		avgPrefillTps,
+		avgDecodeTps,
+		draftAcceptanceRate,
+		diskUsedBytes,
+		diskCapacityBytes,
+		diskWritesGated,
+		serving,
+		gpuSharePercent,
+		memoryPressure,
+		thermalState,
+	});
+}
+
 function parseLlamaSlotsTelemetry(data: unknown, member?: string): DoctorCacheTelemetry | undefined {
 	const rawList = Array.isArray(data) ? data : Array.isArray(asRecord(data).slots) ? (asRecord(data).slots as unknown[]) : null;
 	if (!rawList) return undefined;
@@ -1901,6 +2279,7 @@ export async function fetchDoctorCacheTelemetry(
 		if (
 			provider.serverType !== "oMLX" &&
 			provider.serverType !== "Basalt" &&
+			provider.serverType !== "Splash" &&
 			provider.serverType !== "llama.cpp" &&
 			provider.serverType !== "llama-swap"
 		) {
@@ -1931,6 +2310,11 @@ export async function fetchDoctorCacheTelemetry(
 		if (provider.serverType === "Basalt") {
 			const data = await fetchJsonForTelemetry(`${base}/v1/status`, headers, options.signal, timeoutMs);
 			return parseBasaltTelemetry(data);
+		}
+
+		if (provider.serverType === "Splash") {
+			const data = await fetchJsonForTelemetry(`${base}/status`, headers, options.signal, timeoutMs);
+			return parseSplashTelemetry(data);
 		}
 
 		if (provider.serverType === "llama.cpp") {
@@ -1966,6 +2350,10 @@ export async function fetchDoctorCacheTelemetry(
 						if (memberServerType === "Basalt") {
 							const data = await fetchJsonForTelemetry(`${prefix}/v1/status`, headers, options.signal, timeoutMs);
 							return parseBasaltTelemetry(data, member);
+						}
+						if (memberServerType === "Splash") {
+							const data = await fetchJsonForTelemetry(`${prefix}/status`, headers, options.signal, timeoutMs);
+							return parseSplashTelemetry(data, member);
 						}
 						if (memberServerType === "llama.cpp") {
 							if (!hasEndpointSlotsEnabled(memberModels)) return undefined;

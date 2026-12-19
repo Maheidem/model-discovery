@@ -13,7 +13,7 @@ Ollama and LM Studio list the capabilities of each model. When that list has no 
 
 ## 1. Live server profiles (read 2026-11-27)
 
-The host names are neutral names: `local-mac` and `mac-m3` are oMLX servers, and `Desktop` is a llama-swap server.
+The host names are neutral names: `omlx-host-1` and `omlx-host-2` are oMLX servers, and `swap-host` is a llama-swap server.
 
 ### oMLX: `/v1/models/status`
 
@@ -43,24 +43,24 @@ Meaning of the fields (from the oMLX source):
 
 Both oMLX servers report the LFM3 models with `model_type: "vlm"` and `engine_type: "vlm"`.
 
-| Model (mac-m3 or local-mac) | `max_context_window` | `max_tokens` | `thinking_default` | `preserve_thinking_default` | `reasoning_efforts` |
+| Model (omlx-host-2 or omlx-host-1) | `max_context_window` | `max_tokens` | `thinking_default` | `preserve_thinking_default` | `reasoning_efforts` |
 | --- | --- | --- | --- | --- | --- |
-| `LFM3-1.7B-MLX-8bit` (mac-m3) | 200000 | 32000 | `true` | `true` | `null` |
-| `LFM3-VL-2B-MLX-8bit` (mac-m3) | 128000 | 32000 | `true` | `true` | `null` |
-| `LFM3-Audio-2B-MLX-8bit` (mac-m3) | 200000 | 32000 | `null` | `true` | `null` |
-| `LFM3-Omni-2B-MLX-8bit` (mac-m3) | 128000 | 32000 | `false` | `true` | `null` |
-| `LFM3-Omni` (alias of `LFM3-Omni-2B-MLX-8bit`, local-mac) | 128000 | 32768 | `false` | `true` | `null` |
+| `LFM3-1.7B-MLX-8bit` (omlx-host-2) | 200000 | 32000 | `true` | `true` | `null` |
+| `LFM3-VL-2B-MLX-8bit` (omlx-host-2) | 128000 | 32000 | `true` | `true` | `null` |
+| `LFM3-Audio-2B-MLX-8bit` (omlx-host-2) | 200000 | 32000 | `null` | `true` | `null` |
+| `LFM3-Omni-2B-MLX-8bit` (omlx-host-2) | 128000 | 32000 | `false` | `true` | `null` |
+| `LFM3-Omni` (alias of `LFM3-Omni-2B-MLX-8bit`, omlx-host-1) | 128000 | 32768 | `false` | `true` | `null` |
 
 Only the text and omni models are covered by a family file (see section 2). The vision and audio models are out of scope for this goal and fall back to the server report.
 
-### llama-swap (`Desktop`)
+### llama-swap (`swap-host`)
 
 - The server type is `OpenAI-compatible`.
 - `/props` gives 404. No chat template is available.
 - Thus the family file is the fallback for each model on this server.
 - Model ids: `embed-gemma2`, `embeddinggemma-2`, `gemma4-12b`, `gemma4-26b`, `gemma4-31b`, `gemma4-e2b`, `gemma4-e4b`, `llamacpp`, `qwen3-asr-1.7b`, `qwen3-tts-1.7b-customvoice`, `qwen3.5-0.8b`, `qwen3.5-2b`, `qwen3.5-4b`, `qwen3.5-9b`, `qwen3.6-35b`, `qwen3.8-27b`, `stt-qwen3-asr`, `vllm-omni-tts`.
 
-### Ollama and LM Studio (`Desktop` at `/upstream/ollama` and `/upstream/lmstudio`, read 2026-11-28)
+### Ollama and LM Studio (`swap-host` at `/upstream/ollama` and `/upstream/lmstudio`, read 2026-11-28)
 
 - The thinking values go out as a top-level `reasoning_effort` (`servers` in `families/index.json`). Ollama 0.40.18 accepts `none` to `high`. LM Studio 2.83.0 accepts `none` to `xhigh`.
 - Gemma 4 and the Qwen models of the test server report a thinking control on both engines.
@@ -115,7 +115,7 @@ Notes:
 - `lfm3` and `lfm3-omni`: LiquidAI reports the whole LFM3 family as non-reasoning (`enable_thinking=True` is not supported). The chat template reads `enable_thinking` (default true for the text model, default false for the omni) and `preserve_thinking` (default false), and does not read `reasoning_effort`. The family declares no thinking control, so with no server report pi offers off only with the instruct preset. On the oMLX servers, the server report (the template flag) wins and pi offers the off/high toggle: default on for the text model (`thinking_default: true`) and default off for the omni model (`thinking_default: false`). In the `lfm3-omni` family the audio parameters of the speech stream (`audio_temperature=0.4`, `audio_repetition_penalty=1.2`) are not a pi path — pi consumes text only.
 - A Qwen name with no known generation (for example `qwen-max` or `Qwen2.5-7B`) matches no family.
 - `qwen3` does not match speech, embedding, reranker or Coder models.
-- `qwen4`: the template accepts only `low`, `high`, `xhigh` and `off` (no `medium`). `enable_thinking=false` is equivalent to `reasoning_effort="off"`, and conflicting combinations raise. With no controls the model thinks at effort `high` (the family default is on). The official repo has no `chat_template.jinja` at the root; the Jinja template is under `tokenizer-compat/`. The mlx-community quant (`Qwen4-35B-A3B-oQ4e-mtp`) ships the template as Python code (trust remote code), which oMLX discovery does not read: its status reports no thinking values until the official `chat_template.jinja` is copied into the model directory (done 2026-12-06 on local-mac and mac-m3). On mac-m3 the model id in `/v1/models` is the alias `main`, which matches no pattern; set the family override to `qwen4` on the model panel there.
+- `qwen4`: the template accepts only `low`, `high`, `xhigh` and `off` (no `medium`). `enable_thinking=false` is equivalent to `reasoning_effort="off"`, and conflicting combinations raise. With no controls the model thinks at effort `high` (the family default is on). The official repo has no `chat_template.jinja` at the root; the Jinja template is under `tokenizer-compat/`. The mlx-community quant (`Qwen4-35B-A3B-oQ4e-mtp`) ships the template as Python code (trust remote code), which oMLX discovery does not read: its status reports no thinking values until the official `chat_template.jinja` is copied into the model directory (done 2026-12-06 on omlx-host-1 and omlx-host-2). On omlx-host-2 the model id in `/v1/models` is the alias `main`, which matches no pattern; set the family override to `qwen4` on the model panel there.
 - `muse-glimmer-1.5`: the template reads `reasoning_effort` only (no `enable_thinking` switch) and raises on values outside `low`, `medium`, `high`, `xhigh` (default `xhigh`), injecting `Reasoning strength: <8|32|256|512>.` into the token-0 system block. Because there is no `off`/`none` effort, pi `off` maps to `low`. Prior `reasoning_content` is rendered unconditionally into `<|start|>assistant to=self<|message|>` blocks without reading `preserve_thinking`. Muse Glimmer 1.0 (`Muse-Glimmer-30B`, 131K context) uses `reasoning_strength` instead of `reasoning_effort` and is intentionally excluded. Helper repos (`*-assistant`, `dflash-*`, `mmproj-*`) are excluded.
 - `mistral5-nemochonk`: official Tekken v15 checkpoints (`NemoChonk-Nano-95B-A7B-Preview`, `NemoChonk-Flash-422B-A24B-Preview`) ship no `chat_template.jinja`; `tekken.json` `model_settings_builder` allows only `low`, `high`, and `max` (default `high`) in the token-0 `[MODEL_SETTINGS]` block, with no `enable_thinking` toggle or `off`/`none` level (pi `off` maps to `low`). Prior reasoning is rendered unconditionally into `[THINK]...[/THINK]` blocks (Basalt exposes `supports_preserve_reasoning` via `/props` and defaults `preserve_thinking` to `true`). On oMLX, the synthetic template causes `/v1/models/status` to report `reasoning_efforts: []`; this family supplies `["low", "high", "max"]` so `max` is not lost. Sidecar `mmproj-*` files are excluded; `-mtp` checkpoints are full chat models and stay matched.
 - `nemotron-cascade-3`: the template reads `enable_thinking` (default `true`) and `truncate_history_thinking` (default `false`, preserving prior reasoning by default without `preserve_thinking`), with no `reasoning_effort` or `reasoning_budget`. Older NVIDIA 30B-A3B models (`Nemotron-3-Nano`, `Nemotron-Cascade-2`, `Nemotron-3.5-Lightning`) and non-chat `Nemotron-Labs-*` models (`Audex`, `Image`, `Transcribe`) are intentionally excluded.

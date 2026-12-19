@@ -10,6 +10,7 @@ mlx-lm / MTPLX) the server source code.
 >
 > The Ollama and LM Studio pages were written again on 2026-11-27 from the answers of live
 > servers. The Basalt page was written on 2026-12-17 from live captures on Basalt 0.8.0.
+> The Splash page was written on 2026-12-19 from Splash 1.8.2 server source.
 > The other pages have the research of 2026-08-28.
 
 ## Providers covered
@@ -18,6 +19,7 @@ mlx-lm / MTPLX) the server source code.
 | --- | --- | --- | --- |
 | llama.cpp (`llama-server`) | 8080 | [llama-cpp.md](llama-cpp.md) | ✅ detected + `/props` & router `/models` enrichment |
 | Basalt (`jesdga95/basalt`) | 8084 | [basalt.md](basalt.md) | ✅ detected (direct and behind mixed `llama-swap`) + `/props` & `reasoning.supported_efforts` enrichment + `repetition_penalty` & `preserve_reasoning` wire keys |
+| Splash (`splash serve`) | 8000 | [splash.md](splash.md) | ✅ detected (direct and behind mixed `llama-swap`) + `/status` & `reasoning`/`vision`/`input_modalities` enrichment + `later_system`-gated `compat`, `repetition_penalty`, `llguidance` schema repair & live doctor telemetry |
 | vLLM | 8000 | [vllm.md](vllm.md) | ✅ detected, metadata gap |
 | Ollama | 11434 | [ollama.md](ollama.md) | ✅ detected (also through a proxy) + `/api/tags`, `/api/ps`, `/api/show` enrichment; OpenAI sampling fields only |
 | LM Studio | 1234 | [lm-studio.md](lm-studio.md) | ✅ detected (also through a proxy) + `/api/v0/models`, `/api/v1/models` enrichment |
@@ -32,9 +34,9 @@ mlx-lm / MTPLX) the server source code.
 1. **Probe** `GET {baseUrl}/v1/models` with optional `Authorization: Bearer` — hard failure
    on anything but a 200 with a `data: [{ id, ... }]` array.
 2. **Detect server type** (`detectServerType`):
-   - `Server` header containing `llama-cpp`/`llama.cpp`, `basalt`, `ollama`, `vllm`, `sglang`,
+   - `Server` header containing `llama-cpp`/`llama.cpp`, `basalt`, `splash`, `ollama`, `vllm`, `sglang`,
      `lm-studio`/`lmstudio`, `omlx`; `X-Powered-By: omlx`
-   - `owned_by` fallbacks: `omlx`, `basalt`, `vllm`, `llamacpp`, `llama-swap`, `organization_owner` (LM Studio), `library` (Ollama)
+   - `owned_by` fallbacks: `omlx`, `basalt`, `splash`, `vllm`, `llamacpp`, `llama-swap`, `organization_owner` (LM Studio), `library` (Ollama)
    - body fingerprints: `basalt` object -> Basalt; `meta.llamaswap` -> llama-swap; **`capability` field on `/v1/models` entries → MTPLX** (0.7.0)
    - model ids containing `:` → Ollama
    - else `OpenAI-compatible`
@@ -44,6 +46,7 @@ mlx-lm / MTPLX) the server source code.
    `failed`, each model with the same id keeps the native values of the earlier scan:
    - llama.cpp `GET /props` → runtime `n_ctx`, `modalities.vision` and `chat_template` (single-model); when `role: "router"`, probes `GET /models` for unloaded models and per-model `status.args`/`status.preset`/`architecture`
    - Basalt `GET /props` (or `GET /props?model=<id>` on `--config` multi-model servers) + `/v1/models` `reasoning.supported_efforts` → runtime `n_ctx`, `modalities.vision`, `--lazy` load state, thinking controls, and `supports_preserve_reasoning`
+   - Splash `GET /status` + `/v1/models` `reasoning`, `vision`, `input_modalities` → runtime `max_context_tokens`, vision, `reasoning_switch`, `chat_template.later_system`, `later_tools`, `weights.released`, `prep_slots`, `gpu_share`, and SSD disk usage
    - llama-swap `GET /running` (fail closed) → probes `/upstream/<member>/v1/models` and `/props` only for ready members; reads official `meta.llamaswap` cold metadata (`issue #264`) for unloaded members without waking them; keeps per-model `serverType` so mixed sources send the right wire keys
    - oMLX `GET /v1/models/status` → effective `max_context_window`, `max_tokens`,
      `loaded`, `thinking_default` (matched by physical id *and* user alias)

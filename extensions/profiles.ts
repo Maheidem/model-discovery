@@ -282,6 +282,7 @@ export function repetitionPenaltyKeyForServer(serverType: string): RepetitionPen
 		case "LM Studio":
 			return "repeat_penalty";
 		case "Basalt":
+		case "Splash":
 		case "oMLX":
 		case "vLLM":
 		case "SGLang":
@@ -298,6 +299,7 @@ export function repetitionPenaltyKeyForServer(serverType: string): RepetitionPen
 /**
  * The wire key for `preserve_thinking` inside `chat_template_kwargs`.
  * Basalt reads `preserve_reasoning` and ignores `preserve_thinking` (verified 2026-12-17).
+ * Splash accepts both top-level and `chat_template_kwargs.preserve_thinking` (not `preserve_reasoning`).
  */
 export function preserveThinkingKeyForServer(serverType?: string): PreserveThinkingWireKey {
 	return serverType === "Basalt" ? "preserve_reasoning" : "preserve_thinking";
@@ -571,6 +573,11 @@ const BASE_LOCAL_MODEL_COMPAT: LocalModelCompat = {
 	supportsMidConvoToolAdditions: false,
 };
 
+export interface LocalModelCompatOptions {
+	/** Whether Splash reported `later_system: "native" | "patched"` on `GET /status`. */
+	laterSystem?: boolean;
+}
+
 /**
  * Build the Pi `compat` object for one local model based on its resolved engine
  * (`serverType`) and any explicit user overrides (`userCompat`, e.g. `provider.compat`).
@@ -579,6 +586,7 @@ const BASE_LOCAL_MODEL_COMPAT: LocalModelCompat = {
 export function localModelCompat(
 	serverType: string | undefined,
 	userCompat?: Record<string, unknown>,
+	options?: LocalModelCompatOptions,
 ): LocalModelCompat {
 	const engineDefaults: LocalModelCompat = { ...BASE_LOCAL_MODEL_COMPAT };
 	if (serverType === "oMLX") {
@@ -587,6 +595,9 @@ export function localModelCompat(
 	} else if (serverType === "Basalt") {
 		engineDefaults.sendSessionAffinityHeaders = true;
 		engineDefaults.sessionAffinityFormat = "openrouter";
+	} else if (serverType === "Splash") {
+		engineDefaults.supportsMidConvoSystemMessages = options?.laterSystem === true;
+		engineDefaults.supportsMidConvoToolAdditions = false;
 	}
 	return { ...engineDefaults, ...(userCompat ?? {}) };
 }
@@ -597,8 +608,9 @@ export function localModelCompat(
 export function describeLocalModelCompat(
 	serverType: string | undefined,
 	userCompat?: Record<string, unknown>,
+	options?: LocalModelCompatOptions,
 ): string {
-	const compat = localModelCompat(serverType, userCompat);
+	const compat = localModelCompat(serverType, userCompat, options);
 	const parts: string[] = [];
 	if (compat.supportsMidConvoSystemMessages === true) parts.push("mid-convo system preserved");
 	if (compat.supportsMidConvoToolAdditions === true) parts.push("mid-convo tools preserved");

@@ -209,6 +209,45 @@ function formatTelemetryLines(telemetry: DoctorCacheTelemetry): string[] {
 		} else if (entry.engine === "llama.cpp") {
 			if (entry.slotCount !== undefined) parts.push(`slots ${entry.busySlots ?? 0}/${entry.slotCount} busy`);
 			if (entry.cachedTokens !== undefined) parts.push(`cached ${entry.cachedTokens.toLocaleString("en-US")} tok`);
+		} else if (entry.engine === "Splash") {
+			if (entry.cacheEfficiency !== undefined) parts.push(`hit rate ${Number(entry.cacheEfficiency.toFixed(1))}%`);
+			const diskSuffix =
+				entry.diskCachedTokens !== undefined && entry.diskCachedTokens > 0
+					? ` (${formatCompactTokens(entry.diskCachedTokens)} disk)`
+					: "";
+			if (entry.cachedTokens !== undefined && entry.promptTokens !== undefined) {
+				parts.push(`${formatCompactTokens(entry.cachedTokens)}/${formatCompactTokens(entry.promptTokens)} reused tok${diskSuffix}`);
+			} else if (entry.cachedTokens !== undefined) {
+				parts.push(`${formatCompactTokens(entry.cachedTokens)} reused tok${diskSuffix}`);
+			} else if (entry.diskCachedTokens !== undefined) {
+				parts.push(`${formatCompactTokens(entry.diskCachedTokens)} disk reused tok`);
+			}
+			if (entry.avgPrefillTps !== undefined) parts.push(`prefill ${Math.round(entry.avgPrefillTps)} t/s`);
+			if (entry.avgDecodeTps !== undefined) parts.push(`decode ${Math.round(entry.avgDecodeTps)} t/s`);
+			if (entry.draftAcceptanceRate !== undefined) {
+				parts.push(`draft accept ${Number((entry.draftAcceptanceRate * 100).toFixed(1))}%`);
+			}
+			if (entry.diskUsedBytes !== undefined && entry.diskCapacityBytes !== undefined) {
+				parts.push(`SSD ${formatBytesGiB(entry.diskUsedBytes)}/${formatBytesGiB(entry.diskCapacityBytes)}`);
+			} else if (entry.diskUsedBytes !== undefined) {
+				parts.push(`SSD ${formatBytesGiB(entry.diskUsedBytes)}`);
+			}
+			if (
+				entry.diskWritesGated &&
+				entry.diskWritesGated.toLowerCase() !== "no" &&
+				entry.diskWritesGated.toLowerCase() !== "false"
+			) {
+				parts.push(`warning: disk writes gated (${entry.diskWritesGated})`);
+			}
+			if (entry.memoryPressure && entry.memoryPressure.toLowerCase() !== "normal") {
+				parts.push(`warning: memory pressure ${entry.memoryPressure}`);
+			}
+			if (entry.thermalState) {
+				const thermal = entry.thermalState.toLowerCase();
+				if (thermal === "serious" || thermal === "critical") {
+					parts.push(`warning: thermal ${entry.thermalState}`);
+				}
+			}
 		}
 		if (parts.length > 0) lines.push(`${prefix}: ${parts.join(" · ")}`);
 	}
@@ -323,6 +362,31 @@ function formatModelCacheLine(serverType: string, config: ModelConfig): string |
 		if (cache.remainingTtlSeconds !== undefined) info.push(`TTL ${formatTtl(cache.remainingTtlSeconds)}`);
 		if (cache.loadedEngine) info.push(`engine ${cache.loadedEngine}`);
 		if (cache.contextCheckpoints !== undefined) info.push(`${cache.contextCheckpoints} checkpoints`);
+		if (warnings.length > 0) {
+			return `${config.id}: cache warning · ${warnings.join(" · ")}${info.length > 0 ? ` · ${info.join(" · ")}` : ""}`;
+		}
+		return info.length > 0 ? `${config.id}: cache · ${info.join(" · ")}` : null;
+	}
+
+	if (serverType === "Splash") {
+		const warnings: string[] = [];
+		const info: string[] = [];
+		if (cache.splashLaterSystem === "unsupported") {
+			warnings.push("later_system unsupported (mid-convo system messages rejected)");
+		} else if (cache.splashLaterSystem === "native" || cache.splashLaterSystem === "patched") {
+			info.push(`later_system ${cache.splashLaterSystem}`);
+		}
+		if (cache.splashLaterTools) info.push(`later_tools ${cache.splashLaterTools}`);
+		if (cache.splashWeightsReleased === true) info.push("weights released (idle)");
+		if (cache.splashPrepCapacity !== undefined) info.push(`prep slots ${cache.splashPrepCapacity}`);
+		if (cache.splashGpuSharePercent !== undefined && cache.splashGpuSharePercent < 100) {
+			info.push(`GPU share ${cache.splashGpuSharePercent}%`);
+		}
+		if (cache.splashDiskUsedBytes !== undefined && cache.splashDiskCapacityBytes !== undefined) {
+			info.push(`SSD ${formatBytesGiB(cache.splashDiskUsedBytes)}/${formatBytesGiB(cache.splashDiskCapacityBytes)}`);
+		} else if (cache.splashDiskUsedBytes !== undefined) {
+			info.push(`SSD ${formatBytesGiB(cache.splashDiskUsedBytes)}`);
+		}
 		if (warnings.length > 0) {
 			return `${config.id}: cache warning · ${warnings.join(" · ")}${info.length > 0 ? ` · ${info.join(" · ")}` : ""}`;
 		}

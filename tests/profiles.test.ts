@@ -865,3 +865,76 @@ test("filterChatTemplateKwargs strips preserve_thinking and preserve_reasoning w
 		{ enable_thinking: true, preserve_thinking: true },
 	);
 });
+
+test("Splash wire contract: repetition_penalty, chat_template_kwargs.preserve_thinking, and laterSystem-gated compat", () => {
+	assert.equal(repetitionPenaltyKeyForServer("Splash"), "repetition_penalty");
+	assert.equal(preserveThinkingKeyForServer("Splash"), "preserve_thinking");
+
+	const controls: ThinkingControls = { toggle: true, efforts: ["low", "high", "xhigh"], preserveThinking: true };
+	assert.deepEqual(
+		buildLevelParams(
+			{
+				chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: true },
+				sampling: { temperature: 1, topP: 0.95, topK: 20, minP: 0, repetitionPenalty: 1.05, presencePenalty: 0 },
+			},
+			controls,
+			{ serverType: "Splash", repetitionPenaltyKey: repetitionPenaltyKeyForServer("Splash") },
+		),
+		{
+			temperature: 1,
+			top_p: 0.95,
+			top_k: 20,
+			min_p: 0,
+			repetition_penalty: 1.05,
+			presence_penalty: 0,
+			chat_template_kwargs: { enable_thinking: true, reasoning_effort: "high", preserve_thinking: true },
+		},
+	);
+
+	// Default Splash compat (no laterSystem or false): mid-convo system off, cloud cache keys off, no session affinity.
+	assert.deepEqual(localModelCompat("Splash"), {
+		supportsStore: false,
+		supportsLongCacheRetention: false,
+		promptCacheKeyMode: "disabled",
+		sendSessionAffinityHeaders: false,
+		supportsMidConvoSystemMessages: false,
+		supportsMidConvoToolAdditions: false,
+	});
+	assert.deepEqual(localModelCompat("Splash", undefined, { laterSystem: false }), {
+		supportsStore: false,
+		supportsLongCacheRetention: false,
+		promptCacheKeyMode: "disabled",
+		sendSessionAffinityHeaders: false,
+		supportsMidConvoSystemMessages: false,
+		supportsMidConvoToolAdditions: false,
+	});
+
+	// Splash with laterSystem: true (native or patched): mid-convo system preserved, mid-convo tools still false.
+	assert.deepEqual(localModelCompat("Splash", undefined, { laterSystem: true }), {
+		supportsStore: false,
+		supportsLongCacheRetention: false,
+		promptCacheKeyMode: "disabled",
+		sendSessionAffinityHeaders: false,
+		supportsMidConvoSystemMessages: true,
+		supportsMidConvoToolAdditions: false,
+	});
+
+	// Explicit user override wins over Splash defaults.
+	assert.equal(
+		localModelCompat("Splash", { supportsMidConvoSystemMessages: false }, { laterSystem: true })
+			.supportsMidConvoSystemMessages,
+		false,
+	);
+	assert.equal(
+		localModelCompat("Splash", { supportsMidConvoSystemMessages: true }, { laterSystem: false })
+			.supportsMidConvoSystemMessages,
+		true,
+	);
+
+	assert.equal(describeLocalModelCompat("Splash"), "cloud cache keys off");
+	assert.equal(describeLocalModelCompat("Splash", undefined, { laterSystem: false }), "cloud cache keys off");
+	assert.equal(
+		describeLocalModelCompat("Splash", undefined, { laterSystem: true }),
+		"mid-convo system preserved · cloud cache keys off",
+	);
+});

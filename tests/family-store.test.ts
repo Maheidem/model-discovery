@@ -109,7 +109,11 @@ test("the bundled registry loads all fifteen families with no rejected file", { 
 			"nemotron-cascade-3",
 		],
 	);
-	assert.deepEqual(bundled.index.servers, { Ollama: { thinking: "top-level" }, "LM Studio": { thinking: "top-level" } });
+	assert.deepEqual(bundled.index.servers, {
+		Ollama: { thinking: "top-level" },
+		"LM Studio": { thinking: "top-level" },
+		Splash: { thinking: "chat-template" },
+	});
 	assert.match(DEFAULT_FAMILIES_URL, /\/families\/$/);
 });
 
