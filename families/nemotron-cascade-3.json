@@ -1,0 +1,42 @@
+{
+  "id": "nemotron-cascade-3",
+  "label": "Nemotron-Labs Cascade 3",
+  "sources": [
+    "https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+    "https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/raw/main/chat_template.jinja",
+    "https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/raw/main/config.json"
+  ],
+  "match": [
+    "nemotron[-_ ]?(?:labs[-_ ]?)?cascade[-_ ]?3(?![.]?\\d)"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 262144
+  },
+  "thinking": {
+    "toggle": true,
+    "efforts": [],
+    "readsPreserve": false,
+    "sendPreserve": false,
+    "defaultOn": true
+  },
+  "sampling": {
+    "off": {
+      "temperature": 1,
+      "topP": 0.95,
+      "topK": 0
+    },
+    "on": {
+      "temperature": 1,
+      "topP": 0.95,
+      "topK": 0
+    }
+  },
+  "notes": {
+    "context": "Native max_position_embeddings is 1048576. Fallback stays conservative (262144) like qwen4; servers report their own runtime context.",
+    "thinking": "Template reads enable_thinking (default true) and truncate_history_thinking (default false, so prior reasoning is retained by default without sending preserve_thinking). No reasoning_effort or reasoning_budget control.",
+    "sampling": "Official card specifies temperature=1.0, top_p=0.95, top_k=-1 (disabled, encoded as topK=0 in schema) for SWE/terminal evals and vLLM serving. No separate instruct/off sampling or min_p/penalties are published."
+  }
+}

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "revision": 3,
-  "updated": "2026-12-06",
+  "revision": 4,
+  "updated": "2026-12-18",
   "files": [
     "qwen4.json",
     "qwen3.8.json",
@@ -14,7 +14,10 @@
     "inkling2-mini.json",
     "inkling.json",
     "lfm3-omni.json",
-    "lfm3.json"
+    "lfm3.json",
+    "muse-glimmer-1.5.json",
+    "mistral5-nemochonk.json",
+    "nemotron-cascade-3.json"
   ],
   "servers": {
     "Ollama": {

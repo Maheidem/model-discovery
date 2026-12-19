@@ -145,7 +145,14 @@ function getBundledRegistry(): FamilyRegistry {
 }
 
 function isToken0EffortFamily(familyId: string): boolean {
-	return familyId === "qwen3.8" || familyId === "qwen4" || familyId === "gemma4" || familyId.startsWith("inkling");
+	return (
+		familyId === "qwen3.8" ||
+		familyId === "qwen4" ||
+		familyId === "gemma4" ||
+		familyId === "muse-glimmer-1.5" ||
+		familyId === "mistral5-nemochonk" ||
+		familyId.startsWith("inkling")
+	);
 }
 
 function parseSemver(version: string): [number, number, number] | null {

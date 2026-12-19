@@ -24,6 +24,7 @@ import {
 	type ThinkingProfile,
 } from "../extensions/families.ts";
 import { loadBundledFamilies } from "../extensions/family-store.ts";
+import { buildLevelParams, repetitionPenaltyKeyForServer } from "../extensions/profiles.ts";
 
 const registry = loadBundledFamilies();
 
@@ -102,6 +103,60 @@ const MODELS: [string, ModelKind, string | undefined][] = [
 	["Qwen3-ForcedAligner", "speech-to-text", undefined],
 	["qwen-max", "chat", undefined],
 	["Qwen2.5-7B", "chat", undefined],
+	// Muse Glimmer 1.5 (v1.5 only; v1.0 excluded; prefix dflash-/mmproj- and suffix -assistant are helpers; suffix -dflash stays chat)
+	["Muse-Glimmer-1.5-30B", "chat", "muse-glimmer-1.5"],
+	["meta-models/Muse-Glimmer-1.5-30B", "chat", "muse-glimmer-1.5"],
+	["unsloth/Muse-Glimmer-1.5-30B-GGUF", "chat", "muse-glimmer-1.5"],
+	["Duckets/Muse-Glimmer-1.5-30B-MLX-4bit", "chat", "muse-glimmer-1.5"],
+	["avi0n/Muse-Glimmer-1.5-30B-oQ4e", "chat", "muse-glimmer-1.5"],
+	["muse-glimmer:1.5", "chat", "muse-glimmer-1.5"],
+	["muse-glimmer-1.5:30b-q4_K_M-dflash", "chat", "muse-glimmer-1.5"],
+	["muse_glimmer_1_5_30b", "chat", "muse-glimmer-1.5"],
+	["Muse-Glimmer-30B", "chat", undefined],
+	["meta-models/Muse-Glimmer-30B", "chat", undefined],
+	["muse-glimmer:30b-q4_K_M-dflash", "chat", undefined],
+	["Muse-Glimmer-1.5-30B-assistant", "other", undefined],
+	["meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "other", undefined],
+	["dflash-Muse-Glimmer-1.5-30B-Q4_K", "other", undefined],
+	["unsloth/dflash-Muse-Glimmer-1.5-30B-GGUF", "other", undefined],
+	["mmproj-Muse-Glimmer-1.5-30B-BF16", "other", undefined],
+	["unsloth/mmproj-Muse-Glimmer-1.5-30B", "other", undefined],
+	["Muse-Glimmer-1.50-30B", "chat", undefined],
+	["Muse-Spark", "chat", undefined],
+	// Mistral 5 (NemoChonk): Nano & Flash, -mtp stays chat, mmproj- hidden, older Mistral/Nemotron excluded
+	["NemoChonk-Nano-95B-A7B-Preview", "chat", "mistral5-nemochonk"],
+	["mistralai/NemoChonk-Nano-95B-A7B-Preview", "chat", "mistral5-nemochonk"],
+	["NemoChonk-Flash-422B-A24B-Preview", "chat", "mistral5-nemochonk"],
+	["mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp", "chat", "mistral5-nemochonk"],
+	["rapidraid/NemoChonk-Nano-95B-A7B-MXFP4-Basalt", "chat", "mistral5-nemochonk"],
+	["unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:MXFP4", "chat", "mistral5-nemochonk"],
+	["NanoChonk", "chat", "mistral5-nemochonk"],
+	["Mistral-5-Nano", "chat", "mistral5-nemochonk"],
+	["Mistral-5-Flash", "chat", "mistral5-nemochonk"],
+	["mistral_large5", "chat", "mistral5-nemochonk"],
+	["Mistral-Large-5", "chat", "mistral5-nemochonk"],
+	["mmproj-NemoChonk-Nano-95B-A7B-BF16", "other", undefined],
+	["unsloth/mmproj-NemoChonk-Nano", "other", undefined],
+	["Mistral-Nemo-Instruct-2407", "chat", undefined],
+	["Mistral-Small-4", "chat", undefined],
+	["Mistral-Large-3", "chat", undefined],
+	["Ministral-3", "chat", undefined],
+	["Mistral-Multimodal-Embed-1B", "embedding", undefined],
+	["Mistral-50B", "chat", undefined],
+	// Nemotron-Labs Cascade 3: exact Cascade 3 match; older Nemotron 30B-A3B and specialized Nemotron-Labs excluded
+	["nvidia/Nemotron-Labs-Cascade-3-30B-A3B", "chat", "nemotron-cascade-3"],
+	["Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M", "chat", "nemotron-cascade-3"],
+	["nemotron-cascade-3", "chat", "nemotron-cascade-3"],
+	["nemotron-cascade-3:30b", "chat", "nemotron-cascade-3"],
+	["Nemotron_Cascade_3_30B_A3B", "chat", "nemotron-cascade-3"],
+	["nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", "chat", undefined],
+	["nvidia/Nemotron-Cascade-2-30B-A3B", "chat", undefined],
+	["nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", "chat", undefined],
+	["nvidia/Nemotron-Labs-Audex-30B-A3B", "chat", undefined],
+	["nvidia/Nemotron-Labs-Image-30B-A3B", "chat", undefined],
+	["nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", "chat", undefined],
+	["Nemotron-Cascade-3.5-30B", "chat", undefined],
+	["Nemotron-Cascade-30B", "chat", undefined],
 ];
 
 test("each known model id gets the correct kind and family", () => {
@@ -242,6 +297,60 @@ test("the bundled data is valid and has the approved values", () => {
 		topK: 20,
 		minP: 0,
 		presencePenalty: 0,
+	});
+	// Muse Glimmer 1.5
+	assert.deepEqual(family("muse-glimmer-1.5").capabilities, {
+		image: true,
+		audio: false,
+		tools: true,
+		contextWindow: 262144,
+	});
+	assert.deepEqual(family("muse-glimmer-1.5").thinking, {
+		toggle: false,
+		efforts: ["low", "medium", "high", "xhigh"],
+		readsPreserve: false,
+		sendPreserve: false,
+		defaultOn: true,
+	});
+	assert.deepEqual(family("muse-glimmer-1.5").sampling, {
+		off: { temperature: 1, topP: 0.95, topK: 64 },
+		on: { temperature: 1, topP: 0.95, topK: 64 },
+	});
+	// Mistral 5 (NemoChonk)
+	assert.deepEqual(family("mistral5-nemochonk").capabilities, {
+		image: true,
+		audio: false,
+		tools: true,
+		contextWindow: 262144,
+	});
+	assert.deepEqual(family("mistral5-nemochonk").thinking, {
+		toggle: false,
+		efforts: ["low", "high", "max"],
+		readsPreserve: false,
+		sendPreserve: false,
+		defaultOn: true,
+	});
+	assert.deepEqual(family("mistral5-nemochonk").sampling, {
+		off: { temperature: 1, topP: 1, minP: 0.005 },
+		on: { temperature: 1, topP: 1, minP: 0.005 },
+	});
+	// Nemotron-Labs Cascade 3
+	assert.deepEqual(family("nemotron-cascade-3").capabilities, {
+		image: false,
+		audio: false,
+		tools: true,
+		contextWindow: 262144,
+	});
+	assert.deepEqual(family("nemotron-cascade-3").thinking, {
+		toggle: true,
+		efforts: [],
+		readsPreserve: false,
+		sendPreserve: false,
+		defaultOn: true,
+	});
+	assert.deepEqual(family("nemotron-cascade-3").sampling, {
+		off: { temperature: 1, topP: 0.95, topK: 0 },
+		on: { temperature: 1, topP: 0.95, topK: 0 },
 	});
 	for (const entry of registry.families) assert.equal(entry.capabilities.tools, true, entry.id);
 });
@@ -702,4 +811,174 @@ test("buildFamilyPresets: no family gives presets with no sampling", () => {
 		{ slug: "instruct", chatTemplateKwargs: { enable_thinking: false }, exposeAsModel: false },
 		{ slug: "thinking", chatTemplateKwargs: { enable_thinking: true }, exposeAsModel: false },
 	]);
+});
+
+test("muse-glimmer-1.5: mapLevels, buildFamilyPresets, and buildLevelParams across all 5 servers", () => {
+	const muse = family("muse-glimmer-1.5");
+	const thinking = resolveThinkingProfile(undefined, muse);
+	assert.ok(thinking);
+	const map = mapLevels(thinking);
+	assert.deepEqual(effortOf(map), {
+		off: "low",
+		minimal: "low",
+		low: "low",
+		medium: "medium",
+		high: "high",
+		xhigh: "xhigh",
+		max: "xhigh",
+	});
+	assert.deepEqual(map.offered, ["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+	const { presets, levelSlugs } = buildFamilyPresets(muse, thinking, "Muse-Glimmer-1.5-30B");
+	assert.deepEqual(
+		presets.map((p) => p.slug),
+		["thinking-low", "thinking-medium", "thinking-high", "thinking-xhigh"],
+	);
+	assert.equal(levelSlugs.off, "thinking-low");
+	assert.equal(levelSlugs.max, "thinking-xhigh");
+
+	const bySlug = Object.fromEntries(presets.map((p) => [p.slug, p]));
+	for (const serverType of ["oMLX", "llama.cpp", "Basalt"]) {
+		const opts = { serverType, thinkingTransport: "chat-template" as const, repetitionPenaltyKey: repetitionPenaltyKeyForServer(serverType) };
+		assert.deepEqual(buildLevelParams(bySlug["thinking-low"], thinking, opts), {
+			temperature: 1,
+			top_p: 0.95,
+			top_k: 64,
+			chat_template_kwargs: { reasoning_effort: "low" },
+		}, `${serverType} low`);
+		assert.deepEqual(buildLevelParams(bySlug["thinking-xhigh"], thinking, opts), {
+			temperature: 1,
+			top_p: 0.95,
+			top_k: 64,
+			chat_template_kwargs: { reasoning_effort: "xhigh" },
+		}, `${serverType} xhigh`);
+	}
+	// Ollama: top-level transport clamps xhigh -> high and strips top_k.
+	assert.deepEqual(
+		buildLevelParams(bySlug["thinking-xhigh"], thinking, { serverType: "Ollama", thinkingTransport: "top-level" }),
+		{ temperature: 1, top_p: 0.95, reasoning_effort: "high" },
+	);
+	assert.deepEqual(
+		buildLevelParams(bySlug["thinking-low"], thinking, { serverType: "Ollama", thinkingTransport: "top-level" }),
+		{ temperature: 1, top_p: 0.95, reasoning_effort: "low" },
+	);
+	// LM Studio: top-level transport keeps xhigh and top_k.
+	assert.deepEqual(
+		buildLevelParams(bySlug["thinking-xhigh"], thinking, { serverType: "LM Studio", thinkingTransport: "top-level" }),
+		{ temperature: 1, top_p: 0.95, top_k: 64, reasoning_effort: "xhigh" },
+	);
+});
+
+test("mistral5-nemochonk: mapLevels, oMLX empty-efforts fallback, buildFamilyPresets, and buildLevelParams across all 5 servers", () => {
+	const chonk = family("mistral5-nemochonk");
+	const thinking = resolveThinkingProfile(undefined, chonk);
+	assert.ok(thinking);
+	const map = mapLevels(thinking);
+	assert.deepEqual(effortOf(map), {
+		off: "low",
+		minimal: "low",
+		low: "low",
+		medium: "high",
+		high: "high",
+		xhigh: "max",
+		max: "max",
+	});
+	assert.deepEqual(map.offered, ["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+	// oMLX synthetic template reports thinking_default=true + reasoning_efforts=[] -> family fills ["low", "high", "max"].
+	assert.deepEqual(
+		resolveThinkingProfile({ thinkingDefault: true, preserveThinkingDefault: null, reasoningEfforts: [] }, chonk),
+		{ toggle: true, efforts: ["low", "high", "max"], preserveThinking: false, defaultOn: true, source: "server" },
+	);
+
+	const { presets, levelSlugs } = buildFamilyPresets(chonk, thinking, "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp");
+	assert.deepEqual(
+		presets.map((p) => p.slug),
+		["thinking-low", "thinking-high", "thinking-max"],
+	);
+	assert.equal(levelSlugs.off, "thinking-low");
+	assert.equal(levelSlugs.medium, "thinking-high");
+	assert.equal(levelSlugs.xhigh, "thinking-max");
+	assert.equal(levelSlugs.max, "thinking-max");
+
+	const bySlug = Object.fromEntries(presets.map((p) => [p.slug, p]));
+	for (const serverType of ["oMLX", "llama.cpp", "Basalt"]) {
+		const opts = { serverType, thinkingTransport: "chat-template" as const, repetitionPenaltyKey: repetitionPenaltyKeyForServer(serverType) };
+		assert.deepEqual(buildLevelParams(bySlug["thinking-low"], thinking, opts), {
+			temperature: 1,
+			top_p: 1,
+			min_p: 0.005,
+			chat_template_kwargs: { reasoning_effort: "low" },
+		}, `${serverType} low`);
+		assert.deepEqual(buildLevelParams(bySlug["thinking-max"], thinking, opts), {
+			temperature: 1,
+			top_p: 1,
+			min_p: 0.005,
+			chat_template_kwargs: { reasoning_effort: "max" },
+		}, `${serverType} max`);
+	}
+	// Ollama: top-level transport clamps max -> high and strips min_p.
+	assert.deepEqual(
+		buildLevelParams(bySlug["thinking-max"], thinking, { serverType: "Ollama", thinkingTransport: "top-level" }),
+		{ temperature: 1, top_p: 1, reasoning_effort: "high" },
+	);
+	// LM Studio: top-level transport clamps max -> xhigh and keeps min_p.
+	assert.deepEqual(
+		buildLevelParams(bySlug["thinking-max"], thinking, { serverType: "LM Studio", thinkingTransport: "top-level" }),
+		{ temperature: 1, top_p: 1, min_p: 0.005, reasoning_effort: "xhigh" },
+	);
+});
+
+test("nemotron-cascade-3: mapLevels, buildFamilyPresets, and buildLevelParams across all 5 servers", () => {
+	const cascade = family("nemotron-cascade-3");
+	const thinking = resolveThinkingProfile(undefined, cascade);
+	assert.ok(thinking);
+	const map = mapLevels(thinking);
+	assert.deepEqual(map.offered, ["off", "high"]);
+	assert.deepEqual(map.controls.off, { enableThinking: false });
+	assert.deepEqual(map.controls.high, { enableThinking: true });
+
+	const { presets, levelSlugs } = buildFamilyPresets(cascade, thinking, "nvidia/Nemotron-Labs-Cascade-3-30B-A3B");
+	assert.deepEqual(
+		presets.map((p) => p.slug),
+		["instruct", "thinking"],
+	);
+	assert.equal(levelSlugs.off, "instruct");
+	assert.equal(levelSlugs.high, "thinking");
+	assert.equal(levelSlugs.max, "thinking");
+
+	const bySlug = Object.fromEntries(presets.map((p) => [p.slug, p]));
+	for (const serverType of ["oMLX", "llama.cpp", "Basalt"]) {
+		const opts = { serverType, thinkingTransport: "chat-template" as const, repetitionPenaltyKey: repetitionPenaltyKeyForServer(serverType) };
+		assert.deepEqual(buildLevelParams(bySlug.instruct, thinking, opts), {
+			temperature: 1,
+			top_p: 0.95,
+			top_k: 0,
+			chat_template_kwargs: { enable_thinking: false },
+		}, `${serverType} instruct`);
+		assert.deepEqual(buildLevelParams(bySlug.thinking, thinking, opts), {
+			temperature: 1,
+			top_p: 0.95,
+			top_k: 0,
+			chat_template_kwargs: { enable_thinking: true },
+		}, `${serverType} thinking`);
+	}
+	// Ollama: top-level transport maps off -> none, on -> medium, and strips top_k.
+	assert.deepEqual(
+		buildLevelParams(bySlug.instruct, thinking, { serverType: "Ollama", thinkingTransport: "top-level" }),
+		{ temperature: 1, top_p: 0.95, reasoning_effort: "none" },
+	);
+	assert.deepEqual(
+		buildLevelParams(bySlug.thinking, thinking, { serverType: "Ollama", thinkingTransport: "top-level" }),
+		{ temperature: 1, top_p: 0.95, reasoning_effort: "medium" },
+	);
+	// LM Studio: top-level transport maps off -> none, on -> medium, and keeps top_k: 0.
+	assert.deepEqual(
+		buildLevelParams(bySlug.instruct, thinking, { serverType: "LM Studio", thinkingTransport: "top-level" }),
+		{ temperature: 1, top_p: 0.95, top_k: 0, reasoning_effort: "none" },
+	);
+	assert.deepEqual(
+		buildLevelParams(bySlug.thinking, thinking, { serverType: "LM Studio", thinkingTransport: "top-level" }),
+		{ temperature: 1, top_p: 0.95, top_k: 0, reasoning_effort: "medium" },
+	);
 });

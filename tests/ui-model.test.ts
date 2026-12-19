@@ -308,7 +308,7 @@ test("the doctor report has the family data lines", () => {
 	const lines = buildDiagnosticsLines([], describeFamilyRegistry(registry));
 	const text = lines.join("\n");
 	assert.match(text, /Model family data\n  Family data layer: bundled\n  Revision: \d+\n  Updated: \d{4}-\d{2}-\d{2}/);
-	assert.match(text, /Families: 12/);
+	assert.match(text, /Families: 15/);
 	assert.match(buildDiagnosticsLines([], ["Rejected qwen3.8.json: bad"]).join("\n"), /Rejected qwen3\.8\.json: bad/);
 });
 
@@ -782,4 +782,37 @@ test("doctor diagnostics suppresses false warnings for healthy cache configs and
 	assert.match(text, /llama3-70b: cache · parallel 3 · cache-ram 32768 MiB · cache-disk \/nvme\/cache/);
 	assert.match(text, /inkling-2-mini:latest: cache · expires 2026-12-18T19:00:00Z · tip: OLLAMA_FLASH_ATTENTION=1 \+ OLLAMA_KV_CACHE_TYPE=q8_0/);
 	assert.match(text, /plain-lms: cache · parallel 4 · TTL 30m \(1800s\) · 32 checkpoints/);
+});
+
+test("doctor diagnostics emits token-0 cache note for Muse Glimmer 1.5 and Mistral 5 (NemoChonk), but not Nemotron-Labs Cascade 3", () => {
+	const token0Providers: DiscoveredProvider[] = [
+		{
+			name: "desk-llama",
+			baseUrl: "http://192.0.2.222:8081",
+			serverType: "llama.cpp",
+			lastScanned: 1,
+			cachedModels: [
+				{ id: "Muse-Glimmer-1.5-30B" },
+				{ id: "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp" },
+				{ id: "nvidia/Nemotron-Labs-Cascade-3-30B-A3B" },
+			],
+		},
+	];
+	const text = buildDiagnosticsLines(token0Providers).join("\n");
+	assert.match(
+		text,
+		/Cache note: switching thinking level mid-session invalidates prefix KV on Muse Glimmer 1\.5, Mistral 5 \(NemoChonk\) \(effort injected at token 0\); sampling-only changes keep 100% cache hit\./,
+	);
+	assert.doesNotMatch(text, /invalidates prefix KV on.*Nemotron-Labs Cascade 3/);
+
+	const cascadeOnly: DiscoveredProvider[] = [
+		{
+			name: "desk-cascade",
+			baseUrl: "http://192.0.2.222:8081",
+			serverType: "llama.cpp",
+			lastScanned: 1,
+			cachedModels: [{ id: "nvidia/Nemotron-Labs-Cascade-3-30B-A3B" }],
+		},
+	];
+	assert.doesNotMatch(buildDiagnosticsLines(cascadeOnly).join("\n"), /Cache note:/);
 });

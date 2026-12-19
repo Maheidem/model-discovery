@@ -85,7 +85,7 @@ The model kind decides before the family. A model that is not a chat model gets 
 | `reranker` | reranker |
 | other values | other |
 
-With no server value, the name decides: `asr`, `stt`, `whisper` or `aligner` is speech-to-text, `tts` is text-to-speech, `embed` is embedding, `rerank` is reranker. All other names are chat.
+With no server value, the name decides: `asr`, `stt`, `whisper` or `aligner` is speech-to-text, `tts` is text-to-speech, `embed` is embedding, `rerank` is reranker, and helper prefixes/suffixes (`dflash-*`, `mmproj-*`, `*-assistant`) are `other` (hidden by default; chat models with `-dflash` or `-mtp` suffixes remain `chat`). All other names are chat.
 
 ## 2. Thinking controls of each family
 
@@ -105,6 +105,9 @@ With no server value, the name decides: `asr`, `stt`, `whisper` or `aligner` is 
 | `inkling2-mini` | no | none, minimal, low, medium, high, xhigh, max | no | yes | no | <https://huggingface.co/thinkingmachines/Inkling-2-Mini/raw/main/chat_template.jinja> |
 | `lfm3` (text, 1.7B) | no | none | no | n/a | no | <https://huggingface.co/LiquidAI/LFM3-1.7B/raw/main/chat_template.jinja> |
 | `lfm3-omni` (Omni-2B) | no | none | no | n/a | no | <https://huggingface.co/LiquidAI/LFM3-Omni-2B/raw/main/chat_template.jinja> |
+| `muse-glimmer-1.5` (30B) | no | low, medium, high, xhigh | no | yes | no | <https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/raw/main/chat_template.jinja> |
+| `mistral5-nemochonk` (Nano, Flash) | no | low, high, max | no | yes | no | <https://raw.githubusercontent.com/ggml-org/llama.cpp/master/models/templates/mistralai-NemoChonk.jinja> |
+| `nemotron-cascade-3` (30B-A3B) | yes | none | no | yes | no | <https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/raw/main/chat_template.jinja> |
 
 Notes:
 
@@ -113,6 +116,9 @@ Notes:
 - A Qwen name with no known generation (for example `qwen-max` or `Qwen2.5-7B`) matches no family.
 - `qwen3` does not match speech, embedding, reranker or Coder models.
 - `qwen4`: the template accepts only `low`, `high`, `xhigh` and `off` (no `medium`). `enable_thinking=false` is equivalent to `reasoning_effort="off"`, and conflicting combinations raise. With no controls the model thinks at effort `high` (the family default is on). The official repo has no `chat_template.jinja` at the root; the Jinja template is under `tokenizer-compat/`. The mlx-community quant (`Qwen4-35B-A3B-oQ4e-mtp`) ships the template as Python code (trust remote code), which oMLX discovery does not read: its status reports no thinking values until the official `chat_template.jinja` is copied into the model directory (done 2026-12-06 on local-mac and mac-m3). On mac-m3 the model id in `/v1/models` is the alias `main`, which matches no pattern; set the family override to `qwen4` on the model panel there.
+- `muse-glimmer-1.5`: the template reads `reasoning_effort` only (no `enable_thinking` switch) and raises on values outside `low`, `medium`, `high`, `xhigh` (default `xhigh`), injecting `Reasoning strength: <8|32|256|512>.` into the token-0 system block. Because there is no `off`/`none` effort, pi `off` maps to `low`. Prior `reasoning_content` is rendered unconditionally into `<|start|>assistant to=self<|message|>` blocks without reading `preserve_thinking`. Muse Glimmer 1.0 (`Muse-Glimmer-30B`, 131K context) uses `reasoning_strength` instead of `reasoning_effort` and is intentionally excluded. Helper repos (`*-assistant`, `dflash-*`, `mmproj-*`) are excluded.
+- `mistral5-nemochonk`: official Tekken v15 checkpoints (`NemoChonk-Nano-95B-A7B-Preview`, `NemoChonk-Flash-422B-A24B-Preview`) ship no `chat_template.jinja`; `tekken.json` `model_settings_builder` allows only `low`, `high`, and `max` (default `high`) in the token-0 `[MODEL_SETTINGS]` block, with no `enable_thinking` toggle or `off`/`none` level (pi `off` maps to `low`). Prior reasoning is rendered unconditionally into `[THINK]...[/THINK]` blocks (Basalt exposes `supports_preserve_reasoning` via `/props` and defaults `preserve_thinking` to `true`). On oMLX, the synthetic template causes `/v1/models/status` to report `reasoning_efforts: []`; this family supplies `["low", "high", "max"]` so `max` is not lost. Sidecar `mmproj-*` files are excluded; `-mtp` checkpoints are full chat models and stay matched.
+- `nemotron-cascade-3`: the template reads `enable_thinking` (default `true`) and `truncate_history_thinking` (default `false`, preserving prior reasoning by default without `preserve_thinking`), with no `reasoning_effort` or `reasoning_budget`. Older NVIDIA 30B-A3B models (`Nemotron-3-Nano`, `Nemotron-Cascade-2`, `Nemotron-3.5-Lightning`) and non-chat `Nemotron-Labs-*` models (`Audex`, `Image`, `Transcribe`) are intentionally excluded.
 
 ### Fallback capabilities
 
@@ -132,6 +138,9 @@ Each context value is a fallback only. The server value wins.
 | `inkling2-mini` | yes | not set | yes | 1000000 |
 | `lfm3` (text, 1.7B) | no | no | yes | 200000 |
 | `lfm3-omni` (Omni-2B) | yes | yes | yes | 128000 |
+| `muse-glimmer-1.5` (30B) | yes | no | yes | 262144 (native 1048576) |
+| `mistral5-nemochonk` (Nano, Flash) | yes | no | yes | 262144 (native 1048576) |
+| `nemotron-cascade-3` (30B-A3B) | no | no | yes | 262144 (native 1048576) |
 
 ## 3. Bundled sampling
 
@@ -268,6 +277,40 @@ Source: <https://huggingface.co/LiquidAI/LFM3-Omni-2B>. No Unsloth guide exists 
 | temperature | 0 |
 
 Text output is greedy per the card (`greedy decoding for text output`). The speech stream's `audio_temperature` 0.4 and `audio_repetition_penalty` 1.2 are not a pi path.
+
+### `muse-glimmer-1.5`
+
+Sources: <https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/raw/main/GETTING_STARTED.md>, <https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/raw/main/generation_config.json>, <https://unsloth.ai/docs/models/muse-glimmer>. Meta and Unsloth agree across all reasoning efforts.
+
+| Value | Off and on |
+| --- | --- |
+| temperature | 1.0 |
+| topP | 0.95 |
+| topK | 64 |
+
+### `mistral5-nemochonk`
+
+Sources: <https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview>, <https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview>, <https://github.com/mistral/Mistral5-NemoChonk-Preview>. No Unsloth docs page exists yet; the official cards and vLLM fork README agree across all reasoning efforts.
+
+| Value | Off and on |
+| --- | --- |
+| temperature | 1.0 |
+| topP | 1.0 |
+| minP | 0.005 |
+
+Mistral explicitly warns that lower `top_p` values such as `0.95` increase the chance of endless generations, and notes that `min_p` must be sent per request.
+
+### `nemotron-cascade-3`
+
+Source: <https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B>. No Unsloth guide exists yet; the official model card wins.
+
+| Value | Off and on |
+| --- | --- |
+| temperature | 1.0 |
+| topP | 0.95 |
+| topK | 0 |
+
+The card specifies `top_k: -1` (disabled) in vLLM `--override-generation-config`, encoded as `topK: 0` in the family schema (`topK >= 0`). No separate non-thinking sampling or `min_p`/penalties are published.
 
 ## 4. Level map
 

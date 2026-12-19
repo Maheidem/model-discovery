@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.17.1] - 2026-12-18
+
+### Added
+
+- **Three new bundled model families (`families/index.json` revision `3` → `4`, 15 total families):**
+  - **`muse-glimmer-1.5`** (`families/muse-glimmer-1.5.json`): Meta `Muse-Glimmer-1.5-30B` (1M native context / `262144` fallback, vision + tools, `toggle: false`, `efforts: ["low","medium","high","xhigh"]`, `temperature: 1`, `topP: 0.95`, `topK: 64`; intentionally excludes v1.0 `Muse-Glimmer-30B`).
+  - **`mistral5-nemochonk`** (`families/mistral5-nemochonk.json`): Mistral 5 NemoChonk Nano `95B-A7B` & Flash `422B-A24B` (1M native context / `262144` fallback, vision + tools, Tekken v15 `toggle: false`, `efforts: ["low","high","max"]`, `temperature: 1`, `topP: 1`, `minP: 0.005`; matches `nemochonk`/`nanochonk`/`mistral-5` while keeping `-mtp` chat models visible).
+  - **`nemotron-cascade-3`** (`families/nemotron-cascade-3.json`): NVIDIA `Nemotron-Labs-Cascade-3-30B-A3B` (1M native context / `262144` fallback, text-only + tools, `toggle: true`, `efforts: []`, `truncate_history_thinking: false` by default, `temperature: 1`, `topP: 0.95`, `topK: 0`).
+- Added `muse-glimmer-1.5` and `mistral5-nemochonk` to the `/discover doctor` token-0 effort-injection cache note (`extensions/ui-model.ts`).
+- Added `HELPER_MODEL_NAME` rules in `detectModelKind()` (`extensions/families.ts`) to hide prefix `dflash-*`/`mmproj-*` and suffix `*-assistant` helper models by default while keeping `-dflash` and `-mtp` chat models visible.
+
 ## [0.17.0] - 2026-12-18
 
 ### Added

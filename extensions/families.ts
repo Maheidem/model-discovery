@@ -369,6 +369,8 @@ export function familySampling(family: ModelFamily, id: string, name?: string): 
 
 const SPEECH_TO_TEXT_NAME = /(^|[^a-z])(asr|stt)([^a-z]|$)|whisper|aligner/i;
 const TEXT_TO_SPEECH_NAME = /(^|[^a-z])tts([^a-z]|$)/i;
+/** Prefix drafters/projectors (`dflash-*`, `mmproj-*`) and suffix drafters (`*-assistant`); keeps `-dflash` and `-mtp` chat models visible. */
+const HELPER_MODEL_NAME = /(?:^|[/\\])(?:dflash|mmproj)[-_]|[-_]assistant(?![a-z0-9])/i;
 
 /**
  * Find what a model does. The server value (oMLX `model_type` or
@@ -391,6 +393,7 @@ export function detectModelKind(id: string, name?: string, serverModelType?: str
 	if (some(TEXT_TO_SPEECH_NAME)) return "text-to-speech";
 	if (some(/embed/i)) return "embedding";
 	if (some(/rerank/i)) return "reranker";
+	if (some(HELPER_MODEL_NAME)) return "other";
 	return "chat";
 }
 
