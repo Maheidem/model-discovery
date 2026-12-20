@@ -5,6 +5,7 @@ import {
 	analyzeThinkingProfileRoutes,
 	buildLevelParams,
 	buildProfileSamplingParams,
+	buildRecipePreset,
 	describeLocalModelCompat,
 	describeProfileSampling,
 	expandAdaptiveProfileRouters,
@@ -12,6 +13,7 @@ import {
 	extensionThinkingCompat,
 	localModelCompat,
 	migrateLegacyProfileRouting,
+	PRESET_RECIPES,
 	preserveThinkingKeyForServer,
 	profileModelId,
 	filterChatTemplateKwargs,
@@ -29,6 +31,7 @@ import {
 	type ModelProfile,
 	type ModelProfileRouting,
 	type ModelThinkingPlan,
+	type PresetRecipeId,
 	type ThinkingControls,
 } from "../extensions/profiles.ts";
 
@@ -936,5 +939,104 @@ test("Splash wire contract: repetition_penalty, chat_template_kwargs.preserve_th
 	assert.equal(
 		describeLocalModelCompat("Splash", undefined, { laterSystem: true }),
 		"mid-convo system preserved · cloud cache keys off",
+	);
+});
+
+test("vLLM and SGLang use repetition_penalty and cloud-leak-free localModelCompat defaults", () => {
+	for (const engine of ["vLLM", "SGLang"] as const) {
+		assert.equal(repetitionPenaltyKeyForServer(engine), "repetition_penalty");
+		assert.equal(preserveThinkingKeyForServer(engine), "preserve_thinking");
+		assert.deepEqual(localModelCompat(engine), {
+			supportsStore: false,
+			supportsLongCacheRetention: false,
+			promptCacheKeyMode: "disabled",
+			sendSessionAffinityHeaders: false,
+			supportsMidConvoSystemMessages: false,
+			supportsMidConvoToolAdditions: false,
+		});
+		assert.equal(localModelCompat(engine, { supportsMidConvoSystemMessages: true }).supportsMidConvoSystemMessages, true);
+		assert.equal(describeLocalModelCompat(engine), "cloud cache keys off");
+	}
+});
+
+test("1-click Preset Recipes generate valid profiles across toggle, effort, Gemma 4, no-thinking, and undefined controls", () => {
+	assert.deepEqual(
+		PRESET_RECIPES.map((r) => r.id),
+		["strict-json", "fast-subagent", "deep-architect"],
+	);
+	for (const recipe of PRESET_RECIPES) {
+		assert.ok(recipe.label.length > 0);
+		assert.ok(recipe.description.length > 0);
+	}
+
+	const gemma4Controls: ThinkingControls = { toggle: true, efforts: [], preserveThinking: false };
+	const noThinkingControls: ThinkingControls = { toggle: false, efforts: [], preserveThinking: false };
+	const mistral5Controls: ThinkingControls = { toggle: false, efforts: ["low", "high", "max"], preserveThinking: false };
+
+	const controlSets: Array<{ label: string; controls: ThinkingControls | undefined }> = [
+		{ label: "qwen3.8", controls: qwen38Controls },
+		{ label: "toggle-only", controls: toggleOnlyControls },
+		{ label: "effort-only-with-none", controls: effortOnlyControls },
+		{ label: "effort-only-without-none", controls: mistral5Controls },
+		{ label: "gemma4", controls: gemma4Controls },
+		{ label: "no-thinking", controls: noThinkingControls },
+		{ label: "undefined", controls: undefined },
+	];
+
+	const recipeIds: PresetRecipeId[] = ["strict-json", "fast-subagent", "deep-architect"];
+
+	// Every recipe on every control shape must pass validateModelProfile strictly and exposeAsModel: true
+	for (const { label, controls } of controlSets) {
+		for (const recipeId of recipeIds) {
+			const profile = buildRecipePreset(recipeId, controls, []);
+			assert.equal(validateModelProfile(profile, controls), null, `${label}/${recipeId} must validate`);
+			assert.equal(profile.slug, recipeId);
+			assert.equal(profile.exposeAsModel, true);
+		}
+	}
+
+	// Qwen 3.8 (toggle + efforts + preserveThinking: true)
+	const qwenStrict = buildRecipePreset("strict-json", qwen38Controls, []);
+	assert.deepEqual(qwenStrict.sampling, { temperature: 0.2, topP: 0.9 });
+	assert.deepEqual(qwenStrict.chatTemplateKwargs, { enable_thinking: false });
+
+	const qwenFast = buildRecipePreset("fast-subagent", qwen38Controls, [], { temperature: 0.7, topP: 0.8, topK: 20 });
+	assert.deepEqual(qwenFast.sampling, { temperature: 0.7, topP: 0.8, topK: 20 });
+	assert.deepEqual(qwenFast.chatTemplateKwargs, { enable_thinking: false });
+
+	const qwenDeep = buildRecipePreset("deep-architect", qwen38Controls, []);
+	assert.deepEqual(qwenDeep.sampling, { temperature: 1.0, topP: 0.95 });
+	assert.deepEqual(qwenDeep.chatTemplateKwargs, {
+		enable_thinking: true,
+		reasoning_effort: "xhigh",
+		preserve_thinking: true,
+	});
+
+	// Gemma 4 (toggle: true, efforts: [], preserveThinking: false -> NEVER sets preserve_thinking or reasoning_effort)
+	const gemmaDeep = buildRecipePreset("deep-architect", gemma4Controls, []);
+	assert.equal(gemmaDeep.chatTemplateKwargs?.preserve_thinking, undefined);
+	assert.equal(gemmaDeep.chatTemplateKwargs?.reasoning_effort, undefined);
+	assert.deepEqual(gemmaDeep.chatTemplateKwargs, { enable_thinking: true });
+
+	// Effort-only with "none" (Inkling 2 Mini)
+	assert.deepEqual(buildRecipePreset("strict-json", effortOnlyControls, []).chatTemplateKwargs, { reasoning_effort: "none" });
+	assert.deepEqual(buildRecipePreset("fast-subagent", effortOnlyControls, []).chatTemplateKwargs, { reasoning_effort: "none" });
+	assert.deepEqual(buildRecipePreset("deep-architect", effortOnlyControls, []).chatTemplateKwargs, { reasoning_effort: "max" });
+
+	// Effort-only without "none" (Mistral 5 NemoChonk -> lowest is "low", highest is "max")
+	assert.deepEqual(buildRecipePreset("strict-json", mistral5Controls, []).chatTemplateKwargs, { reasoning_effort: "low" });
+	assert.deepEqual(buildRecipePreset("fast-subagent", mistral5Controls, []).chatTemplateKwargs, { reasoning_effort: "low" });
+	assert.deepEqual(buildRecipePreset("deep-architect", mistral5Controls, []).chatTemplateKwargs, { reasoning_effort: "max" });
+
+	// No-thinking model omits chatTemplateKwargs completely and keeps valid sampling
+	const plainFast = buildRecipePreset("fast-subagent", noThinkingControls, []);
+	assert.equal(plainFast.chatTemplateKwargs, undefined);
+	assert.deepEqual(plainFast.sampling, { temperature: 0.6, topP: 0.85 });
+
+	// Unique slug allocation when base slug is already taken
+	assert.equal(buildRecipePreset("strict-json", qwen38Controls, ["strict-json"]).slug, "strict-json-2");
+	assert.equal(
+		buildRecipePreset("strict-json", qwen38Controls, ["strict-json", "strict-json-2"]).slug,
+		"strict-json-3",
 	);
 });

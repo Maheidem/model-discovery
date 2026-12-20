@@ -1,0 +1,44 @@
+{
+  "id": "deepseek-r1",
+  "label": "DeepSeek R1",
+  "sources": [
+    "https://huggingface.co/deepseek-ai/DeepSeek-R1",
+    "https://huggingface.co/deepseek-ai/DeepSeek-R1-0528",
+    "https://huggingface.co/deepseek-ai/DeepSeek-R1-0528/raw/main/generation_config.json",
+    "https://unsloth.ai/docs/models/tutorials/deepseek-r1-0528-how-to-run-locally.md"
+  ],
+  "match": [
+    "deepseek[-_ ]?r1(?!\\d)"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 163840
+  },
+  "variants": [
+    {
+      "match": [
+        "distill|qwen|llama"
+      ],
+      "capabilities": {
+        "contextWindow": 131072
+      }
+    }
+  ],
+  "sampling": {
+    "off": {
+      "temperature": 0.6,
+      "topP": 0.95
+    },
+    "on": {
+      "temperature": 0.6,
+      "topP": 0.95
+    }
+  },
+  "notes": {
+    "thinking": "Always-thinking reasoning model with no enable_thinking switch or reasoning_effort control in official tokenizer_config.json.",
+    "ordering": "Place before qwen3 in families/index.json so DeepSeek-R1-0528-Qwen3-8B matches deepseek-r1 rather than qwen3.",
+    "sampling": "Official generation_config.json, model cards, and Unsloth guide agree: temperature=0.6, top_p=0.95."
+  }
+}

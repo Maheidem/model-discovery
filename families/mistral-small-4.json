@@ -1,0 +1,41 @@
+{
+  "id": "mistral-small-4",
+  "label": "Mistral Small 4",
+  "sources": [
+    "https://huggingface.co/mistralai/Mistral-Small-4-119B-2603",
+    "https://huggingface.co/mistralai/Mistral-Small-4-119B-2603/raw/main/chat_template.jinja",
+    "https://huggingface.co/mistralai/Mistral-Small-4-119B-2603/raw/main/config.json"
+  ],
+  "match": [
+    "^(?!.*(?:(?:^|[/\\\\])mmproj[-_]|[-_]eagle(?![a-z0-9]))).*mistral[-_ ]?small[-_ ]?4(?![._]?\\d)"
+  ],
+  "capabilities": {
+    "image": true,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 262144
+  },
+  "thinking": {
+    "toggle": false,
+    "efforts": [
+      "none",
+      "high"
+    ],
+    "readsPreserve": false,
+    "sendPreserve": false,
+    "defaultOn": false
+  },
+  "sampling": {
+    "off": {
+      "temperature": 0.1
+    },
+    "on": {
+      "temperature": 0.7
+    }
+  },
+  "notes": {
+    "thinking": "Official chat_template.jinja accepts only reasoning_effort in none or high (default none) and raises on any other value; no enable_thinking toggle. Note: buildFamilyPresets uses sampling.on for effort-only profiles, so thinking-none receives temperature=0.7 (within Mistral official 0.0-0.7 range for none).",
+    "context": "Official card specifies 256k context (262144); params.json max_position_embeddings is 1048576.",
+    "sampling": "Official card specifies temperature=0.7 for reasoning_effort=high and 0.0-0.7 (0.1 in card examples) for reasoning_effort=none."
+  }
+}

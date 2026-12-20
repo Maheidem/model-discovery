@@ -20,6 +20,7 @@ import {
 	fetchModels,
 	fetchRunningMembers,
 	normalizeEndpointUrl,
+	parsePrometheusMetric,
 	restoreEnrichment,
 	upstreamMember,
 	type ModelEnrichment,
@@ -2322,4 +2323,160 @@ test("fetchDoctorCacheTelemetry: Splash direct probes GET /status with Bearer au
 			assert.deepEqual(srv.requests, ["GET /running", "GET /upstream/splash-qwen4/status"]);
 		},
 	);
+});
+
+// ---------------------------------------------------------------------------
+// Prometheus /metrics parser and vLLM / SGLang doctor telemetry
+// ---------------------------------------------------------------------------
+
+test("parsePrometheusMetric reads exact metric names, handles labels/timestamps, ignores comments/NaN, and sums or averages", () => {
+	const sample = [
+		"# HELP vllm:prefix_cache_hits_total Prefix cache hits",
+		"# TYPE vllm:prefix_cache_hits_total counter",
+		'vllm:prefix_cache_hits_total{engine="0",model_name="a}b"} 1200.5 1734614400000',
+		'vllm:prefix_cache_hits_total{engine="1",model_name="Qwen/Qwen3"} 799.5',
+		'vllm:prefix_cache_hits_total_created{engine="0"} 1734600000',
+		"vllm:kv_cache_usage_perc{engine=\"0\"} 0.40",
+		"vllm:kv_cache_usage_perc{engine=\"1\"} 0.60",
+		"vllm:num_requests_running 3",
+		"vllm:broken_gauge NaN",
+		"vllm:inf_gauge +Inf",
+	].join("\n");
+
+	assert.equal(parsePrometheusMetric(sample, "vllm:prefix_cache_hits_total"), 2000);
+	assert.equal(parsePrometheusMetric(sample, "vllm:kv_cache_usage_perc", "avg"), 0.5);
+	assert.equal(parsePrometheusMetric(sample, "vllm:kv_cache_usage_perc", "sum"), 1.0);
+	assert.equal(parsePrometheusMetric(sample, "vllm:num_requests_running"), 3);
+	assert.equal(parsePrometheusMetric(sample, "vllm:broken_gauge"), undefined);
+	assert.equal(parsePrometheusMetric(sample, "vllm:inf_gauge"), undefined);
+	assert.equal(parsePrometheusMetric(sample, "vllm:nonexistent"), undefined);
+});
+
+test("fetchDoctorCacheTelemetry parses vLLM and SGLang Prometheus /metrics with Bearer auth and L019 fail-closed", async () => {
+	const vllmV1Metrics = [
+		"# TYPE vllm:prefix_cache_hits_total counter",
+		'vllm:prefix_cache_hits_total{engine="0"} 8250',
+		'vllm:prefix_cache_queries_total{engine="0"} 10000',
+		'vllm:kv_cache_usage_perc{engine="0"} 0.412',
+		'vllm:num_requests_running{engine="0"} 2',
+	].join("\n");
+	const vllmV0Metrics = [
+		'vllm:gpu_prefix_cache_hit_rate{model_name="m"} 0.75',
+		'vllm:gpu_cache_usage_perc{model_name="m"} 0.55',
+		'vllm:num_requests_running{model_name="m"} 1',
+	].join("\n");
+	const sglangMetrics = [
+		'sglang:cache_hit_rate{tp_rank="0"} 0.90',
+		'sglang:cache_hit_rate{tp_rank="1"} 0.80',
+		'sglang:token_usage{tp_rank="0"} 0.35',
+		'sglang:num_running_reqs{tp_rank="0"} 4',
+	].join("\n");
+
+	const seen: Array<{ path: string; auth?: string }> = [];
+	const srv: Server = createServer((req, res) => {
+		seen.push({ path: req.url ?? "", auth: req.headers.authorization });
+		if (req.url === "/vllm-v1/metrics") {
+			res.writeHead(200, { "content-type": "text/plain; version=0.0.4" });
+			res.end(vllmV1Metrics);
+			return;
+		}
+		if (req.url === "/vllm-v0/metrics") {
+			res.writeHead(200, { "content-type": "text/plain" });
+			res.end(vllmV0Metrics);
+			return;
+		}
+		if (req.url === "/sglang/metrics") {
+			res.writeHead(200, { "content-type": "text/plain" });
+			res.end(sglangMetrics);
+			return;
+		}
+		if (req.url === "/running") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ running: [{ model: "sglang-main", state: "ready" }] }));
+			return;
+		}
+		if (req.url === "/upstream/sglang-main/metrics") {
+			res.writeHead(200, { "content-type": "text/plain" });
+			res.end(sglangMetrics);
+			return;
+		}
+		res.writeHead(404);
+		res.end("not found");
+	});
+	await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+	const { port } = srv.address() as AddressInfo;
+	const base = `http://127.0.0.1:${port}`;
+	try {
+		// Direct vLLM V1 with Bearer auth
+		const v1 = await fetchDoctorCacheTelemetry({
+			name: "vllm-v1",
+			baseUrl: `${base}/vllm-v1`,
+			apiKey: "vllm-secret",
+			serverType: "vLLM",
+		});
+		assert.deepEqual(v1, {
+			engine: "vLLM",
+			cacheHitPct: 82.5,
+			kvUsagePct: 41.2,
+			runningRequests: 2,
+		});
+		assert.deepEqual(seen[0], { path: "/vllm-v1/metrics", auth: "Bearer vllm-secret" });
+
+		// Direct vLLM V0 fallback metrics
+		const v0 = await fetchDoctorCacheTelemetry({
+			name: "vllm-v0",
+			baseUrl: `${base}/vllm-v0`,
+			serverType: "vLLM",
+		});
+		assert.deepEqual(v0, {
+			engine: "vLLM",
+			cacheHitPct: 75,
+			kvUsagePct: 55,
+			runningRequests: 1,
+		});
+
+		// Direct SGLang
+		const sg = await fetchDoctorCacheTelemetry({
+			name: "sglang",
+			baseUrl: `${base}/sglang`,
+			apiKey: "sglang-secret",
+			serverType: "SGLang",
+		});
+		assert.equal(sg?.engine, "SGLang");
+		assert.ok(Math.abs((sg?.cacheHitPct ?? 0) - 85) < 1e-6);
+		assert.equal(sg?.kvUsagePct, 35);
+		assert.equal(sg?.runningRequests, 4);
+
+		// Strict L019 fail-closed: unloaded vLLM member behind /upstream/vllm-idle gets ZERO /metrics request
+		const beforeCount = seen.length;
+		const blocked = await fetchDoctorCacheTelemetry({
+			name: "swap-vllm",
+			baseUrl: `${base}/upstream/vllm-idle`,
+			serverType: "vLLM",
+		});
+		assert.equal(blocked, undefined);
+		assert.deepEqual(seen.slice(beforeCount).map((r) => r.path), ["/running"]);
+
+		// Mixed llama-swap with ready SGLang member probes /upstream/sglang-main/metrics
+		const swapBefore = seen.length;
+		const swapLive = await fetchDoctorCacheTelemetry({
+			name: "swap-root",
+			baseUrl: base,
+			serverType: "llama-swap",
+			cachedModels: [
+				{
+					id: "qwen3-sglang",
+					owned_by: "llama-swap",
+					meta: { llamaswap: { modelID: "sglang-main", type: "alias" } },
+					[ENRICH_KEY]: { serverType: "SGLang" },
+				},
+			],
+		});
+		assert.equal(swapLive?.engine, "SGLang");
+		assert.equal(swapLive?.member, "sglang-main");
+		assert.equal(swapLive?.runningRequests, 4);
+		assert.deepEqual(seen.slice(swapBefore).map((r) => r.path), ["/running", "/upstream/sglang-main/metrics"]);
+	} finally {
+		await new Promise<void>((resolve) => srv.close(() => resolve()));
+	}
 });

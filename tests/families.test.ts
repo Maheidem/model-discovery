@@ -138,11 +138,81 @@ const MODELS: [string, ModelKind, string | undefined][] = [
 	["mmproj-NemoChonk-Nano-95B-A7B-BF16", "other", undefined],
 	["unsloth/mmproj-NemoChonk-Nano", "other", undefined],
 	["Mistral-Nemo-Instruct-2407", "chat", undefined],
-	["Mistral-Small-4", "chat", undefined],
+	["Mistral-Small-4", "chat", "mistral-small-4"],
 	["Mistral-Large-3", "chat", undefined],
 	["Ministral-3", "chat", undefined],
 	["Mistral-Multimodal-Embed-1B", "embedding", undefined],
 	["Mistral-50B", "chat", undefined],
+	// DeepSeek: V4.1, V4, V3.2, V3.1, R1 (R1 precedes qwen3 so R1-Qwen3 distill matches deepseek-r1; base & helpers excluded)
+	["deepseek-ai/DeepSeek-V4.1-Flash-1214", "chat", "deepseek-v4.1"],
+	["DeepSeek-V4.1-Flash-UD-Q4_K_XL", "chat", "deepseek-v4.1"],
+	["unsloth/dflash-DeepSeek-V4.1-Flash", "other", undefined],
+	["DeepSeek-V4.1-Base", "chat", undefined],
+	["deepseek-ai/DeepSeek-V4-Flash-0731", "chat", "deepseek-v4"],
+	["DeepSeek-V4-Pro", "chat", "deepseek-v4"],
+	["DeepSeek-V4-Vision", "chat", "deepseek-v4"],
+	["unsloth/mmproj-DeepSeek-V4", "other", undefined],
+	["DeepSeek-V4-Base", "chat", undefined],
+	["deepseek-ai/DeepSeek-V3.2", "chat", "deepseek-v3.2"],
+	["DeepSeek-V3.2-Speciale", "chat", "deepseek-v3.2"],
+	["DeepSeek-V3.2-Base", "chat", undefined],
+	["deepseek-ai/DeepSeek-V3.1-Terminus", "chat", "deepseek-v3.1"],
+	["DeepSeek-V3.1-Base", "chat", undefined],
+	["deepseek-ai/DeepSeek-R1-0528", "chat", "deepseek-r1"],
+	["deepseek-ai/DeepSeek-R1-0528-Qwen3-8B", "chat", "deepseek-r1"],
+	["DeepSeek-R1-Distill-Llama-70B", "chat", "deepseek-r1"],
+	["DeepSeek-V3-0324", "chat", undefined],
+	["DeepSeek-V2.5", "chat", undefined],
+	// GLM: 5.3, 5.2, 5/5.1, 4.7, 4.6 (GLM-4.5 omitted; mmproj excluded)
+	["zai-org/GLM-5.3", "chat", "glm-5.3"],
+	["zai-org/GLM-5.3-Flash", "chat", "glm-5.3"],
+	["mmproj-GLM-5.3-Flash-BF16", "other", undefined],
+	["zai-org/GLM-5.2", "chat", "glm-5.2"],
+	["zai-org/GLM-5", "chat", "glm-5"],
+	["zai-org/GLM-5.1", "chat", "glm-5"],
+	["zai-org/GLM-4.7", "chat", "glm-4.7"],
+	["zai-org/GLM-4.7-Flash", "chat", "glm-4.7"],
+	["zai-org/GLM-4.6", "chat", "glm-4.6"],
+	["zai-org/GLM-4.6V-Flash", "chat", "glm-4.6"],
+	["zai-org/GLM-4.5", "chat", undefined],
+	["zai-org/GLM-4.5-Air", "chat", undefined],
+	// GPT-OSS
+	["openai/gpt-oss-120b", "chat", "gpt-oss"],
+	["openai/gpt-oss-20b", "chat", "gpt-oss"],
+	["gpt-oss:20b", "chat", "gpt-oss"],
+	["gpt-oss", "chat", "gpt-oss"],
+	["gpt-ossify", "chat", undefined],
+	// MiniMax: M3.1, M3, M2..M2.7
+	["MiniMaxAI/MiniMax-M3.1-Flash", "chat", "minimax-m3.1"],
+	["mmproj-MiniMax-M3.1-Flash", "other", undefined],
+	["MiniMaxAI/MiniMax-M3", "chat", "minimax-m3"],
+	["MiniMaxAI/MiniMax-M2", "chat", "minimax-m2"],
+	["MiniMaxAI/MiniMax-M2.5", "chat", "minimax-m2"],
+	["MiniMaxAI/MiniMax-M2.7", "chat", "minimax-m2"],
+	["MiniMax-Text-01", "chat", undefined],
+	// K2 Horizon (IFM) + Kimi (Moonshot AI)
+	["IFM/K2-Horizon-32B", "chat", "k2-horizon"],
+	["IFM/K2-Horizon-MoVA-36B-A4B", "chat", "k2-horizon"],
+	["moonshotai/Kimi-K3", "chat", "kimi-k3"],
+	["moonshotai/Kimi-K3.1-Pro", "chat", "kimi-k3"],
+	["mmproj-Kimi-K3-BF16", "other", undefined],
+	["moonshotai/Kimi-K2.7-Code", "chat", "kimi-k2.7-code"],
+	["moonshotai/Kimi-K2.6", "chat", "kimi-k2.6"],
+	["moonshotai/Kimi-K2.5", "chat", "kimi-k2.5"],
+	["moonshotai/Kimi-K2-Thinking", "chat", "kimi-k2-thinking"],
+	["moonshotai/Kimi-K2-Instruct", "chat", "kimi-k2"],
+	["moonshotai/Kimi-K2-Instruct-0905", "chat", "kimi-k2"],
+	["moonshotai/Kimi-K2-Base", "chat", undefined],
+	["Kimi-VL-A3B-Instruct", "chat", undefined],
+	// Mistral Small 4 & Devstral
+	["mistralai/Mistral-Small-4-119B-2603", "chat", "mistral-small-4"],
+	["mmproj-Mistral-Small-4-119B", "other", undefined],
+	["Mistral-Small-4-119B-eagle", "chat", undefined],
+	["Mistral-Small-3.2-24B-Instruct-2506", "chat", undefined],
+	["mistralai/Devstral-Small-2-24B-Instruct-2512", "chat", "devstral"],
+	["mistralai/Devstral-2-123B-Instruct-2512", "chat", "devstral"],
+	["mistralai/Devstral-Small-2507", "chat", "devstral"],
+	["mmproj-Devstral-Small-2-24B", "other", undefined],
 	// Nemotron-Labs Cascade 3: exact Cascade 3 match; older Nemotron 30B-A3B and specialized Nemotron-Labs excluded
 	["nvidia/Nemotron-Labs-Cascade-3-30B-A3B", "chat", "nemotron-cascade-3"],
 	["Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M", "chat", "nemotron-cascade-3"],
@@ -981,4 +1051,242 @@ test("nemotron-cascade-3: mapLevels, buildFamilyPresets, and buildLevelParams ac
 		buildLevelParams(bySlug.thinking, thinking, { serverType: "LM Studio", thinkingTransport: "top-level" }),
 		{ temperature: 1, top_p: 0.95, top_k: 0, reasoning_effort: "medium" },
 	);
+});
+
+test("DeepSeek families: variants, mapLevels, presets, and vLLM/SGLang transport", () => {
+	// V4.1: toggle + low/high/max, image=true, conservative 262144 fallback
+	const v41 = family("deepseek-v4.1");
+	const t41 = resolveThinkingProfile(undefined, v41);
+	assert.ok(t41);
+	assert.deepEqual(effortOf(mapLevels(t41)), {
+		off: "off",
+		minimal: "low",
+		low: "low",
+		medium: "high",
+		high: "high",
+		xhigh: "max",
+		max: "max",
+	});
+	const p41 = buildFamilyPresets(v41, t41, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+	assert.deepEqual(
+		p41.presets.map((p) => p.slug),
+		["instruct", "thinking-low", "thinking-high", "thinking-max"],
+	);
+	for (const serverType of ["vLLM", "SGLang", "oMLX"]) {
+		assert.deepEqual(
+			buildLevelParams(p41.presets[3], t41, { serverType, thinkingTransport: "chat-template" }),
+			{
+				temperature: 1,
+				top_p: 1,
+				top_k: 0,
+				min_p: 0,
+				chat_template_kwargs: { enable_thinking: true, reasoning_effort: "max" },
+			},
+			`${serverType} deepseek-v4.1 max`,
+		);
+	}
+	// V4: vision variant + thinking-agentic extra preset
+	const v4 = family("deepseek-v4");
+	assert.equal(familyCapabilities(v4, "DeepSeek-V4-Flash-0731").image, false);
+	assert.equal(familyCapabilities(v4, "DeepSeek-V4-Vision").image, true);
+	const t4 = resolveThinkingProfile(undefined, v4);
+	assert.ok(t4);
+	assert.deepEqual(
+		buildFamilyPresets(v4, t4, "DeepSeek-V4-Flash-0731").presets.map((p) => p.slug),
+		["instruct", "thinking-low", "thinking-high", "thinking-max", "thinking-agentic"],
+	);
+	// V3.2: Speciale disables tools; defaultOn=false
+	const v32 = family("deepseek-v3.2");
+	assert.equal(familyCapabilities(v32, "DeepSeek-V3.2").tools, true);
+	assert.equal(familyCapabilities(v32, "DeepSeek-V3.2-Speciale").tools, false);
+	assert.equal(v32.thinking?.defaultOn, false);
+	// R1: always-thinking (no thinking control) and 131072 context on distill/qwen/llama variants
+	const r1 = family("deepseek-r1");
+	assert.equal(r1.thinking, undefined);
+	assert.equal(familyCapabilities(r1, "DeepSeek-R1-0528").contextWindow, 163840);
+	assert.equal(familyCapabilities(r1, "DeepSeek-R1-0528-Qwen3-8B").contextWindow, 131072);
+	assert.equal(familyCapabilities(r1, "DeepSeek-R1-Distill-Llama-70B").contextWindow, 131072);
+});
+
+test("GLM families: variants, clear_thinking (no sendPreserve), efforts, and extra presets", () => {
+	// GLM 5.3: no toggle, low/high/max (off -> low), Flash has vision, agentic extra preset
+	const g53 = family("glm-5.3");
+	assert.equal(familyCapabilities(g53, "zai-org/GLM-5.3").image, false);
+	assert.equal(familyCapabilities(g53, "zai-org/GLM-5.3-Flash").image, true);
+	const t53 = resolveThinkingProfile(undefined, g53);
+	assert.ok(t53);
+	assert.equal(t53.preserveThinking, false);
+	assert.deepEqual(effortOf(mapLevels(t53)), {
+		off: "low",
+		minimal: "low",
+		low: "low",
+		medium: "high",
+		high: "high",
+		xhigh: "max",
+		max: "max",
+	});
+	assert.deepEqual(
+		buildFamilyPresets(g53, t53, "GLM-5.3").presets.map((p) => p.slug),
+		["thinking-low", "thinking-high", "thinking-max", "thinking-agentic"],
+	);
+	// GLM 5.2: toggle + high/max
+	const g52 = family("glm-5.2");
+	const t52 = resolveThinkingProfile(undefined, g52);
+	assert.ok(t52);
+	assert.deepEqual(
+		buildFamilyPresets(g52, t52, "GLM-5.2").presets.map((p) => p.slug),
+		["instruct", "thinking-high", "thinking-max", "thinking-agentic"],
+	);
+	// GLM 5 & 4.7: toggle only + thinking-coding extra preset with repetitionPenalty=1
+	for (const id of ["glm-5", "glm-4.7"]) {
+		const fam = family(id);
+		const t = resolveThinkingProfile(undefined, fam);
+		assert.ok(t);
+		const { presets } = buildFamilyPresets(fam, t, id);
+		assert.deepEqual(
+			presets.map((p) => p.slug),
+			["instruct", "thinking", "thinking-coding"],
+		);
+		assert.equal(presets[2].sampling?.temperature, 0.7);
+		assert.equal(presets[2].sampling?.repetitionPenalty, 1);
+	}
+	// GLM 4.6: 4.6V variant changes image, contextWindow, and sampling
+	const g46 = family("glm-4.6");
+	assert.equal(familyCapabilities(g46, "GLM-4.6").image, false);
+	assert.equal(familyCapabilities(g46, "GLM-4.6").contextWindow, 202752);
+	assert.equal(familyCapabilities(g46, "GLM-4.6V-Flash").image, true);
+	assert.equal(familyCapabilities(g46, "GLM-4.6V-Flash").contextWindow, 131072);
+	assert.deepEqual(familySampling(g46, "GLM-4.6V").on, {
+		temperature: 0.8,
+		topP: 0.6,
+		topK: 2,
+		repetitionPenalty: 1.1,
+	});
+});
+
+test("GPT-OSS and MiniMax families: efforts, variants, and presets", () => {
+	// GPT-OSS: no toggle, low/medium/high (off -> low)
+	const oss = family("gpt-oss");
+	const tOss = resolveThinkingProfile(undefined, oss);
+	assert.ok(tOss);
+	assert.deepEqual(effortOf(mapLevels(tOss)), {
+		off: "low",
+		minimal: "low",
+		low: "low",
+		medium: "medium",
+		high: "high",
+		xhigh: "high",
+		max: "high",
+	});
+	assert.deepEqual(
+		buildFamilyPresets(oss, tOss, "openai/gpt-oss-120b").presets.map((p) => p.slug),
+		["thinking-low", "thinking-medium", "thinking-high"],
+	);
+	// MiniMax M3.1: no toggle, low..max (5 efforts, off -> low)
+	const m31 = family("minimax-m3.1");
+	const t31 = resolveThinkingProfile(undefined, m31);
+	assert.ok(t31);
+	assert.deepEqual(
+		buildFamilyPresets(m31, t31, "MiniMax-M3.1-Flash").presets.map((p) => p.slug),
+		["thinking-low", "thinking-medium", "thinking-high", "thinking-xhigh", "thinking-max"],
+	);
+	// MiniMax M3: toggle only, topK=40
+	const m3 = family("minimax-m3");
+	const t3 = resolveThinkingProfile(undefined, m3);
+	assert.ok(t3);
+	assert.deepEqual(
+		buildFamilyPresets(m3, t3, "MiniMax-M3").presets.map((p) => p.slug),
+		["instruct", "thinking"],
+	);
+	// MiniMax M2: always-thinking (no control), M2.7 context 204800
+	const m2 = family("minimax-m2");
+	assert.equal(m2.thinking, undefined);
+	assert.equal(familyCapabilities(m2, "MiniMax-M2.5").contextWindow, 196608);
+	assert.equal(familyCapabilities(m2, "MiniMax-M2.7").contextWindow, 204800);
+});
+
+test("K2 Horizon (IFM) and Kimi families: thinking controls, preserve_thinking, and variants", () => {
+	// K2 Horizon: no toggle, low/medium/high
+	const kh = family("k2-horizon");
+	const tKh = resolveThinkingProfile(undefined, kh);
+	assert.ok(tKh);
+	assert.deepEqual(
+		buildFamilyPresets(kh, tKh, "IFM/K2-Horizon-32B").presets.map((p) => p.slug),
+		["thinking-low", "thinking-medium", "thinking-high"],
+	);
+	// Kimi K3: no toggle, low/high/max + thinking-agentic
+	const k3 = family("kimi-k3");
+	const tK3 = resolveThinkingProfile(undefined, k3);
+	assert.ok(tK3);
+	assert.deepEqual(
+		buildFamilyPresets(k3, tK3, "moonshotai/Kimi-K3.1-Pro").presets.map((p) => p.slug),
+		["thinking-low", "thinking-high", "thinking-max", "thinking-agentic"],
+	);
+	// Kimi K2.6: reads & sends preserve_thinking, off T=0.6 vs on T=1
+	const k26 = family("kimi-k2.6");
+	const tK26 = resolveThinkingProfile(undefined, k26);
+	assert.ok(tK26);
+	assert.equal(tK26.preserveThinking, true);
+	const p26 = buildFamilyPresets(k26, tK26, "moonshotai/Kimi-K2.6");
+	assert.deepEqual(p26.presets[0].chatTemplateKwargs, { enable_thinking: false, preserve_thinking: true });
+	assert.equal(p26.presets[0].sampling?.temperature, 0.6);
+	assert.equal(p26.presets[1].sampling?.temperature, 1);
+	// Kimi K2.5: toggle only, no preserve_thinking, minP=0.01
+	const k25 = family("kimi-k2.5");
+	assert.equal(resolveThinkingProfile(undefined, k25)?.preserveThinking, false);
+	assert.equal(k25.sampling.on?.minP, 0.01);
+	// Kimi K2.7 Code, K2 Thinking, K2 Instruct: no thinking control; K2-0905 bumps context to 262144
+	assert.equal(family("kimi-k2.7-code").thinking, undefined);
+	assert.equal(family("kimi-k2-thinking").thinking, undefined);
+	const k2 = family("kimi-k2");
+	assert.equal(k2.thinking, undefined);
+	assert.equal(familyCapabilities(k2, "Kimi-K2-Instruct").contextWindow, 131072);
+	assert.equal(familyCapabilities(k2, "Kimi-K2-Instruct-0905").contextWindow, 262144);
+});
+
+test("Mistral Small 4 and Devstral families: none/high efforts and vision/context variants", () => {
+	// Mistral Small 4: no toggle, efforts=["none", "high"], defaultOn=false
+	const ms4 = family("mistral-small-4");
+	const tMs4 = resolveThinkingProfile(undefined, ms4);
+	assert.ok(tMs4);
+	assert.equal(tMs4.defaultOn, false);
+	const map = mapLevels(tMs4);
+	// On scale none(0)..high(4), low(2) ties between none and high -> tie goes to higher effort ("high").
+	assert.deepEqual(effortOf(map), {
+		off: "none",
+		minimal: "none",
+		low: "high",
+		medium: "high",
+		high: "high",
+		xhigh: "high",
+		max: "high",
+	});
+	const { presets } = buildFamilyPresets(ms4, tMs4, "Mistral-Small-4-119B-2603");
+	assert.deepEqual(
+		presets.map((p) => p.slug),
+		["thinking-none", "thinking-high"],
+	);
+	assert.deepEqual(presets[0].chatTemplateKwargs, { reasoning_effort: "none" });
+	assert.deepEqual(presets[1].chatTemplateKwargs, { reasoning_effort: "high" });
+	// Devstral: non-reasoning, Small-2-24B-2512 has vision + 262144, Devstral-2-123B-2512 is text-only + 262144, Small-2507 is text-only + 131072
+	const dev = family("devstral");
+	assert.equal(dev.thinking, undefined);
+	assert.deepEqual(familyCapabilities(dev, "Devstral-Small-2-24B-Instruct-2512"), {
+		image: true,
+		audio: false,
+		tools: true,
+		contextWindow: 262144,
+	});
+	assert.deepEqual(familyCapabilities(dev, "Devstral-2-123B-Instruct-2512"), {
+		image: false,
+		audio: false,
+		tools: true,
+		contextWindow: 262144,
+	});
+	assert.deepEqual(familyCapabilities(dev, "Devstral-Small-2507"), {
+		image: false,
+		audio: false,
+		tools: true,
+		contextWindow: 131072,
+	});
 });

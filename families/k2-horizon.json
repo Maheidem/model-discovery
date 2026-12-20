@@ -1,0 +1,46 @@
+{
+  "id": "k2-horizon",
+  "label": "K2 Horizon (IFM)",
+  "sources": [
+    "https://huggingface.co/IFM/K2-Horizon-32B",
+    "https://huggingface.co/IFM/K2-Horizon-32B/raw/main/chat_template.jinja",
+    "https://huggingface.co/IFM/K2-Horizon-32B/raw/main/generation_config.json",
+    "https://raw.githubusercontent.com/ggml-org/llama.cpp/master/models/templates/IFM-K2-Horizon.jinja"
+  ],
+  "match": [
+    "k2[-_ ]?horizon"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 262144
+  },
+  "thinking": {
+    "toggle": false,
+    "efforts": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "readsPreserve": false,
+    "sendPreserve": false,
+    "defaultOn": true
+  },
+  "sampling": {
+    "off": {
+      "temperature": 1,
+      "topP": 0.95
+    },
+    "on": {
+      "temperature": 1,
+      "topP": 0.95
+    }
+  },
+  "notes": {
+    "vendor": "Published by IFM (not Moonshot AI). Distinct from Moonshot Kimi K2.",
+    "context": "Native max_position_embeddings is 524288. Fallback stays conservative at 262144.",
+    "thinking": "Always-thinking model: official chat_template.jinja and oMLX reject enable_thinking=false and allow only reasoning_effort in low, medium, high (default high). pi off maps to low.",
+    "sampling": "Official generation_config.json and model cards agree: temperature=1.0, top_p=0.95."
+  }
+}

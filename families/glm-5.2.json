@@ -1,0 +1,54 @@
+{
+  "id": "glm-5.2",
+  "label": "GLM 5.2",
+  "sources": [
+    "https://huggingface.co/zai-org/GLM-5.2",
+    "https://huggingface.co/zai-org/GLM-5.2/raw/main/chat_template.jinja",
+    "https://huggingface.co/zai-org/GLM-5.2/raw/main/generation_config.json",
+    "https://unsloth.ai/docs/models/glm-5.2.md"
+  ],
+  "match": [
+    "glm[-_ ]?5[._]2(?!\\d)"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 262144
+  },
+  "thinking": {
+    "toggle": true,
+    "efforts": [
+      "high",
+      "max"
+    ],
+    "readsPreserve": false,
+    "sendPreserve": false,
+    "defaultOn": true
+  },
+  "sampling": {
+    "off": {
+      "temperature": 1,
+      "topP": 0.95
+    },
+    "on": {
+      "temperature": 1,
+      "topP": 0.95
+    }
+  },
+  "extraPresets": [
+    {
+      "slug": "thinking-agentic",
+      "thinking": "on",
+      "sampling": {
+        "temperature": 1,
+        "topP": 1
+      }
+    }
+  ],
+  "notes": {
+    "thinking": "Official chat_template.jinja reads enable_thinking (default true), reasoning_effort (high or max; default max), and clear_thinking (not preserve_thinking).",
+    "context": "Native max_position_embeddings is 1048576. Fallback stays conservative at 262144.",
+    "sampling": "Official generation_config.json and Unsloth agree: temperature=1.0, top_p=0.95 (default), top_p=1.0 for SWE-Bench Pro / agentic tasks."
+  }
+}

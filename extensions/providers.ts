@@ -4,7 +4,8 @@
  * Pure module (no TUI, no storage): reads what the servers actually report — the
  * OpenAI-layer `/v1/models` catalogue plus per-type *native* enrichment endpoints
  * (llama.cpp `/props` + router `/models`, Basalt `/props`, Splash `/status`,
- * oMLX `/v1/models/status`, Ollama `/api/tags` + `/api/ps` + `/api/show`,
+ * vLLM `/version`, SGLang `/get_server_info`, oMLX `/v1/models/status`,
+ * Ollama `/api/tags` + `/api/ps` + `/api/show`,
  * LM Studio `/api/v0/models` + `/api/v1/models`, and ready llama-swap members via
  * `/running` + `/upstream/<member>/*`)
  * — and turns it into the ModelConfig that registerProvider() registers with Pi.
@@ -26,7 +27,7 @@ export interface ModelCacheInfo {
 	kvFormat?: string;
 	/** Supported KV cache formats on Basalt (`kv.supported`). */
 	kvSupported?: string[];
-	/** Engine version reported by Basalt (`basalt.version`). */
+	/** Engine version reported by Basalt (`basalt.version`), vLLM (`/version`), or SGLang (`/get_server_info`). */
 	engineVersion?: string;
 
 	// Basalt (/props) & llama.cpp (/props)
@@ -88,6 +89,12 @@ export interface ModelCacheInfo {
 	splashDiskUsedBytes?: number;
 	/** SSD prefix-cache byte capacity (`disk.capacity_bytes`). */
 	splashDiskCapacityBytes?: number;
+
+	// SGLang (/get_server_info)
+	/** Whether SGLang disabled RadixAttention prefix caching (`disable_radix_cache === true`). */
+	sglangRadixCacheDisabled?: boolean;
+	/** Maximum total KV-cache tokens reported by SGLang (`max_total_num_tokens`). */
+	sglangMaxTotalTokens?: number;
 }
 
 export interface ModelConfig {
@@ -230,7 +237,7 @@ export function normalizeEndpointUrl(rawUrl: string): string {
 }
 
 export interface UpstreamMember {
-	/** The llama-swap server, for example `http://192.168.31.222`. */
+	/** The llama-swap server, for example `http://localhost:8080`. */
 	origin: string;
 	/** The engine name in the path, for example `ollama`. */
 	member: string;
@@ -361,6 +368,7 @@ export function detectServerType(headers: Headers, models: Record<string, unknow
 		if (ownedBy === "basalt") return "Basalt";
 		if (ownedBy === "splash") return "Splash";
 		if (ownedBy === "vllm") return "vLLM";
+		if (ownedBy === "sglang") return "SGLang";
 		if (ownedBy === "llamacpp") return "llama.cpp";
 		if (ownedBy === "llama-swap") return "llama-swap";
 		// A proxy (llama-swap, nginx) removes the engine headers. These two body
@@ -374,6 +382,8 @@ export function detectServerType(headers: Headers, models: Record<string, unknow
 		if (meta?.llamaswap && typeof meta.llamaswap === "object" && !Array.isArray(meta.llamaswap)) return "llama-swap";
 		// MTPLX /v1/models entries carry a `capability` field (chat/embedding/rerank)
 		if (typeof m.capability === "string" && (m.capability as string).length > 0) return "MTPLX";
+		// vLLM /v1/models entries include both `root` and `max_model_len` (after Splash/oMLX/Basalt/llama-swap/MTPLX above).
+		if (typeof m.root === "string" && m.root.length > 0 && positive(m.max_model_len) !== undefined) return "vLLM";
 	}
 	for (const m of models) {
 		if (String(m.id ?? "").includes(":")) return "Ollama";
@@ -668,12 +678,14 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 		String(raw.owned_by ?? "").toLowerCase() === "llamacpp" || enriched.serverType === "llama.cpp";
 	const isSplash =
 		String(raw.owned_by ?? "").toLowerCase() === "splash" || enriched.serverType === "Splash";
+	const isSglang =
+		String(raw.owned_by ?? "").toLowerCase() === "sglang" || enriched.serverType === "SGLang";
 
 	// Context window: positive runtime args/preset/meta.n_ctx win over generic
 	// context_length (llama.cpp b13432 sets context_length to n_ctx_train even when
 	// --ctx-size is lower; --ctx-size 0 falls through to context_length). For
-	// llama.cpp, llama-swap, and Splash, native enrichment (/props, /status, or
-	// /upstream/<member>) is the authoritative runtime window and beats catalog defaults.
+	// llama.cpp, llama-swap, Splash, and SGLang, native enrichment (/props, /status,
+	// /get_server_info, or /upstream/<member>) is the authoritative runtime window and beats catalog defaults.
 	const runtimeContext =
 		positive(parseArgValue(args, "--ctx-size")) ??
 		positive(parseArgValue(args, "-c")) ??
@@ -687,7 +699,7 @@ export function extractModelConfig(raw: Record<string, unknown>): ModelConfig {
 		tryNum(raw.max_context_len) ??
 		tryNum(raw.max_context_length);
 	const contextWindow =
-		isLlamaSwap || isLlamaCpp || isSplash
+		isLlamaSwap || isLlamaCpp || isSplash || isSglang
 			? (enriched.contextWindow ?? runtimeContext ?? catalogContext ?? null)
 			: (runtimeContext ?? catalogContext ?? enriched.contextWindow ?? null);
 
@@ -916,8 +928,15 @@ export async function fetchModels(
 	if (models.length !== data.data.length) {
 		throw new Error("Invalid /v1/models response: every model must have a non-empty string id.");
 	}
-	const serverType = detectServerType(response.headers, models);
-	const enrichment = await enrichModels(baseUrl, apiKey, serverType, models, { ...options, signal });
+	let serverType = detectServerType(response.headers, models);
+	const serverHeader = response.headers.get("server") ?? undefined;
+	const enrichment = await enrichModels(baseUrl, apiKey, serverType, models, { ...options, signal, serverHeader });
+	if (serverType === "OpenAI-compatible") {
+		const confirmed = models
+			.map((model) => enrichmentOf(model)?.serverType)
+			.find((st) => st === "vLLM" || st === "SGLang");
+		if (confirmed) serverType = confirmed;
+	}
 	// The models are registered before the scan is recorded. Thus the earlier
 	// values go back into the models here, before the registration.
 	if (enrichment === "failed" && options.previous) restoreEnrichment(models, options.previous);
@@ -1441,13 +1460,54 @@ function inferLlamaSwapMemberServerType(
 	if (/^basalt(?:[-_.\s]|$)/i.test(member)) return "Basalt";
 	if (/^splash(?:[-_.\s]|$)/i.test(member)) return "Splash";
 	if (/^llama[-_.]?cpp(?:[-_.\s]|$)/i.test(member)) return "llama.cpp";
+	if (/^vllm(?:[-_.\s]|$)/i.test(member)) return "vLLM";
+	if (/^sglang(?:[-_.\s]|$)/i.test(member)) return "SGLang";
 	for (const m of memberModels) {
 		const name = String(m.name ?? "");
 		if (/\bbasalt\b/i.test(name)) return "Basalt";
 		if (/\bsplash\b/i.test(name)) return "Splash";
 		if (/\bllama\.cpp\b|\bllama-server\b/i.test(name)) return "llama.cpp";
+		if (/\bvllm\b/i.test(name)) return "vLLM";
+		if (/\bsglang\b/i.test(name)) return "SGLang";
 	}
 	return undefined;
+}
+
+function buildVllmVersionEnrichment(data: Record<string, unknown>): ModelEnrichment | undefined {
+	const version = typeof data.version === "string" ? data.version.trim() : "";
+	if (!version) return undefined;
+	return {
+		serverType: "vLLM",
+		cache: { engineVersion: version },
+	};
+}
+
+function buildSglangServerInfoEnrichment(data: Record<string, unknown>): ModelEnrichment | undefined {
+	const rawVersion =
+		typeof data.sglang_version === "string" && data.sglang_version.trim()
+			? data.sglang_version.trim()
+			: typeof data.version === "string" && data.version.trim()
+				? data.version.trim()
+				: undefined;
+	const contextWindow = positive(data.context_length);
+	const maxTotalNumTokens = positive(data.max_total_num_tokens);
+	const disableRadix = typeof data.disable_radix_cache === "boolean" ? data.disable_radix_cache : undefined;
+	const looksLikeSglang =
+		rawVersion !== undefined ||
+		contextWindow !== undefined ||
+		maxTotalNumTokens !== undefined ||
+		disableRadix !== undefined ||
+		typeof data.model_path === "string" ||
+		typeof data.tokenizer_path === "string";
+	if (!looksLikeSglang) return undefined;
+	const cache: ModelCacheInfo = {};
+	if (rawVersion) cache.engineVersion = rawVersion;
+	if (disableRadix === true) cache.sglangRadixCacheDisabled = true;
+	if (maxTotalNumTokens !== undefined) cache.sglangMaxTotalTokens = maxTotalNumTokens;
+	const e: ModelEnrichment = { serverType: "SGLang" };
+	if (contextWindow !== undefined) e.contextWindow = contextWindow;
+	if (Object.keys(cache).length > 0) e.cache = cache;
+	return e;
 }
 
 function isBasaltProps(props: Record<string, unknown>): boolean {
@@ -1487,7 +1547,7 @@ export async function enrichModels(
 	apiKey: string | undefined,
 	serverType: string,
 	models: Record<string, unknown>[],
-	options: ScanOptions & { signal?: AbortSignal } = {},
+	options: ScanOptions & { signal?: AbortSignal; serverHeader?: string } = {},
 ): Promise<EnrichmentResult> {
 	const base = baseUrl.replace(/\/+$/, "");
 	const headers: Record<string, string> = { Accept: "application/json" };
@@ -1805,8 +1865,36 @@ export async function enrichModels(
 							}
 							mergeEnrichment(m, e);
 						}
+					} else if (memberServerType === "vLLM") {
+						const verAns = await call(`${prefix}/version`);
+						answers.push(verAns);
+						const verEnrich = verAns.state === "ok" ? buildVllmVersionEnrichment(verAns.data) : undefined;
+						for (const m of memberModels) {
+							mergeEnrichment(m, verEnrich ?? { serverType: "vLLM" });
+						}
+					} else if (memberServerType === "SGLang") {
+						const infoAns = await call(`${prefix}/get_server_info`);
+						answers.push(infoAns);
+						const infoEnrich = infoAns.state === "ok" ? buildSglangServerInfoEnrichment(infoAns.data) : undefined;
+						for (const m of memberModels) {
+							mergeEnrichment(m, infoEnrich ?? { serverType: "SGLang" });
+						}
 					} else if (memberServerType) {
 						for (const m of memberModels) mergeEnrichment(m, { serverType: memberServerType });
+					} else if ((upModelsAns.state === "ok" ? upModelsAns.headers?.get("server") ?? "" : "").toLowerCase().includes("uvicorn")) {
+						const verAns = await call(`${prefix}/version`);
+						answers.push(verAns);
+						const verEnrich = verAns.state === "ok" ? buildVllmVersionEnrichment(verAns.data) : undefined;
+						if (verEnrich) {
+							for (const m of memberModels) mergeEnrichment(m, verEnrich);
+						} else {
+							const infoAns = await call(`${prefix}/get_server_info`);
+							answers.push(infoAns);
+							const infoEnrich = infoAns.state === "ok" ? buildSglangServerInfoEnrichment(infoAns.data) : undefined;
+							if (infoEnrich) {
+								for (const m of memberModels) mergeEnrichment(m, infoEnrich);
+							}
+						}
 					}
 				}),
 			);
@@ -2019,8 +2107,49 @@ export async function enrichModels(
 			applyLoadedContext(models, loadedContext, options.previous);
 			return enrichmentResult(v0, v1);
 		}
-		// vLLM / SGLang / MTPLX / generic: no reliable native metadata
-		// endpoint today (see docs/providers/ — context stays override-driven)
+		if (serverType === "vLLM") {
+			// Native GET /version: confirms vLLM and records the engine version.
+			const answer = await call("/version");
+			if (answer.state !== "ok") return enrichmentResult(answer);
+			const e = buildVllmVersionEnrichment(answer.data);
+			if (!e) return "none";
+			for (const m of models) mergeEnrichment(m, e);
+			return "ok";
+		}
+		if (serverType === "SGLang") {
+			// Native GET /get_server_info: confirms SGLang, runtime context_length,
+			// engine version, max_total_num_tokens, and disable_radix_cache flag.
+			const answer = await call("/get_server_info");
+			if (answer.state !== "ok") return enrichmentResult(answer);
+			const e = buildSglangServerInfoEnrichment(answer.data);
+			if (!e) return "none";
+			for (const m of models) mergeEnrichment(m, e);
+			return "ok";
+		}
+		if (
+			serverType === "OpenAI-compatible" &&
+			(options.serverHeader ?? "").toLowerCase().includes("uvicorn")
+		) {
+			// Generic FastAPI/uvicorn fallback: probe vLLM /version first, then SGLang /get_server_info.
+			const verAns = await call("/version");
+			if (verAns.state === "ok") {
+				const vllmEnrich = buildVllmVersionEnrichment(verAns.data);
+				if (vllmEnrich) {
+					for (const m of models) mergeEnrichment(m, vllmEnrich);
+					return "ok";
+				}
+			}
+			const infoAns = await call("/get_server_info");
+			if (infoAns.state === "ok") {
+				const sglangEnrich = buildSglangServerInfoEnrichment(infoAns.data);
+				if (sglangEnrich) {
+					for (const m of models) mergeEnrichment(m, sglangEnrich);
+					return "ok";
+				}
+			}
+			return verAns.state === "failed" && infoAns.state === "failed" ? "failed" : "none";
+		}
+		// MTPLX / generic: no reliable native metadata endpoint today
 		return "none";
 	} catch {
 		/* enrichment is best-effort — never fail the scan */
@@ -2034,7 +2163,7 @@ export async function enrichModels(
 
 export interface DoctorCacheTelemetry {
 	/** Engine that produced this live telemetry snapshot. */
-	engine: "oMLX" | "Basalt" | "llama.cpp" | "Splash";
+	engine: "oMLX" | "Basalt" | "llama.cpp" | "Splash" | "vLLM" | "SGLang";
 	/** Ready llama-swap member name when probed via a mixed llama-swap source. */
 	member?: string;
 
@@ -2066,6 +2195,14 @@ export interface DoctorCacheTelemetry {
 	slotCount?: number;
 	busySlots?: number;
 
+	// vLLM & SGLang (GET /metrics — Prometheus exposition text)
+	/** Prefix cache hit percentage in [0, 100]. */
+	cacheHitPct?: number;
+	/** KV cache usage percentage in [0, 100]. */
+	kvUsagePct?: number;
+	/** Number of currently running requests. */
+	runningRequests?: number;
+
 	/** Additional ready-member snapshots when a mixed llama-swap has >1 ready member. */
 	members?: DoctorCacheTelemetry[];
 }
@@ -2089,6 +2226,113 @@ async function fetchJsonForTelemetry(
 	} catch {
 		return undefined;
 	}
+}
+
+async function fetchTextForTelemetry(
+	url: string,
+	headers: Record<string, string>,
+	signal: AbortSignal | undefined,
+	timeoutMs: number,
+): Promise<string | undefined> {
+	try {
+		const res = await fetch(url, {
+			method: "GET",
+			headers,
+			signal: joinSignals(signal, timeoutMs),
+		});
+		if (!res.ok) return undefined;
+		return await res.text();
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Lightweight zero-dependency Prometheus text exposition parser.
+ * Matches exact metric names (with optional `{labels}` and optional trailing timestamp),
+ * ignoring `# HELP`/`# TYPE` comments and non-finite values (`NaN`, `+Inf`, `-Inf`).
+ * Defaults to summing across label series (`mode: "sum"`), or averages when `mode: "avg"`.
+ */
+export function parsePrometheusMetric(
+	text: string,
+	name: string,
+	mode: "sum" | "avg" = "sum",
+): number | undefined {
+	if (!text || !name) return undefined;
+	const pattern = new RegExp(
+		`^${escapeRegex(name)}(?:\\{(?:[^"}\\\\]|\\\\.|"(?:[^"\\\\]|\\\\.)*")*\\})?[ \\t]+([^\\s]+)`,
+	);
+	let total = 0;
+	let count = 0;
+	for (const rawLine of text.split(/\r?\n/)) {
+		const line = rawLine.trimStart();
+		if (!line || line.startsWith("#")) continue;
+		const match = line.match(pattern);
+		if (!match) continue;
+		const value = Number(match[1]);
+		if (!Number.isFinite(value)) continue;
+		total += value;
+		count++;
+	}
+	if (count === 0) return undefined;
+	return mode === "avg" ? total / count : total;
+}
+
+function roundPct(value: number): number {
+	return Math.round(value * 100) / 100;
+}
+
+function prometheusRatioToPct(value: number | undefined): number | undefined {
+	if (value === undefined || !Number.isFinite(value) || value < 0) return undefined;
+	if (value <= 1) return roundPct(value * 100);
+	if (value <= 100) return roundPct(value);
+	return undefined;
+}
+
+function parseVllmMetricsTelemetry(text: string | undefined, member?: string): DoctorCacheTelemetry | undefined {
+	if (!text) return undefined;
+	const hits = parsePrometheusMetric(text, "vllm:prefix_cache_hits_total", "sum");
+	const queries = parsePrometheusMetric(text, "vllm:prefix_cache_queries_total", "sum");
+	let cacheHitPct: number | undefined;
+	if (hits !== undefined && queries !== undefined && queries > 0 && hits >= 0) {
+		cacheHitPct = roundPct(Math.min(100, (hits / queries) * 100));
+	} else {
+		cacheHitPct = prometheusRatioToPct(parsePrometheusMetric(text, "vllm:gpu_prefix_cache_hit_rate", "avg"));
+	}
+	const kvUsagePct = prometheusRatioToPct(
+		parsePrometheusMetric(text, "vllm:kv_cache_usage_perc", "avg") ??
+			parsePrometheusMetric(text, "vllm:gpu_cache_usage_perc", "avg"),
+	);
+	const rawRunning = parsePrometheusMetric(text, "vllm:num_requests_running", "sum");
+	const runningRequests = rawRunning !== undefined && rawRunning >= 0 ? rawRunning : undefined;
+	if (cacheHitPct === undefined && kvUsagePct === undefined && runningRequests === undefined) {
+		return undefined;
+	}
+	return withoutUndefined<DoctorCacheTelemetry>({
+		engine: "vLLM",
+		member,
+		cacheHitPct,
+		kvUsagePct,
+		runningRequests,
+	});
+}
+
+function parseSglangMetricsTelemetry(text: string | undefined, member?: string): DoctorCacheTelemetry | undefined {
+	if (!text) return undefined;
+	const cacheHitPct = prometheusRatioToPct(parsePrometheusMetric(text, "sglang:cache_hit_rate", "avg"));
+	const kvUsagePct = prometheusRatioToPct(parsePrometheusMetric(text, "sglang:token_usage", "avg"));
+	const rawRunning = parsePrometheusMetric(text, "sglang:num_running_reqs", "sum");
+	const runningRequests = rawRunning !== undefined && rawRunning >= 0 ? rawRunning : undefined;
+	if (cacheHitPct === undefined && kvUsagePct === undefined && runningRequests === undefined) {
+		return undefined;
+	}
+	return withoutUndefined<DoctorCacheTelemetry>({
+		engine: "SGLang",
+		member,
+		cacheHitPct,
+		kvUsagePct,
+		runningRequests,
+	});
 }
 
 function parseOmlxTelemetry(data: unknown): DoctorCacheTelemetry | undefined {
@@ -2280,6 +2524,8 @@ export async function fetchDoctorCacheTelemetry(
 			provider.serverType !== "oMLX" &&
 			provider.serverType !== "Basalt" &&
 			provider.serverType !== "Splash" &&
+			provider.serverType !== "vLLM" &&
+			provider.serverType !== "SGLang" &&
 			provider.serverType !== "llama.cpp" &&
 			provider.serverType !== "llama-swap"
 		) {
@@ -2290,7 +2536,11 @@ export async function fetchDoctorCacheTelemetry(
 		}
 		const base = provider.baseUrl.replace(/\/+$/, "").replace(/\/v1$/i, "").replace(/\/+$/, "");
 		const headers: Record<string, string> = { Accept: "application/json" };
-		if (provider.apiKey) headers.Authorization = `Bearer ${provider.apiKey}`;
+		const metricsHeaders: Record<string, string> = { Accept: "text/plain; version=0.0.4, */*" };
+		if (provider.apiKey) {
+			headers.Authorization = `Bearer ${provider.apiKey}`;
+			metricsHeaders.Authorization = `Bearer ${provider.apiKey}`;
+		}
 
 		// Strict L019 fail-closed guard for direct llama-swap member URLs.
 		if (upstreamMember(provider.baseUrl)) {
@@ -2315,6 +2565,16 @@ export async function fetchDoctorCacheTelemetry(
 		if (provider.serverType === "Splash") {
 			const data = await fetchJsonForTelemetry(`${base}/status`, headers, options.signal, timeoutMs);
 			return parseSplashTelemetry(data);
+		}
+
+		if (provider.serverType === "vLLM") {
+			const text = await fetchTextForTelemetry(`${base}/metrics`, metricsHeaders, options.signal, timeoutMs);
+			return parseVllmMetricsTelemetry(text);
+		}
+
+		if (provider.serverType === "SGLang") {
+			const text = await fetchTextForTelemetry(`${base}/metrics`, metricsHeaders, options.signal, timeoutMs);
+			return parseSglangMetricsTelemetry(text);
 		}
 
 		if (provider.serverType === "llama.cpp") {
@@ -2354,6 +2614,14 @@ export async function fetchDoctorCacheTelemetry(
 						if (memberServerType === "Splash") {
 							const data = await fetchJsonForTelemetry(`${prefix}/status`, headers, options.signal, timeoutMs);
 							return parseSplashTelemetry(data, member);
+						}
+						if (memberServerType === "vLLM") {
+							const text = await fetchTextForTelemetry(`${prefix}/metrics`, metricsHeaders, options.signal, timeoutMs);
+							return parseVllmMetricsTelemetry(text, member);
+						}
+						if (memberServerType === "SGLang") {
+							const text = await fetchTextForTelemetry(`${prefix}/metrics`, metricsHeaders, options.signal, timeoutMs);
+							return parseSglangMetricsTelemetry(text, member);
 						}
 						if (memberServerType === "llama.cpp") {
 							if (!hasEndpointSlotsEnabled(memberModels)) return undefined;

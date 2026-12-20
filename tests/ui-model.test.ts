@@ -5,17 +5,19 @@ import {
 	buildHomeItems,
 	buildHomeSummary,
 	formatDiscoveryStatus,
+	isToken0EffortFamily,
 	sourceAvailability,
 	summarizeSources,
 } from "../extensions/ui-model.ts";
 import type { DiscoveredProvider } from "../extensions/storage.ts";
 import { describeFamilyRegistry, loadBundledFamilies } from "../extensions/family-store.ts";
-import { resolveModel } from "../extensions/model-plan.ts";
+import { agentContextWarning, resolveModel } from "../extensions/model-plan.ts";
 import { extractModelConfig, ENRICH_KEY } from "../extensions/providers.ts";
 import { frameHeight } from "@maheidem/pi-panel-kit";
 import {
 	buildEndpointSnapshot,
 	buildModelSnapshot,
+	buildPresetRecipesSnapshot,
 	buildPresetSnapshot,
 	buildPresetsSnapshot,
 	buildRoutingSnapshot,
@@ -23,8 +25,10 @@ import {
 	describeThinkingProfile,
 	ENDPOINT_PANEL_ROWS,
 	MODEL_PANEL_ROWS,
+	modelTestConfirmMessage,
 	PRESET_FIELD_ORDER,
 	PRESET_PANEL_ROWS,
+	PRESET_RECIPES_PANEL_ROWS,
 	PRESETS_PANEL_ROWS,
 	ROUTING_PANEL_ROWS,
 	SOURCE_SETTINGS_PANEL_ROWS,
@@ -308,7 +312,7 @@ test("the doctor report has the family data lines", () => {
 	const lines = buildDiagnosticsLines([], describeFamilyRegistry(registry));
 	const text = lines.join("\n");
 	assert.match(text, /Model family data\n  Family data layer: bundled\n  Revision: \d+\n  Updated: \d{4}-\d{2}-\d{2}/);
-	assert.match(text, /Families: 15/);
+	assert.match(text, /Families: 38/);
 	assert.match(buildDiagnosticsLines([], ["Rejected qwen3.8.json: bad"]).join("\n"), /Rejected qwen3\.8\.json: bad/);
 });
 
@@ -369,8 +373,11 @@ test("the doctor report has one context line for each measured model, and the en
 		text,
 		/  qwen3\.8-27b:latest: engine context 32,768 \(last load\) of 262,144 maximum · raise it: OLLAMA_CONTEXT_LENGTH or Modelfile PARAMETER num_ctx/,
 	);
-	// The value of another model is an estimate, and a model at its maximum needs no line.
-	assert.doesNotMatch(text, /gemma4-e4b:latest:|full:latest:/);
+	// The value of another model is an estimate, and a model at its maximum needs no engine-limit line.
+	assert.doesNotMatch(text, /gemma4-e4b:latest:/);
+	assert.doesNotMatch(text, /full:latest: engine context/);
+	// full:latest has 8,192 effective context, which surfaces the coding-agent context warning.
+	assert.match(text, /full:latest: Context 8,192 is tight for coding agents with tools \(recommended >= 32,768\)\./);
 	assert.doesNotMatch(text, /latest error/);
 });
 
@@ -913,4 +920,210 @@ test("doctor diagnostics renders Splash live telemetry, warnings, and passive mo
 		/custom-model: cache warning · later_system unsupported \(mid-convo system messages rejected\) · prep slots 2/,
 	);
 	assert.doesNotMatch(text, /GPU share 100%/);
+});
+
+test("doctor diagnostics renders vLLM/SGLang live telemetry, SGLang disable_radix_cache warning, and agentContextWarning", () => {
+	const vllmSglangProviders: DiscoveredProvider[] = [
+		{
+			name: "gpu-vllm",
+			baseUrl: "http://192.0.2.20:8000",
+			serverType: "vLLM",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "small-coder",
+					owned_by: "vllm",
+					max_model_len: 8192,
+					[ENRICH_KEY]: {
+						serverType: "vLLM",
+						cache: { engineVersion: "0.11.0" },
+					},
+				},
+				{
+					id: "embed-bge-large",
+					owned_by: "vllm",
+					max_model_len: 4096,
+				},
+			],
+		},
+		{
+			name: "gpu-sglang",
+			baseUrl: "http://192.0.2.21:30000",
+			serverType: "SGLang",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "Qwen/Qwen3-32B",
+					owned_by: "sglang",
+					[ENRICH_KEY]: {
+						serverType: "SGLang",
+						contextWindow: 65536,
+						cache: {
+							engineVersion: "0.4.6",
+							sglangRadixCacheDisabled: true,
+							sglangMaxTotalTokens: 262144,
+						},
+					},
+				},
+			],
+		},
+		{
+			name: "gpu-sglang-healthy",
+			baseUrl: "http://192.0.2.22:30000",
+			serverType: "SGLang",
+			lastScanned: 1,
+			cachedModels: [
+				{
+					id: "plain-sglang",
+					owned_by: "sglang",
+					[ENRICH_KEY]: {
+						serverType: "SGLang",
+						contextWindow: 32768,
+						cache: {
+							engineVersion: "0.4.6",
+							sglangMaxTotalTokens: 131072,
+						},
+					},
+				},
+			],
+		},
+	];
+
+	const text = buildDiagnosticsLines(vllmSglangProviders, [], {
+		telemetryByProvider: {
+			"gpu-vllm": {
+				engine: "vLLM",
+				cacheHitPct: 82.5,
+				kvUsagePct: 41.2,
+				runningRequests: 2,
+			},
+			"gpu-sglang": {
+				engine: "SGLang",
+				member: "sglang-main",
+				cacheHitPct: 0,
+				kvUsagePct: 28.4,
+				runningRequests: 1,
+			},
+		},
+	}).join("\n");
+
+	assert.match(text, /live cache: prefix cache hit 82\.5% · KV cache usage 41\.2% · running 2/);
+	assert.match(text, /small-coder: cache · vLLM 0\.11\.0/);
+	assert.match(text, /small-coder: Context 8,192 is tight for coding agents with tools \(recommended >= 32,768\)\./);
+	// Hidden embedding model with 4096 context does NOT trigger agentContextWarning
+	assert.doesNotMatch(text, /embed-bge-large:/);
+
+	assert.match(text, /live cache \(sglang-main\): prefix cache hit 0% · KV cache usage 28\.4% · running 1/);
+	assert.match(
+		text,
+		/Qwen\/Qwen3-32B: cache warning · disable_radix_cache=true \(RadixAttention prefix caching disabled\) · SGLang 0\.4\.6 · KV pool 262,144 tok/,
+	);
+	assert.match(text, /plain-sglang: cache · SGLang 0\.4\.6 · KV pool 131,072 tok/);
+	assert.doesNotMatch(text, /plain-sglang: Context/);
+});
+
+test("model panel includes Test for agents with idle llama-swap arming and agentContextWarning in 23 rows", () => {
+	const smallRaw = { id: "small-coder", max_model_len: 8192 };
+	const resolved = resolveModel({}, extractModelConfig(smallRaw), registry, "vLLM");
+	const model: ModelPanelModel = {
+		...panelModel(smallRaw, "vLLM"),
+		agentContextWarning: agentContextWarning(resolved),
+	};
+	const idleSwapSource = {
+		name: "desk-ollama",
+		baseUrl: "http://192.0.2.10/upstream/ollama",
+		serverType: "Ollama",
+		online: false,
+		modelCount: 1,
+		cachedCount: 1,
+		hasApiKey: false,
+		engineNotRunning: true,
+	};
+	const built = buildModelSnapshot({ version: "0.0.0", sourceName: "desk-ollama", source: idleSwapSource, model });
+	assert.equal(frameHeight(built.snapshot), MODEL_PANEL_ROWS);
+	const testRow = built.snapshot.sections.flatMap((s) => s.rows).find((r) => r.key === "model:small-coder:test");
+	assert.equal(testRow?.label, "Test for agents");
+	assert.equal(testRow?.value, 'arm… · start "ollama" · stops active engine');
+	assert.equal(testRow?.valueStyle, "warning");
+	assert.match(built.snapshot.detailLines?.join("\n") ?? "", /⚠ Context 8,192 is tight for coding agents/);
+
+	const armed = buildModelSnapshot({
+		version: "0.0.0",
+		sourceName: "desk-ollama",
+		source: idleSwapSource,
+		model,
+		armed: ["model:small-coder:test"],
+	});
+	assert.equal(frameHeight(armed.snapshot), MODEL_PANEL_ROWS);
+	const armedRow = armed.snapshot.sections.flatMap((s) => s.rows).find((r) => r.key === "model:small-coder:test");
+	assert.equal(armedRow?.value, '⚠ press again · start "ollama" · stops active engine');
+	assert.equal(armedRow?.valueStyle, "error");
+	assert.match(modelTestConfirmMessage(idleSwapSource, "small-coder"), /starts the engine "ollama"/);
+});
+
+test("presets panel includes Create from recipe and buildPresetRecipesSnapshot fits exact 23 rows", () => {
+	const presets = buildPresetsSnapshot({
+		version: "0.0.0",
+		sourceName: "local",
+		modelId: "Qwen3.8-27B",
+		presets: [],
+		routingSummary: "not configured",
+	});
+	assert.equal(frameHeight(presets.snapshot), PRESETS_PANEL_ROWS);
+	assert.ok(presets.snapshot.sections[1].rows.some((row) => row.key === "preset:Qwen3.8-27B:recipe"));
+
+	const recipes = buildPresetRecipesSnapshot({
+		version: "0.0.0",
+		sourceName: "local",
+		modelId: "Qwen3.8-27B",
+	});
+	assert.equal(frameHeight(recipes.snapshot), PRESET_RECIPES_PANEL_ROWS);
+	const labels = recipes.snapshot.sections[0].rows.map((r) => r.label);
+	assert.deepEqual(labels, ["Strict JSON / Deterministic", "Fast Subagent", "Deep Coding / Architect"]);
+	assert.equal(recipes.snapshot.sections[1].rows[0]?.label, "Back to presets");
+});
+
+test("isToken0EffortFamily matches all verified token-0 families and excludes suffix-only/non-reasoning families", () => {
+	const token0 = [
+		"qwen3.8",
+		"qwen4",
+		"gemma4",
+		"muse-glimmer-1.5",
+		"mistral5-nemochonk",
+		"inkling",
+		"inkling2-small",
+		"inkling2-mini",
+		"deepseek-v4.1",
+		"deepseek-v4",
+		"glm-5.3",
+		"glm-5.2",
+		"gpt-oss",
+		"minimax-m3.1",
+		"minimax-m3",
+		"kimi-k3",
+		"mistral-small-4",
+	];
+	for (const id of token0) {
+		assert.equal(isToken0EffortFamily(id), true, `expected token-0 family: ${id}`);
+	}
+	const notToken0 = [
+		"k2-horizon",
+		"nemotron-cascade-3",
+		"deepseek-v3.2",
+		"deepseek-v3.1",
+		"deepseek-r1",
+		"glm-5",
+		"glm-4.7",
+		"glm-4.6",
+		"minimax-m2",
+		"kimi-k2.7-code",
+		"kimi-k2.6",
+		"kimi-k2.5",
+		"kimi-k2-thinking",
+		"kimi-k2",
+		"devstral",
+	];
+	for (const id of notToken0) {
+		assert.equal(isToken0EffortFamily(id), false, `expected non-token-0 family: ${id}`);
+	}
 });

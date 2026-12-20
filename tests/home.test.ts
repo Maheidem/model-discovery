@@ -17,6 +17,13 @@ import {
 	type HomeSnapshotInput,
 	type HomeSourceInput,
 } from "../extensions/ui/home.ts";
+import {
+	ADD_PANEL_ROWS,
+	ADD_SCAN_LOCAL_KEY,
+	buildAddSnapshot,
+	buildLocalScanSnapshot,
+	LOCAL_SCAN_PANEL_ROWS,
+} from "../extensions/ui/add-panel.ts";
 import { modelDiscoveryVersion } from "../extensions/version.ts";
 
 function source(name: string, over: Partial<HomeSourceInput> = {}): HomeSourceInput {
@@ -106,10 +113,56 @@ test("health idle message states non-zero counts in words and omits zero buckets
 	);
 });
 
-test("every home action key is unique and compact (4 actions)", () => {
+test("every home action key is unique and compact (5 actions incl. scan-local)", () => {
 	const keys = HOME_ACTION_ROWS.map((row) => row.key);
 	assert.equal(new Set(keys).size, keys.length);
-	assert.equal(keys.length, 4);
+	assert.equal(keys.length, 5);
+	assert.ok(keys.includes("source:scan-local"));
+	// Empty home promotes Scan localhost… to the first action with accent style.
+	const empty = buildHomeSnapshot(input([]));
+	assert.equal(frameHeight(empty), HOME_PANEL_ROWS);
+	assert.equal(empty.sections[1].rows[0]?.key, "source:scan-local");
+	assert.equal(empty.sections[1].rows[0]?.valueStyle, "accent");
+});
+
+test("add panel and local scan picker strictly fit the 23-row fixed frame", () => {
+	const form = buildAddSnapshot({
+		version: modelDiscoveryVersion(),
+		stage: "form",
+		draft: { url: "", name: "", hasKey: false },
+	});
+	assert.equal(frameHeight(form), ADD_PANEL_ROWS);
+	assert.ok(form.sections[0].rows.some((row) => row.key === ADD_SCAN_LOCAL_KEY));
+
+	const review = buildAddSnapshot({
+		version: modelDiscoveryVersion(),
+		stage: "review",
+		draft: { url: "http://127.0.0.1:8000", name: "local-vllm", hasKey: false },
+		models: Array.from({ length: 12 }, (_, i) => ({
+			id: `model-${i}`,
+			flags: "",
+			summary: "ctx 65,536 (server) · max 16,384",
+			unreported: false,
+		})),
+	});
+	assert.equal(frameHeight(review), ADD_PANEL_ROWS);
+
+	const emptyScan = buildLocalScanSnapshot({ version: modelDiscoveryVersion(), servers: [] });
+	assert.equal(frameHeight(emptyScan.snapshot), LOCAL_SCAN_PANEL_ROWS);
+
+	const populatedScan = buildLocalScanSnapshot({
+		version: modelDiscoveryVersion(),
+		servers: [
+			{ url: "http://127.0.0.1:8000", serverType: "vLLM", modelCount: 2, authRequired: false, alreadyConfigured: false, latencyMs: 12 },
+			{ url: "http://127.0.0.1:8123", serverType: "oMLX", authRequired: true, alreadyConfigured: false, latencyMs: 8 },
+			{ url: "http://127.0.0.1:11434", serverType: "Ollama", modelCount: 4, authRequired: false, alreadyConfigured: true, existingSourceName: "local-ollama", latencyMs: 5 },
+		],
+	});
+	assert.equal(frameHeight(populatedScan.snapshot), LOCAL_SCAN_PANEL_ROWS);
+	const rows = populatedScan.snapshot.sections[0].rows;
+	assert.equal(rows[0]?.key, "scan-local:add:0");
+	assert.equal(rows[1]?.valueStyle, "warning");
+	assert.equal(rows[2]?.key, "scan-local:open:2");
 });
 
 test("formatAge formats all buckets and the unknown case", () => {

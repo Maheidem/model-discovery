@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadBundledFamilies } from "../extensions/family-store.ts";
-import { contextLimitWarning, judgeScan, resolveModel } from "../extensions/model-plan.ts";
+import { agentContextWarning, contextLimitWarning, judgeScan, resolveModel } from "../extensions/model-plan.ts";
 import type { ModelConfig } from "../extensions/providers.ts";
 
 const registry = loadBundledFamilies();
@@ -291,4 +291,40 @@ test("no thinking control: the rule does not apply to oMLX, llama.cpp or an engi
 	const family = resolveModel({}, config("inkling-2-mini:latest"), registry, "Ollama");
 	assert.equal(family.thinking?.source, "family");
 	assert.equal(family.reasoningSource, "family");
+});
+
+test("agentContextWarning warns on visible chat models with contextWindow <= 16,384 only", () => {
+	const tight = resolveModel({}, config("small-chat", { contextWindow: 8192 }), registry, "vLLM");
+	assert.equal(
+		agentContextWarning(tight),
+		"Context 8,192 is tight for coding agents with tools (recommended >= 32,768).",
+	);
+
+	// Boundary: 16,384 warns; 16,385 and 32,768 do not.
+	const atLimit = resolveModel({}, config("limit-chat", { contextWindow: 16384 }), registry, "SGLang");
+	assert.match(agentContextWarning(atLimit) ?? "", /Context 16,384 is tight/);
+
+	const aboveLimit = resolveModel({}, config("ok-chat", { contextWindow: 16385 }), registry, "vLLM");
+	assert.equal(agentContextWarning(aboveLimit), undefined);
+
+	const spacious = resolveModel({}, config("big-chat", { contextWindow: 32768 }), registry, "vLLM");
+	assert.equal(agentContextWarning(spacious), undefined);
+
+	// Hidden chat model -> no warning
+	const hidden = resolveModel(
+		{ modelOverrides: { "small-chat": { hidden: true } } },
+		config("small-chat", { contextWindow: 8192 }),
+		registry,
+		"vLLM",
+	);
+	assert.equal(agentContextWarning(hidden), undefined);
+
+	// Non-chat (embedding) model -> no warning even if forced visible
+	const embed = resolveModel(
+		{ modelOverrides: { "bge-m3-embed": { hidden: false } } },
+		config("bge-m3-embed", { contextWindow: 8192, modelType: "embedding" }),
+		registry,
+		"vLLM",
+	);
+	assert.equal(agentContextWarning(embed), undefined);
 });

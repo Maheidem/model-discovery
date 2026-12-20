@@ -1,0 +1,41 @@
+{
+  "id": "kimi-k2",
+  "label": "Kimi K2 Instruct",
+  "sources": [
+    "https://huggingface.co/moonshotai/Kimi-K2-Instruct",
+    "https://huggingface.co/moonshotai/Kimi-K2-Instruct-0905",
+    "https://huggingface.co/moonshotai/Kimi-K2-Instruct-0905/raw/main/chat_template.jinja",
+    "https://unsloth.ai/docs/models/tutorials/kimi-k2-thinking-how-to-run-locally.md"
+  ],
+  "match": [
+    "^(?!.*[-_]base(?![a-z0-9])).*kimi[-_ ]?k2(?![._]?\\d)(?!.*thinking)"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 131072
+  },
+  "variants": [
+    {
+      "match": [
+        "0905"
+      ],
+      "capabilities": {
+        "contextWindow": 262144
+      }
+    }
+  ],
+  "sampling": {
+    "off": {
+      "temperature": 0.6
+    },
+    "on": {
+      "temperature": 0.6
+    }
+  },
+  "notes": {
+    "thinking": "Non-reasoning instruct model; chat_template.jinja has no thinking controls.",
+    "sampling": "Moonshot card and Unsloth guide agree: temperature=0.6."
+  }
+}

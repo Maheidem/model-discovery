@@ -1817,3 +1817,205 @@ test("Splash: registration gates supportsMidConvoSystemMessages by later_system,
 		saveProviders([]);
 	}
 });
+
+test("model <id> test runs agent readiness probe headlessly and warns on llama-swap members", { concurrency: false }, async () => {
+	const requests: Array<{ path: string; body?: Record<string, unknown> }> = [];
+	const server = createServer(async (req, res) => {
+		const path = req.url ?? "";
+		if (path === "/v1/models" || path === "/upstream/vllm/v1/models") {
+			requests.push({ path });
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					data: [{ id: "Qwen3.8-27B", owned_by: "vllm", root: "Qwen/Qwen3.8-27B", max_model_len: 131072 }],
+				}),
+			);
+			return;
+		}
+		if (path === "/version" || path === "/upstream/vllm/version") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ version: "0.11.0" }));
+			return;
+		}
+		if (path === "/running") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ running: [{ model: "llamacpp", state: "ready" }] }));
+			return;
+		}
+		if (path === "/v1/chat/completions" || path === "/upstream/vllm/v1/chat/completions") {
+			const chunks: Buffer[] = [];
+			for await (const chunk of req) chunks.push(Buffer.from(chunk));
+			const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+			requests.push({ path, body });
+			const tools = Array.isArray(body.tools) ? body.tools : [];
+			const messages = Array.isArray(body.messages) ? (body.messages as Array<{ role: string }>) : [];
+			const kwargs = (body.chat_template_kwargs ?? {}) as Record<string, unknown>;
+			if (tools.length > 0) {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						choices: [
+							{
+								message: {
+									role: "assistant",
+									content: null,
+									tool_calls: [{ id: "call_1", type: "function", function: { name: "get_status", arguments: '{"target":{"service":"api"}}' } }],
+								},
+							},
+						],
+					}),
+				);
+				return;
+			}
+			if (messages.length >= 4) {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						choices: [{ message: { role: "assistant", content: "2" } }],
+						usage: { prompt_tokens: 220, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 180 } },
+					}),
+				);
+				return;
+			}
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: "OK",
+								...(kwargs.enable_thinking === true ? { reasoning_content: "brief check" } : {}),
+							},
+						},
+					],
+				}),
+			);
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const addr = server.address();
+	assert.ok(addr && typeof addr !== "string");
+	const baseUrl = `http://127.0.0.1:${addr.port}`;
+	try {
+		const { run } = await startWith({
+			name: "vllm-local",
+			baseUrl,
+			serverType: "vLLM",
+			cachedModels: [{ id: "Qwen3.8-27B", owned_by: "vllm", root: "Qwen/Qwen3.8-27B", max_model_len: 131072 }],
+			lastScanned: 1,
+			profileSchemaVersion: 3,
+		});
+		const out = await run("model Qwen3.8-27B test --source vllm-local");
+		assert.match(out, /Agent Readiness: vllm-local\/Qwen3\.8-27B \(vLLM\) — READY/);
+		assert.match(out, /\[PASS\] tool-calling:/);
+		assert.match(out, /\[PASS\] thinking-control:/);
+		assert.match(out, /\[PASS\] kv-cache: Cache hit 82% \(180\/220 tok\)/);
+
+		// Idle llama-swap member prints L019 engine-start notice before running the explicit test.
+		const swapRun = await startWith({
+			name: "swap-vllm",
+			baseUrl: `${baseUrl}/upstream/vllm`,
+			serverType: "vLLM",
+			cachedModels: [{ id: "Qwen3.8-27B", owned_by: "vllm", root: "Qwen/Qwen3.8-27B", max_model_len: 131072 }],
+			lastScanned: 1,
+			profileSchemaVersion: 3,
+		});
+		const swapOut = await swapRun.run("model Qwen3.8-27B test");
+		assert.match(swapOut, /This test starts the llama-swap engine "vllm" and stops the engine that runs now\./);
+		assert.match(swapOut, /Agent Readiness: swap-vllm\/Qwen3\.8-27B \(vLLM\) — READY/);
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		saveProviders([]);
+	}
+});
+
+test("scan-local runs headlessly and formats output cleanly", { concurrency: false }, async () => {
+	saveProviders([]);
+	const h = harness();
+	await extension(h.api);
+	const command = h.commands.get("discover");
+	assert.ok(command);
+	const out = await captureConsole(async () => {
+		await command.handler("scan-local", context("print"));
+	});
+	assert.match(out, /(?:Found \d+ local server|No local inference servers found on standard localhost ports)/);
+});
+
+test("thinking_level_select emits a soft one-time-per-session KV prefix notice for token-0 families", { concurrency: false }, async () => {
+	const provider: DiscoveredProvider = {
+		name: "token0-test",
+		baseUrl: "http://127.0.0.1:1",
+		serverType: "oMLX",
+		cachedModels: [
+			{ id: "Qwen3.8-27B", owned_by: "omlx", context_window: 262144, max_tokens: 32768 },
+			{ id: "DeepSeek-V4.1", owned_by: "omlx", context_window: 131072, max_tokens: 16384 },
+			{ id: "K2-Horizon-100B", owned_by: "omlx", context_window: 131072, max_tokens: 16384 },
+		],
+		lastScanned: 1,
+		profileSchemaVersion: 3,
+	};
+	await withSource(provider, async (h) => {
+		const onSessionStart = (h.eventHandlers.get("session_start") ?? [])[0];
+		const onSessionBeforeSwitch = (h.eventHandlers.get("session_before_switch") ?? [])[0];
+		const onThinkingSelect = (h.eventHandlers.get("thinking_level_select") ?? [])[0];
+		assert.ok(onSessionStart);
+		assert.ok(onSessionBeforeSwitch);
+		assert.ok(onThinkingSelect);
+
+		const notices: Array<{ msg: string; level: string }> = [];
+		const makeCtx = (
+			modelId: string,
+			thinkingLevel: string,
+			mode: "tui" | "print" = "tui",
+		) => ({
+			mode,
+			hasUI: mode === "tui",
+			model: { provider: "token0-test", id: modelId },
+			thinkingLevel,
+			ui: {
+				notify: (msg: string, level = "info") => notices.push({ msg, level }),
+				setStatus: () => {},
+			},
+		});
+
+		// Session start seeds initial level ("off"); no notice yet.
+		onSessionStart({ type: "session_start", reason: "startup" }, makeCtx("Qwen3.8-27B", "off"));
+		assert.equal(notices.length, 0);
+
+		// Same level -> no notice.
+		onThinkingSelect({ type: "thinking_level_select", level: "off", previousLevel: "off" }, makeCtx("Qwen3.8-27B", "off"));
+		assert.equal(notices.length, 0);
+
+		// First actual level change on Qwen3.8-27B -> emits notice once.
+		onThinkingSelect({ type: "thinking_level_select", level: "high", previousLevel: "off" }, makeCtx("Qwen3.8-27B", "high"));
+		assert.deepEqual(notices, [
+			{ msg: "Note: changing thinking level re-prefills the KV prefix on Qwen 3.8.", level: "info" },
+		]);
+
+		// Second level change on same model in same session -> suppressed.
+		onThinkingSelect({ type: "thinking_level_select", level: "low", previousLevel: "high" }, makeCtx("Qwen3.8-27B", "low"));
+		assert.equal(notices.length, 1);
+
+		// New token-0 family (DeepSeek-V4.1) in print mode (hasUI: false) -> suppressed.
+		onThinkingSelect({ type: "thinking_level_select", level: "high", previousLevel: "low" }, makeCtx("DeepSeek-V4.1", "high", "print"));
+		assert.equal(notices.length, 1);
+
+		// DeepSeek-V4.1 in TUI mode -> notifies once.
+		onThinkingSelect({ type: "thinking_level_select", level: "low", previousLevel: "high" }, makeCtx("DeepSeek-V4.1", "low", "tui"));
+		assert.equal(notices.length, 2);
+		assert.match(notices[1]!.msg, /Note: changing thinking level re-prefills the KV prefix on DeepSeek/);
+
+		// Suffix-only family (K2-Horizon) -> never notifies.
+		onThinkingSelect({ type: "thinking_level_select", level: "high", previousLevel: "off" }, makeCtx("K2-Horizon-100B", "high", "tui"));
+		assert.equal(notices.length, 2);
+
+		// session_before_switch clears the guard -> next change on Qwen3.8-27B notifies again.
+		onSessionBeforeSwitch({ type: "session_before_switch" }, makeCtx("Qwen3.8-27B", "low", "tui"));
+		onThinkingSelect({ type: "thinking_level_select", level: "xhigh", previousLevel: "low" }, makeCtx("Qwen3.8-27B", "xhigh", "tui"));
+		assert.equal(notices.length, 3);
+	});
+});

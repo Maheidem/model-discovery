@@ -1235,3 +1235,176 @@ test("Splash: GET /status named-template later_system dict and 404 -> none fallb
 		await close();
 	}
 });
+
+// ---------------------------------------------------------------------------
+// vLLM & SGLang: detection, /version, /get_server_info, and uvicorn fallback
+// ---------------------------------------------------------------------------
+
+test("detectServerType detects vLLM and SGLang via headers, owned_by, and vLLM root+max_model_len", () => {
+	assert.equal(detectServerType(new Headers({ server: "vllm/0.11.0" }), []), "vLLM");
+	assert.equal(detectServerType(new Headers({ server: "SGLang/0.4.6" }), []), "SGLang");
+	assert.equal(detectServerType(new Headers({}), [{ id: "Qwen/Qwen3-32B", owned_by: "vLLM" }]), "vLLM");
+	assert.equal(detectServerType(new Headers({}), [{ id: "Qwen/Qwen3-32B", owned_by: "SGLang" }]), "SGLang");
+	// vLLM body signature: root + max_model_len (even if model id contains ":" or owned_by is custom)
+	assert.equal(
+		detectServerType(new Headers({}), [{ id: "org/model:rev1", owned_by: "system", root: "/models/qwen", max_model_len: 65536 }]),
+		"vLLM",
+	);
+	// Splash / oMLX / Basalt win over root+max_model_len
+	assert.equal(
+		detectServerType(new Headers({}), [{ id: "m", owned_by: "splash", root: "m", max_model_len: 65536 }]),
+		"Splash",
+	);
+	assert.equal(
+		detectServerType(new Headers({}), [{ id: "m", owned_by: "omlx", root: "m", max_model_len: 65536 }]),
+		"oMLX",
+	);
+	assert.equal(
+		detectServerType(new Headers({}), [{ id: "m", basalt: { kv: "int8" }, root: "m", max_model_len: 65536 }]),
+		"Basalt",
+	);
+});
+
+test("vLLM direct: /version confirms vLLM and records engineVersion; 404 yields none", async () => {
+	const seenAuth: Array<string | undefined> = [];
+	const { url, close } = await jsonServer({
+		"/v1/models": {
+			object: "list",
+			data: [{ id: "Qwen/Qwen3-32B", owned_by: "vllm", root: "Qwen/Qwen3-32B", max_model_len: 131072 }],
+		},
+		"/version": (req: IncomingMessage) => {
+			seenAuth.push(req.headers.authorization);
+			return { version: "0.11.2" };
+		},
+	});
+	try {
+		const scan = await fetchModels(url, "vllm-token");
+		assert.equal(scan.serverType, "vLLM");
+		assert.equal(scan.enrichment, "ok");
+		const cfg = extractModelConfig(scan.models[0]);
+		assert.equal(cfg.serverType, "vLLM");
+		assert.equal(cfg.contextWindow, 131072);
+		assert.equal(cfg.cache?.engineVersion, "0.11.2");
+		assert.deepEqual(seenAuth, ["Bearer vllm-token"]);
+	} finally {
+		await close();
+	}
+
+	// 404 on /version -> enrichment "none"
+	const missing = await jsonServer({
+		"/v1/models": { object: "list", data: [{ id: "Qwen/Qwen3-32B", owned_by: "vllm", max_model_len: 65536 }] },
+	});
+	try {
+		const scan = await fetchModels(missing.url);
+		assert.equal(scan.serverType, "vLLM");
+		assert.equal(scan.enrichment, "none");
+		assert.equal(extractModelConfig(scan.models[0]).contextWindow, 65536);
+	} finally {
+		await missing.close();
+	}
+});
+
+test("SGLang direct: /get_server_info records version, runtime context_length, max_total_num_tokens, and disable_radix_cache", async () => {
+	const { url, close } = await jsonServer({
+		"/v1/models": {
+			object: "list",
+			data: [{ id: "Qwen/Qwen3-32B", owned_by: "sglang" }],
+		},
+		"/get_server_info": {
+			sglang_version: "0.4.6.post1",
+			context_length: 98304,
+			disable_radix_cache: true,
+			max_total_num_tokens: 262144,
+		},
+	});
+	try {
+		const scan = await fetchModels(url);
+		assert.equal(scan.serverType, "SGLang");
+		assert.equal(scan.enrichment, "ok");
+		const cfg = extractModelConfig(scan.models[0]);
+		assert.equal(cfg.serverType, "SGLang");
+		assert.equal(cfg.contextWindow, 98304);
+		assert.equal(cfg.cache?.engineVersion, "0.4.6.post1");
+		assert.equal(cfg.cache?.sglangRadixCacheDisabled, true);
+		assert.equal(cfg.cache?.sglangMaxTotalTokens, 262144);
+	} finally {
+		await close();
+	}
+
+	// 404 on /get_server_info -> enrichment "none"
+	const missing = await jsonServer({
+		"/v1/models": { object: "list", data: [{ id: "Qwen/Qwen3-32B", owned_by: "sglang" }] },
+	});
+	try {
+		const scan = await fetchModels(missing.url);
+		assert.equal(scan.serverType, "SGLang");
+		assert.equal(scan.enrichment, "none");
+	} finally {
+		await missing.close();
+	}
+});
+
+test("Server: uvicorn generic fallback confirms vLLM via /version and SGLang via /get_server_info", async () => {
+	const uvicornServer = async (routes: Record<string, unknown>) => {
+		const server: Server = createServer((req, res) => {
+			const body = routes[req.url ?? ""];
+			if (body === undefined) {
+				res.writeHead(404, { "Content-Type": "application/json", Server: "uvicorn" });
+				res.end(JSON.stringify({ detail: "Not Found" }));
+				return;
+			}
+			res.writeHead(200, { "Content-Type": "application/json", Server: "uvicorn" });
+			res.end(JSON.stringify(body));
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const { port } = server.address() as AddressInfo;
+		return {
+			url: `http://127.0.0.1:${port}`,
+			close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+		};
+	};
+
+	// 1. uvicorn + /version -> confirmed vLLM
+	const vllmSrv = await uvicornServer({
+		"/v1/models": { object: "list", data: [{ id: "my-model", owned_by: "custom" }] },
+		"/version": { version: "0.10.2" },
+	});
+	try {
+		const scan = await fetchModels(vllmSrv.url);
+		assert.equal(scan.serverType, "vLLM");
+		assert.equal(scan.enrichment, "ok");
+		assert.equal(extractModelConfig(scan.models[0]).cache?.engineVersion, "0.10.2");
+	} finally {
+		await vllmSrv.close();
+	}
+
+	// 2. uvicorn + 404 /version + /get_server_info -> confirmed SGLang
+	const sglangSrv = await uvicornServer({
+		"/v1/models": { object: "list", data: [{ id: "my-model", owned_by: "custom" }] },
+		"/get_server_info": { version: "0.4.5", context_length: 65536, disable_radix_cache: false },
+	});
+	try {
+		const scan = await fetchModels(sglangSrv.url);
+		assert.equal(scan.serverType, "SGLang");
+		assert.equal(scan.enrichment, "ok");
+		const cfg = extractModelConfig(scan.models[0]);
+		assert.equal(cfg.serverType, "SGLang");
+		assert.equal(cfg.contextWindow, 65536);
+		assert.equal(cfg.cache?.engineVersion, "0.4.5");
+		assert.equal(cfg.cache?.sglangRadixCacheDisabled, undefined);
+	} finally {
+		await sglangSrv.close();
+	}
+
+	// 3. Plain uvicorn (neither /version nor /get_server_info) stays OpenAI-compatible with "none"
+	const genericSrv = await uvicornServer({
+		"/v1/models": { object: "list", data: [{ id: "plain-model", owned_by: "custom" }] },
+	});
+	try {
+		const scan = await fetchModels(genericSrv.url);
+		assert.equal(scan.serverType, "OpenAI-compatible");
+		assert.equal(scan.enrichment, "none");
+	} finally {
+		await genericSrv.close();
+	}
+});

@@ -115,7 +115,20 @@ test("preset defaults and families update parse", () => {
 	ck(parseDiscoverArgs("families update"), { kind: "families-update" });
 	assert.equal(parseDiscoverArgs("families").kind, "invalid");
 	const top = (completeDiscoverArgs("", ["local"]) ?? []).map((c) => c.value);
-	for (const expected of ["families update", "preset defaults ", "preset defaults local "]) {
+	for (const expected of ["families update", "scan-local", "preset defaults ", "preset defaults local "]) {
 		assert.ok(top.includes(expected), `completions must include "${expected}"`);
 	}
+});
+
+test("scan-local and model test verbs parse cleanly", () => {
+	ck(parseDiscoverArgs("scan-local"), { kind: "scan-local" });
+	ck(parseDiscoverArgs("scan local"), { kind: "scan-local" });
+	ck(parseDiscoverArgs("model qwen3-32b test"), { kind: "model-test", modelId: "qwen3-32b" });
+	ck(parseDiscoverArgs("model qwen3-32b test --source local"), {
+		kind: "model-test",
+		modelId: "qwen3-32b",
+		source: "local",
+	});
+	assert.equal(parseDiscoverArgs("model qwen3-32b test --source").kind, "invalid");
+	assert.equal(parseDiscoverArgs("model qwen3-32b test extra").kind, "invalid");
 });

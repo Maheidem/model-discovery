@@ -836,3 +836,143 @@ export function expandAdaptiveProfileRouters<T extends ProfileCapableModel>(
 	}
 	return { models, routerCount, warnings, runtimeRoutes };
 }
+
+// ---------------------------------------------------------------------------
+// 1-click preset recipes for coding agents
+// ---------------------------------------------------------------------------
+
+export type PresetRecipeId = "strict-json" | "fast-subagent" | "deep-architect";
+
+export interface PresetRecipe {
+	id: PresetRecipeId;
+	label: string;
+	description: string;
+}
+
+export const PRESET_RECIPES: readonly PresetRecipe[] = [
+	{
+		id: "strict-json",
+		label: "Strict JSON",
+		description: "Low temperature (0.2) with thinking off for deterministic structured output and tool calls.",
+	},
+	{
+		id: "fast-subagent",
+		label: "Fast Subagent",
+		description: "Thinking off (or lowest effort) for quick, low-latency subagent turns.",
+	},
+	{
+		id: "deep-architect",
+		label: "Deep Architect",
+		description: "Highest supported thinking effort with reasoning preserved when supported.",
+	},
+];
+
+function uniquePresetSlug(baseSlug: string, existingSlugs: readonly string[]): string {
+	const taken = new Set(existingSlugs);
+	if (!taken.has(baseSlug)) return baseSlug;
+	for (let suffix = 2; ; suffix++) {
+		const candidate = `${baseSlug}-${suffix}`;
+		if (!taken.has(candidate)) return candidate;
+	}
+}
+
+function cloneValidSampling(sampling: ProfileSampling | undefined): ProfileSampling | undefined {
+	if (!sampling) return undefined;
+	const cleaned: ProfileSampling = {};
+	if (sampling.temperature !== undefined) cleaned.temperature = sampling.temperature;
+	if (sampling.topP !== undefined) cleaned.topP = sampling.topP;
+	if (sampling.topK !== undefined) cleaned.topK = sampling.topK;
+	if (sampling.minP !== undefined) cleaned.minP = sampling.minP;
+	if (sampling.repetitionPenalty !== undefined) cleaned.repetitionPenalty = sampling.repetitionPenalty;
+	if (sampling.presencePenalty !== undefined) cleaned.presencePenalty = sampling.presencePenalty;
+	if (sampling.frequencyPenalty !== undefined) cleaned.frequencyPenalty = sampling.frequencyPenalty;
+	if (Object.keys(cleaned).length === 0) return undefined;
+	return validateProfileSampling(cleaned) === null ? cleaned : undefined;
+}
+
+function lowestAcceptedEffort(efforts: readonly string[]): string | undefined {
+	if (efforts.length === 0) return undefined;
+	if (efforts.includes("none")) return "none";
+	const scale: readonly string[] = KNOWN_REASONING_EFFORTS;
+	let best = efforts[0];
+	let bestIdx = scale.indexOf(best);
+	for (const effort of efforts.slice(1)) {
+		const idx = scale.indexOf(effort);
+		if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+			best = effort;
+			bestIdx = idx;
+		}
+	}
+	return best;
+}
+
+function highestAcceptedEffort(efforts: readonly string[]): string | undefined {
+	const active = efforts.filter((effort) => effort !== "none");
+	if (active.length === 0) return undefined;
+	const scale: readonly string[] = KNOWN_REASONING_EFFORTS;
+	let best = active[active.length - 1];
+	let bestIdx = scale.indexOf(best);
+	for (const effort of active) {
+		const idx = scale.indexOf(effort);
+		if (idx !== -1 && (bestIdx === -1 || idx > bestIdx)) {
+			best = effort;
+			bestIdx = idx;
+		}
+	}
+	return best;
+}
+
+function lowThinkingKwargs(controls: ThinkingControls | undefined): ChatTemplateKwargs | undefined {
+	if (controls === undefined) return { enable_thinking: false };
+	if (controls.toggle) return { enable_thinking: false };
+	const lowest = lowestAcceptedEffort(controls.efforts);
+	if (lowest !== undefined) return { reasoning_effort: lowest };
+	return undefined;
+}
+
+function deepThinkingKwargs(controls: ThinkingControls | undefined): ChatTemplateKwargs | undefined {
+	if (controls === undefined) return { enable_thinking: true, reasoning_effort: "high" };
+	const kwargs: ChatTemplateKwargs = {};
+	if (controls.toggle) kwargs.enable_thinking = true;
+	const highest = highestAcceptedEffort(controls.efforts);
+	if (highest !== undefined) kwargs.reasoning_effort = highest;
+	if (controls.preserveThinking === true && (controls.toggle || highest !== undefined)) {
+		kwargs.preserve_thinking = true;
+	}
+	return Object.keys(kwargs).length > 0 ? kwargs : undefined;
+}
+
+/**
+ * Build a ready-to-save `ModelProfile` from a named coding-agent recipe, tailored
+ * to the model's `ThinkingControls` and guaranteed to allocate a free slug and
+ * pass `validateModelProfile(profile, controls) === null`.
+ */
+export function buildRecipePreset(
+	recipeId: PresetRecipeId,
+	controls: ThinkingControls | undefined,
+	existingSlugs: readonly string[],
+	fallbackSampling?: ProfileSampling,
+): ModelProfile {
+	const slug = uniquePresetSlug(recipeId, existingSlugs);
+	let sampling: ProfileSampling;
+	let chatTemplateKwargs: ChatTemplateKwargs | undefined;
+
+	if (recipeId === "strict-json") {
+		sampling = { temperature: 0.2, topP: 0.9 };
+		chatTemplateKwargs = lowThinkingKwargs(controls);
+	} else if (recipeId === "fast-subagent") {
+		sampling = cloneValidSampling(fallbackSampling) ?? { temperature: 0.6, topP: 0.85 };
+		chatTemplateKwargs = lowThinkingKwargs(controls);
+	} else {
+		sampling = cloneValidSampling(fallbackSampling) ?? { temperature: 1.0, topP: 0.95 };
+		chatTemplateKwargs = deepThinkingKwargs(controls);
+	}
+
+	const profile: ModelProfile = {
+		slug,
+		...(chatTemplateKwargs ? { chatTemplateKwargs } : {}),
+		sampling,
+		exposeAsModel: true,
+	};
+	return profile;
+}

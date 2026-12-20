@@ -1,7 +1,7 @@
 import type { SelectItem } from "@earendil-works/pi-tui";
 import type { FamilyRegistry } from "./families.ts";
 import { loadBundledFamilies } from "./family-store.ts";
-import { contextLimitWarning, isModelHidden, resolveModel } from "./model-plan.ts";
+import { agentContextWarning, contextLimitWarning, isModelHidden, resolveModel } from "./model-plan.ts";
 import { extractModelConfig, redactSecret, type DoctorCacheTelemetry, type ModelConfig } from "./providers.ts";
 import { STORAGE_PATH, getInvalidModelProfiles, getStorageDiagnostic, type DiscoveredProvider } from "./storage.ts";
 
@@ -144,15 +144,25 @@ function getBundledRegistry(): FamilyRegistry {
 	return cachedBundledRegistry;
 }
 
-function isToken0EffortFamily(familyId: string): boolean {
-	return (
-		familyId === "qwen3.8" ||
-		familyId === "qwen4" ||
-		familyId === "gemma4" ||
-		familyId === "muse-glimmer-1.5" ||
-		familyId === "mistral5-nemochonk" ||
-		familyId.startsWith("inkling")
-	);
+const TOKEN0_EFFORT_FAMILIES: ReadonlySet<string> = new Set([
+	"qwen3.8",
+	"qwen4",
+	"gemma4",
+	"muse-glimmer-1.5",
+	"mistral5-nemochonk",
+	"deepseek-v4.1",
+	"deepseek-v4",
+	"glm-5.3",
+	"glm-5.2",
+	"gpt-oss",
+	"minimax-m3.1",
+	"minimax-m3",
+	"kimi-k3",
+	"mistral-small-4",
+]);
+
+export function isToken0EffortFamily(familyId: string): boolean {
+	return TOKEN0_EFFORT_FAMILIES.has(familyId) || familyId.startsWith("inkling");
 }
 
 function parseSemver(version: string): [number, number, number] | null {
@@ -248,6 +258,10 @@ function formatTelemetryLines(telemetry: DoctorCacheTelemetry): string[] {
 					parts.push(`warning: thermal ${entry.thermalState}`);
 				}
 			}
+		} else if (entry.engine === "vLLM" || entry.engine === "SGLang") {
+			if (entry.cacheHitPct !== undefined) parts.push(`prefix cache hit ${Number(entry.cacheHitPct.toFixed(1))}%`);
+			if (entry.kvUsagePct !== undefined) parts.push(`KV cache usage ${Number(entry.kvUsagePct.toFixed(1))}%`);
+			if (entry.runningRequests !== undefined) parts.push(`running ${entry.runningRequests}`);
 		}
 		if (parts.length > 0) lines.push(`${prefix}: ${parts.join(" · ")}`);
 	}
@@ -393,6 +407,28 @@ function formatModelCacheLine(serverType: string, config: ModelConfig): string |
 		return info.length > 0 ? `${config.id}: cache · ${info.join(" · ")}` : null;
 	}
 
+	if (serverType === "vLLM") {
+		const info: string[] = [];
+		if (cache.engineVersion) info.push(`vLLM ${cache.engineVersion}`);
+		return info.length > 0 ? `${config.id}: cache · ${info.join(" · ")}` : null;
+	}
+
+	if (serverType === "SGLang") {
+		const warnings: string[] = [];
+		const info: string[] = [];
+		if (cache.sglangRadixCacheDisabled === true) {
+			warnings.push("disable_radix_cache=true (RadixAttention prefix caching disabled)");
+		}
+		if (cache.engineVersion) info.push(`SGLang ${cache.engineVersion}`);
+		if (cache.sglangMaxTotalTokens !== undefined) {
+			info.push(`KV pool ${cache.sglangMaxTotalTokens.toLocaleString("en-US")} tok`);
+		}
+		if (warnings.length > 0) {
+			return `${config.id}: cache warning · ${warnings.join(" · ")}${info.length > 0 ? ` · ${info.join(" · ")}` : ""}`;
+		}
+		return info.length > 0 ? `${config.id}: cache · ${info.join(" · ")}` : null;
+	}
+
 	return null;
 }
 
@@ -450,6 +486,8 @@ export function buildDiagnosticsLines(
 				const cacheLine = formatModelCacheLine(effectiveServerType, config);
 				if (cacheLine) lines.push(`  ${redactSecret(cacheLine, provider.apiKey)}`);
 				const resolved = resolveModel(provider, config, registry, effectiveServerType);
+				const ctxWarn = agentContextWarning(resolved);
+				if (ctxWarn) lines.push(`  ${config.id}: ${ctxWarn}`);
 				if (
 					!resolved.hidden &&
 					resolved.family &&

@@ -1,0 +1,47 @@
+{
+  "id": "minimax-m2",
+  "label": "MiniMax M2",
+  "sources": [
+    "https://huggingface.co/MiniMaxAI/MiniMax-M2",
+    "https://huggingface.co/MiniMaxAI/MiniMax-M2.5",
+    "https://huggingface.co/MiniMaxAI/MiniMax-M2.7",
+    "https://huggingface.co/MiniMaxAI/MiniMax-M2.5/raw/main/chat_template.jinja",
+    "https://unsloth.ai/docs/models/tutorials/minimax-m25.md",
+    "https://unsloth.ai/docs/models/tutorials/minimax-m27.md"
+  ],
+  "match": [
+    "minimax[-_ ]?m2(?:[._]\\d)?(?!\\d)"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 196608
+  },
+  "variants": [
+    {
+      "match": [
+        "m2[._]7"
+      ],
+      "capabilities": {
+        "contextWindow": 204800
+      }
+    }
+  ],
+  "sampling": {
+    "off": {
+      "temperature": 1,
+      "topP": 0.95,
+      "topK": 40
+    },
+    "on": {
+      "temperature": 1,
+      "topP": 0.95,
+      "topK": 40
+    }
+  },
+  "notes": {
+    "thinking": "Always-thinking models (M2, M2.1, M2.5, M2.7): official chat_template.jinja unconditionally opens <think> with no enable_thinking toggle or reasoning_effort.",
+    "sampling": "Official cards, generation_config.json, and Unsloth guides agree across M2/M2.1/M2.5/M2.7: temperature=1.0, top_p=0.95, top_k=40 (Unsloth also suggests repeat_penalty=1.0 and min_p=0.01 for llama.cpp)."
+  }
+}

@@ -1,71 +1,109 @@
-# vLLM
+# vLLM (`vllm serve`)
 
-- **Source:** docs.vllm.ai — "OpenAI-Compatible Server" (latest, researched 2026-08-28)
-- **Default port:** 8000 (`vllm serve <model>`) · GPU-first (CUDA/ROCm/XPU), datacenter scale
-- **The most OpenAI-faithful local server** — also the one local users run for big models
+- **Source:** Official vLLM OpenAI-Compatible Server documentation (`docs.vllm.ai`, updated `2026-12-19`).
+- **Default port:** `8000` (`vllm serve <model>`, configurable with `--port`).
+- **Purpose:** GPU-first serving engine (CUDA/ROCm/XPU) with PagedAttention, automatic prefix caching, structured outputs, tool calling, and Prometheus observability.
 
 ## Detection
 
-- `Server` header contains `vllm` → `"vLLM"` (works today)
-- `owned_by: "vllm"` fallback on `/v1/models` (works today)
+- `Server` header containing `vllm` -> `"vLLM"`.
+- `/v1/models` body fingerprints (work behind proxies that strip `Server` headers):
+  - `owned_by: "vllm"` (case-insensitive) -> `"vLLM"`.
+  - Both `root` (non-empty string) and `max_model_len` (positive number) on a `/v1/models` entry, checked after `oMLX`, `Basalt`, `Splash`, `llama-swap`, and `MTPLX` -> `"vLLM"`.
+- **Generic `Server: uvicorn` fallback:** when `/v1/models` returns `Server: uvicorn` without an explicit engine marker, `enrichModels()` probes read-only `GET /version`. A JSON object with a non-empty `version` string confirms `"vLLM"` and updates the scan `serverType`.
+- **Behind a mixed `llama-swap` source:**
+  - `GET /running` is checked first (fail closed; idle members receive zero requests).
+  - Ready `vLLM` members are probed via `/upstream/<member>/v1/models` and `/upstream/<member>/version`.
+  - Unloaded members use `meta.llamaswap` cold metadata (`server_type: "vllm"` normalizes to `"vLLM"`) or member-name inference without waking the engine.
 
 ## Model discovery
 
-### `GET /v1/models`
+### `GET /v1/models` (OpenAI layer)
 
-Standard OpenAI shape — `id` (served model name), `object`, `created`, `owned_by`.
-**No context window, no modality info.** The extension then uses the source default, then the family file, then 128000.
+Typical response shape:
 
-- Context is a **server-startup** value (`--max-model-len`), not per-model metadata.
-- Some builds expose a non-OpenAI `/get_model_info` endpoint (legacy; reports
-  `max_model_len`, etc.) — **verify at runtime before relying on it.**
-- **Gap #2.**
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "Qwen/Qwen3-32B",
+      "object": "model",
+      "created": 1734614400,
+      "owned_by": "vllm",
+      "root": "Qwen/Qwen3-32B",
+      "max_model_len": 131072
+    }
+  ]
+}
+```
 
-### Other discovery/ops endpoints (OpenAI-compat layer)
+- `max_model_len` provides the active runtime context window (`--max-model-len`). When omitted, the extension falls back to the source default, the family file, and then `128000`.
+- `architecture.input_modalities` is read when present to detect image input.
 
-`/v1/completions`, `/v1/chat/completions`, `/v1/embeddings`, `/v1/audio/...` (TTS on
-supported builds), `/v1/score`, `/v1/tokenize`, `/v1/detokenize`. The exact supported set
-varies by version — the docs list them under "Supported APIs".
+### `GET /version` (native enrichment endpoint)
 
-## Inference
+Read-only endpoint returning the running vLLM version:
 
-### `POST /v1/chat/completions`
+```json
+{
+  "version": "0.11.0"
+}
+```
 
-- Full OpenAI parameter set **except** `user` (ignored) and `image_url.detail` (unsupported)
-- Vision **and audio** input supported (multimodal models)
-- `parallel_tool_calls: false` → at most one tool call per response (default `true`)
-- Extra sampling parameters (all accepted at top level):
+- Stores `cache.engineVersion` and confirms `serverType: "vLLM"`.
+- A missing endpoint (`404` / `405` / `501`) returns enrichment `"none"`, not `"failed"`, and never throws.
 
-| Field | Notes |
+## Inference (`POST /v1/chat/completions`)
+
+### Sampling fields
+
+| Field | Wire behavior on vLLM |
 | --- | --- |
-| `top_k` | int |
-| `min_p` | float — **plugin's minP maps directly** |
-| `repetition_penalty` | float — **plugin's wire key for vLLM is correct** |
-| `seed`, `stop`, `ignore_eos` | |
-| `logprobs`, `top_logprobs`, `logprob_token_ids` | |
-| `bad_words` | `[]` default |
-| `vllm_xargs` | free-form dict passthrough |
-| `structured_outputs` | schema-constrained generation |
-| `guided_decoding` | legacy name for the above |
+| `temperature`, `top_p`, `presence_penalty`, `frequency_penalty` | Standard OpenAI sampling fields. |
+| `top_k`, `min_p` | Accepted directly on the OpenAI endpoint. |
+| `repetition_penalty` | **Accepted.** Selected by `repetitionPenaltyKeyForServer("vLLM")`. |
+| `store`, `prompt_cache_key`, `prompt_cache_retention` | Cloud-only fields; disabled by `localModelCompat("vLLM")`. |
 
-### `POST /v1/completions`
+### Thinking controls
 
-Same extras; **`suffix` not supported** (llama.cpp and Ollama support it).
+- Server flag `--reasoning-parser <name>` (for example `qwen3`, `deepseek_r1`) splits reasoning tokens into `message.reasoning_content` / `delta.reasoning_content`.
+- Thinking controls are sent through `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`) when the matched model family or user preset specifies them.
+- `preserveThinkingKeyForServer("vLLM")` returns `"preserve_thinking"`.
 
-### Reasoning models
+### Adapter `compat`
 
-- Server flag: `--reasoning-parser <name>` (e.g. `qwen3`, `deepseek_r1`, …) → the response
-  gets `message.reasoning_content` / `delta.reasoning_content`
-- Top-level **`reasoning_effort`** is supported (maps to the template)
-- The parser must match the model family — mismatched parser = garbled reasoning split
+`localModelCompat("vLLM", userCompat)` disables cloud-only fields and session affinity headers:
 
-## Gaps / tuning work
+- `supportsStore: false`
+- `supportsLongCacheRetention: false`
+- `promptCacheKeyMode: "disabled"`
+- `sendSessionAffinityHeaders: false`
+- `supportsMidConvoSystemMessages: false`
+- `supportsMidConvoToolAdditions: false`
 
-1. **Context window**: try `GET /get_model_info` (if present) for `max_model_len`;
-   otherwise keep 128000 fallback + TUI override. vLLM users typically know their
-   `--max-model-len`, so the existing per-model override covers it.
-2. **Thinking**: when the probe detects `reasoning_content` support (or the user toggles it),
-   set `supportsReasoningEffort: true` like oMLX — but only *after* verifying the parser is
-   configured (an unconfigured parser returns raw text).
-3. Sampling surface is the richest of the bunch (`min_p`, `top_k`, `repetition_penalty`,
-   `bad_words`) — the plugin's profile fields map 1:1, no work needed.
+Explicit user `compat` overrides always take precedence.
+
+## KV caching and `/discover doctor` telemetry
+
+### Passive scan metadata
+
+- Records `cache.engineVersion` from `GET /version` and displays `vLLM <version>` in `/discover doctor`.
+
+### Live Prometheus telemetry (`GET /metrics`)
+
+`/discover doctor` queries read-only `GET /metrics` (2 s timeout, optional `Authorization: Bearer <key>`, zero external parser dependencies, never throws, strict fail-closed `GET /running` check behind `/upstream/<member>` and mixed `llama-swap`):
+
+| Prometheus metric | Doctor field | Notes |
+| --- | --- | --- |
+| `vllm:prefix_cache_hits_total` and `vllm:prefix_cache_queries_total` | `cacheHitPct` | Primary V1 calculation: `(hits / queries) * 100` (summed across label series). |
+| `vllm:gpu_prefix_cache_hit_rate` | `cacheHitPct` | V0 fallback when V1 counters are absent or zero queries; ignores negative sentinel values. |
+| `vllm:kv_cache_usage_perc` or `vllm:gpu_cache_usage_perc` | `kvUsagePct` | Normalized from `[0, 1]` ratio to `%` (averaged across series). |
+| `vllm:num_requests_running` | `runningRequests` | Summed across series. |
+
+## Support status
+
+- **Direct `vllm serve` (`http://host:8000` or `/upstream/<member>`):** detected as `"vLLM"`, enriched via `GET /version`, and monitored via Prometheus `GET /metrics`.
+- **Generic `Server: uvicorn` proxy:** confirmed automatically via `GET /version`.
+- **Mixed `llama-swap` root:** detected and probed only when `/running` reports the member as `ready`.
+- **Wire contract:** `repetition_penalty`, `chat_template_kwargs`, cloud-leak-free `localModelCompat`, and live doctor telemetry.

@@ -78,6 +78,7 @@ const AVAILABILITY: Record<HomeAvailability, { glyph: string; style: PanelValueS
 /** Global actions on Home — kept compact so Sources get most of the 23-row frame. */
 export const HOME_ACTION_ROWS: readonly PanelRow[] = [
 	{ key: "source:add", label: "Add source…", value: "+ endpoint URL", kind: "action" },
+	{ key: "source:scan-local", label: "Scan localhost…", value: "find local servers ›", kind: "action" },
 	{ key: "discover", label: "Re-scan all sources", value: "↻ refresh online sources", kind: "action" },
 	{ key: "doctor", label: "Diagnostics (Doctor)", value: "health & warnings ›", kind: "action" },
 	{ key: "configure-advanced", label: "Maintenance & Help…", value: "families, paths, CLI ›", kind: "action" },
@@ -85,6 +86,7 @@ export const HOME_ACTION_ROWS: readonly PanelRow[] = [
 
 /** Shortcut footer — fits the narrowest supported width (62 cols). */
 export const HOME_SHORTCUTS: readonly PanelShortcut[] = [
+	{ key: "s", label: "scan", action: "source:scan-local" },
 	{ key: "r", label: "rescan", action: "discover" },
 	{ key: "a", label: "add", action: "source:add" },
 	{ key: "d", label: "doctor", action: "doctor" },
@@ -138,7 +140,7 @@ export function homeSourceWindow(input: HomeSnapshotInput, rows = HOME_PANEL_ROW
 }
 
 function healthIdleMessage(sources: readonly HomeSourceInput[]): string {
-	if (!sources.length) return "no sources configured · press a to add one";
+	if (!sources.length) return "no sources configured · press s to scan localhost or a to add one";
 	const counts = {
 		ready: 0,
 		degraded: 0,
@@ -180,7 +182,7 @@ export function buildHomePanel(input: HomeSnapshotInput): BuiltHomePanel {
 		sourceSection.rows.push({
 			key: "source:none",
 			label: "No sources configured",
-			value: "press a to add one",
+			value: "press s to scan localhost or a to add one",
 			kind: "info",
 			valueStyle: "muted",
 		});
@@ -189,9 +191,22 @@ export function buildHomePanel(input: HomeSnapshotInput): BuiltHomePanel {
 		sourceSection.rows.push(...window.rows);
 	}
 
+	const actionRows = !input.sources.length
+		? [
+				{
+					key: "source:scan-local",
+					label: "Scan localhost…",
+					value: "find running local servers ›",
+					valueStyle: "accent" as const,
+					kind: "action" as const,
+				},
+				...HOME_ACTION_ROWS.filter((row) => row.key !== "source:scan-local").map((row) => ({ ...row })),
+			]
+		: HOME_ACTION_ROWS.map((row) => ({ ...row }));
+
 	const sections: PanelSection[] = [
 		sourceSection,
-		{ title: "Actions", rows: HOME_ACTION_ROWS.map((row) => ({ ...row })) },
+		{ title: "Actions", rows: actionRows },
 	];
 	const pageSuffix = window.pages > 1 ? ` · page ${window.page + 1}/${window.pages}` : "";
 	const snapshot = padToFrame(

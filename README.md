@@ -16,8 +16,10 @@ In Pi:
 
 ```text
 /discover                                 # open the interactive dashboard
+/discover scan-local                      # auto-discover running localhost servers
 /discover http://localhost:8080           # add a server directly (shorthand for source add)
 /discover http://192.168.1.50:8080        # LAN host (or authenticated oMLX at http://localhost:8123)
+/discover model <id> test                 # smoke-test tool calling, thinking control & KV cache
 /model                                    # pick any registered model and cycle thinking levels
 ```
 
@@ -40,7 +42,9 @@ Prefer the masked `/discover` UI or `--key-from-env` for API keys so credentials
 | **llama-swap** ([doc](docs/providers/README.md)) | `/running` (fail-closed), ready `/upstream/<member>/*`, cold `meta.llamaswap` | Underlying engine keys per model (supports mixed Basalt + llama.cpp) | Per-model engine compat; never wakes idle members in background |
 | **Ollama** ([doc](docs/providers/ollama.md)) | `/api/ps` (loaded ctx), `/api/tags` (`capabilities`), `/api/show` fallback | Top-level `reasoning_effort` (`none`–`high`); OpenAI sampling only | Cloud cache keys off; loaded-vs-max context warnings |
 | **LM Studio** ([doc](docs/providers/lm-studio.md)) | `/api/v0/models` + `/api/v1/models` (loaded ctx, `capabilities.reasoning`, hides helpers) | Top-level `reasoning_effort` (`none`–`xhigh`) + `repeat_penalty` | Cloud cache keys off (stops `prompt_cache_retention` warnings) |
-| **Generic OpenAI** ([vLLM](docs/providers/vllm.md), [SGLang](docs/providers/sglang.md), [other](docs/providers/other.md)) | `/v1/models` (`max_model_len`, `architecture`, MTPLX `capability`) | `chat_template_kwargs` + `repetition_penalty` | Cloud cache keys off + schema repair on local/private hosts |
+| **vLLM** ([doc](docs/providers/vllm.md)) | `/version` (`engineVersion`), `/v1/models` (`max_model_len`, `root`); `/metrics` Prometheus prefix-cache & KV telemetry in `doctor` | `chat_template_kwargs` + `repetition_penalty` | Cloud cache keys off + deterministic schema repair |
+| **SGLang** ([doc](docs/providers/sglang.md)) | `/get_server_info` (`engineVersion`, `context_length`, RadixAttention status); `/metrics` Prometheus cache telemetry in `doctor` | `chat_template_kwargs` + `repetition_penalty` | Cloud cache keys off + schema repair; warns if `disable_radix_cache=true` |
+| **Generic OpenAI** ([other](docs/providers/other.md)) | `/v1/models` (`max_model_len`, `architecture`, MTPLX `capability`) | `chat_template_kwargs` + `repetition_penalty` | Cloud cache keys off + schema repair on local/private hosts |
 
 Per-model fields resolve in strict priority order: **user override → server report → source default** (context/max tokens) **→ family file → fallback** (`128000` ctx / `16384` max tokens). Non-chat models (embeddings, STT/TTS, rerankers, draft/assistant helpers) stay hidden from `/model` unless explicitly unhidden.
 
@@ -50,27 +54,20 @@ Every registered base model (`<model>`) is **already adaptive** across Pi's seve
 
 - **Server truth wins:** When Ollama, LM Studio, Basalt, or Splash reports no thinking capability, the model stays `off`-only with family sampling and never sends thinking fields.
 - **Auto-healing stored presets:** If a model's family changes or a stored preset sends a thinking value the server now rejects, stored presets and routing are rewritten safely on registration while preserving valid custom presets.
-- **Customize anytime:** Open **Custom presets & aliases…** (or run `/discover preset defaults`) to copy family presets into your config, create fixed `<model>@<slug>` aliases, or map a custom `<model>@adaptive` router. Toggle **Adaptive defaults** off (`defaults off`) to revert a base model to switch-only behavior.
+- **Customize anytime:** Open **Custom presets & aliases…** (or run `/discover preset defaults`) to copy family presets into your config, create 1-click coding-agent presets from **Create from recipe…** (`Strict JSON / Deterministic`, `Fast Subagent`, `Deep Coding / Architect`), create fixed `<model>@<slug>` aliases, or map a custom `<model>@adaptive` router. Toggle **Adaptive defaults** off (`defaults off`) to revert a base model to switch-only behavior.
 
-**15 bundled families** (`families/index.json` — see [docs/model-families.md](docs/model-families.md) for full sampling tables and sources):
+**38 bundled families** (`families/index.json`, rev 6 — see [docs/model-families.md](docs/model-families.md) for the complete 38-family table, sampling defaults, and template sources):
 
-| Family ID | Models | Thinking Controls | Vision | Fallback Ctx |
-| --- | --- | --- | --- | --- |
-| `qwen4` | Qwen 4 (35B-A3B) | Toggle + `low`, `high`, `xhigh` (`preserve_thinking`) | Yes | 262,144 |
-| `qwen3.8` | Qwen 3.8 (27B, Flash) | Toggle + `low`, `medium`, `xhigh` (`preserve_thinking`) | Yes | 262,144 |
-| `qwen3.6` | Qwen 3.6 | Toggle (`preserve_thinking`) | Yes | 262,144 |
-| `qwen3.5` | Qwen 3.5 (4B+) | Toggle | Yes | 262,144 |
-| `qwen3.5-small` | Qwen 3.5 Small (0.8B, 2B) | Toggle (default off) | Yes | 262,144 |
-| `qwen3` | Qwen 3 | Toggle | No | 32,768 |
-| `gemma4` | Gemma 4 | Toggle (default off; preserve suppressed) | Yes | 131,072 |
-| `inkling2-small` | Inkling 2 Small | Efforts: `none`–`max` (7) | Yes | 1,000,000 |
-| `inkling2-mini` | Inkling 2 Mini | Efforts: `none`–`max` (7) | Yes | 1,000,000 |
-| `inkling` | Inkling (v1) | Efforts: `none`–`high`, `max` (6) | No | 131,072 |
-| `lfm3` | LFM3 (1.7B text) | Non-reasoning default (server report wins) | No | 200,000 |
-| `lfm3-omni` | LFM3 Omni (2B) | Non-reasoning default (server report wins) | Yes | 128,000 |
-| `muse-glimmer-1.5` | Muse Glimmer 1.5 (30B) | Efforts: `low`, `medium`, `high`, `xhigh` | Yes | 262,144 |
-| `mistral5-nemochonk` | Mistral 5 (NemoChonk Nano/Flash) | Efforts: `low`, `high`, `max` | Yes | 262,144 |
-| `nemotron-cascade-3` | Nemotron-Labs Cascade 3 (30B-A3B) | Toggle (preserves reasoning natively) | No | 262,144 |
+| Series | Bundled Family IDs | Thinking Controls | Vision |
+| --- | --- | --- | --- |
+| **Qwen** (6) | `qwen4`, `qwen3.8`, `qwen3.6`, `qwen3.5`, `qwen3.5-small`, `qwen3` | Toggle (`preserve_thinking` on 3.6/3.8/4) + efforts on 3.8 & 4 | Yes (3.5–4) |
+| **DeepSeek** (5) | `deepseek-v4.1`, `deepseek-v4`, `deepseek-v3.2`, `deepseek-v3.1`, `deepseek-r1` | Efforts (`low`–`high`) on V4/V4.1; toggle on V3.1/V3.2; R1 always-on | No |
+| **GLM** (5) | `glm-5.3`, `glm-5.2`, `glm-5`, `glm-4.7`, `glm-4.6` | Toggle + efforts (`low`–`high`) on 5.2/5.3; toggle (`preserve_thinking`) on 4.6–5 | No |
+| **Kimi** (6) | `kimi-k3`, `kimi-k2.7-code`, `kimi-k2.6`, `kimi-k2.5`, `kimi-k2-thinking`, `kimi-k2` | Efforts on K3; toggle on K2.5–K2.7; K2-Thinking always-on; K2 non-reasoning | K2.5–K3 |
+| **MiniMax** (3) | `minimax-m3.1`, `minimax-m3`, `minimax-m2` | Toggle + efforts on M3.1; toggle on M3; always-on on M2 | No |
+| **Mistral / Devstral** (3) | `mistral5-nemochonk`, `mistral-small-4`, `devstral` | Efforts (`low`/`high`/`max`) on NemoChonk, (`none`/`high`) on Small 4; Devstral non-reasoning | NemoChonk & Small 4 |
+| **Inkling** (3) | `inkling2-small`, `inkling2-mini`, `inkling` | Efforts (`none`–`max`, 6–7 levels) | v2 Small & Mini |
+| **Gemma, LFM3 & Others** (7) | `gemma4`, `lfm3`, `lfm3-omni`, `gpt-oss`, `muse-glimmer-1.5`, `nemotron-cascade-3`, `k2-horizon` | Toggle on Gemma 4 / Cascade 3 / K2-Horizon; efforts on GPT-OSS & Muse Glimmer 1.5; LFM3 server-driven | Gemma 4, LFM3 Omni, Muse 1.5 |
 
 Family definitions refresh automatically in the background at most once every 24 hours without requiring a package update, or immediately via `/discover families update`. Set `PI_MODEL_DISCOVERY_NO_FAMILY_UPDATE=1` to disable auto-refresh or `PI_MODEL_DISCOVERY_FAMILIES_URL` to mirror from a custom base URL.
 
@@ -82,8 +79,10 @@ Every registered model receives engine-specific `compat` flags (explicit `provid
 - **oMLX & Splash mid-conversation system preservation:** Enables `supportsMidConvoSystemMessages: true` on oMLX models and on Splash models whose `/status` reports `later_system` as `"native"` or `"patched"`, preserving token-0 KV prefix caches across mid-conversation system updates.
 - **Basalt session affinity:** Enables `sendSessionAffinityHeaders: true` (`sessionAffinityFormat: "openrouter"`, sending `x-session-id` and auto-suppressing on compaction) per Basalt model, even inside mixed `llama-swap` sources.
 - **Deterministic schema repair (`tools` + `response_format`):** Normalizes outgoing tool schemas and `response_format.json_schema.schema` for local endpoints (including llama.cpp and Splash `llguidance` strict schemas) — hoisting/inlining nested `$defs`/`$ref` and working around the llama.cpp nested-array `maxLength: 2000 → 2001` grammar failure — while leaving clean and cloud payloads untouched. Opt out per source (`"repairToolSchemas": false`) or globally (`PI_MODEL_DISCOVERY_NO_SCHEMA_REPAIR=1`).
-- **Live fail-closed cache telemetry in `/discover doctor`:** Performs read-only 2 s probes against `/api/status` (oMLX cache efficiency & prefill t/s), `/status` (Splash hit rate, RAM/disk reused tokens, prefill/decode t/s, draft acceptance, SSD usage, memory pressure & thermal warnings), `/v1/status` (Basalt elastic KV & preemptions), and `/slots` (llama.cpp when `endpoint_slots` is enabled), alongside passive cache health warnings (slot contention, CPU spill, GPU KV offload/flash-attn, loaded-vs-max context limits, and token-0 effort-switch notes).
-- **Strict `llama-swap` fail-closed standby:** For `/upstream/<member>` URLs, startup scans, `rescan-all`, panel opens, `doctor`, and `discover_models` read `GET /running` first and never wake an idle or unknown engine — serving the cached catalogue as `engine not running` or `engine state unknown`. Only explicit user actions (`source add`, `source rescan`, API-key check) start the member, with two-press confirmation in TUI.
+- **Live fail-closed cache telemetry in `/discover doctor`:** Performs read-only 2 s probes against `/api/status` (oMLX), `/status` (Splash), `/v1/status` (Basalt), `/slots` (llama.cpp), and Prometheus `/metrics` (vLLM & SGLang), alongside passive cache health warnings (slot contention, CPU spill, GPU KV offload/flash-attn, SGLang `disable_radix_cache=true`, loaded-vs-max and `<= 16,384` coding-agent context warnings, and token-0 effort-switch notes).
+- **Soft token-0 KV-prefix switch notice:** In interactive sessions, shows a single non-blocking `info` notification per session and model when you first switch thinking levels on a model whose template injects thinking effort/mode at token 0 (re-prefilling the prefix KV cache).
+- **Agent Readiness Smoke-Test Probe (`/discover model <id> test`):** Explicitly verifies three coding-agent essentials against the live server — nested `$defs`/`$ref` tool calling, `off`/`on` thinking control & `<think>` leak detection, and 2-turn KV prefix cache reuse + tok/s metrics — with secret redaction and two-press confirmation on idle `llama-swap` members.
+- **Strict `llama-swap` fail-closed standby:** For `/upstream/<member>` URLs, startup scans, `rescan-all`, `scan-local`, panel opens, `doctor`, and `discover_models` read `GET /running` first and never wake an idle or unknown engine — serving the cached catalogue as `engine not running` or `engine state unknown`. Only explicit user actions (`source add`, `source rescan`, API-key check, `model test`) start the member, with two-press confirmation in TUI.
 
 ## Terminal UI (`/discover`) & Headless CLI
 
@@ -91,10 +90,11 @@ Every registered model receives engine-specific `compat` flags (explicit `provid
 
 | Surface | How to Open | What It Provides |
 | --- | --- | --- |
-| **Home dashboard** | `/discover` | Paginated per-source health (`ready`, `standby`, `degraded`, `unavailable`), scan status, add / re-scan all / doctor / maintenance |
+| **Home dashboard** | `/discover` | Paginated per-source health (`ready`, `standby`, `degraded`, `unavailable`), scan status, **Scan localhost…** (`s`), add / re-scan all / doctor / maintenance |
+| **Local server scanner** | `Scan localhost…` / `/discover scan-local` | Read-only 400 ms parallel scan of 7 standard localhost ports (detects 401/403 auth-required servers); 1-click handoff to Add source |
 | **Source panel & settings** | Pick a source | Opens instantly from cache (models-first, paginated), explicit Re-scan (`r`), and **Source settings…** (rename, masked API key, fallback ctx/max, armed remove) |
-| **Model panel** | Pick a model | `Adaptive defaults` at top, effective engine tag, value + origin per field, reasoning/vision/family overrides, `Visible in /model` |
-| **Custom presets & aliases** | Model → presets | Copy family defaults to edit, engine-aware preset editor (`preserve_reasoning`, `repeat_penalty`, unsupported fields disabled), optional 7-level `@adaptive` router |
+| **Model panel** | Pick a model | `Adaptive defaults` at top, effective engine tag, value + origin per field, tight-context warnings, **Test for agents** (`t`), reasoning/vision/family overrides, `Visible in /model` |
+| **Custom presets & aliases** | Model → presets | **Create from recipe…** (`c`: Strict JSON, Fast Subagent, Deep Architect), copy family defaults, engine-aware preset editor (`preserve_reasoning`, `repeat_penalty`), optional 7-level `@adaptive` router |
 | **Maintenance & Help** | `Maintenance & Help…` | Re-scan all, family data update, diagnostics (`doctor`), storage path, command reference |
 | **Tool cards** | `discover_models` | Neutral per-state status cards (`✓ registered`, `⊘ online · no models`, `✗ failed`) with suggested next step |
 
@@ -105,7 +105,7 @@ Outside TUI mode, bare `/discover` prints status instead of opening a panel.
 ```text
 /discover                                         open dashboard (prints status outside TUI)
 /discover <url>                                   add source shorthand
-/discover status | doctor | rescan-all | paths | help
+/discover status | doctor | scan-local | rescan-all | paths | help
 /discover families update                         refresh family data + re-register sources
 
 /discover source list                             list configured sources
@@ -121,6 +121,7 @@ Outside TUI mode, bare `/discover` prints status instead of opening a panel.
 /discover model <id> ctx|max <n> [--source <name>]
 /discover model <id> defaults|hidden on|off [--source <name>]
 /discover model <id> family <family>|auto|none [--source <name>]
+/discover model <id> test [--source <name>]       run 3-check agent readiness probe
 
 /discover preset defaults <source> <modelId> [--yes]
 /discover preset set <source> <modelId> <slug> <field> <value>

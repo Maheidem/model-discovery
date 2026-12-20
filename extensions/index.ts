@@ -29,6 +29,7 @@ import {
 	analyzeExplicitProfileRouting,
 	analyzeThinkingProfileRoutes,
 	buildProfileSamplingParams,
+	buildRecipePreset,
 	describeChatTemplateKwargs,
 	describeLocalModelCompat,
 	describeProfileSampling,
@@ -38,6 +39,7 @@ import {
 	KNOWN_REASONING_EFFORTS,
 	LEGACY_LEVEL_KINDS,
 	localModelCompat,
+	PRESET_RECIPES,
 	profileModelId,
 	repetitionPenaltyKeyForServer,
 	routingLevelsFromProfiles,
@@ -46,6 +48,7 @@ import {
 	type ModelProfile,
 	type ModelProfileRouting,
 	type ModelThinkingPlan,
+	type PresetRecipeId,
 	type ProfileSampling,
 	type ThinkingControls,
 	type ThinkingLevel,
@@ -78,9 +81,11 @@ import {
 	type ToolSchemaRepairReport,
 } from "./schema-repair.ts";
 import { createDiscoveryApplication, modelSettingPatch, patchModelOverride, type ModelSettingField } from "./application.ts";
+import { formatAgentReadinessLines, runAgentReadinessProbe } from "./agent-probe.ts";
 import { describeFamilyRegistry, loadFamilyRegistry, refreshFamilies } from "./family-store.ts";
-import { hasThinkingControl } from "./families.ts";
-import { judgeScan, resolveModel, thinkingTransportForServer, type ModelPlanSource, type ResolvedModel } from "./model-plan.ts";
+import { familySampling, hasThinkingControl } from "./families.ts";
+import { formatLocalScanLines, scanLocalServers } from "./local-scan.ts";
+import { agentContextWarning, judgeScan, resolveModel, thinkingTransportForServer, type ModelPlanSource, type ResolvedModel } from "./model-plan.ts";
 import { CONFIG_PATH } from "./config.ts";
 import { COMMAND_NAME } from "./metadata.ts";
 import { completeDiscoverArgs, DISCOVER_USAGE, parseDiscoverArgs } from "./commands.ts";
@@ -105,22 +110,27 @@ import {
 	buildHomeItems,
 	buildHomeSummary,
 	formatDiscoveryStatus,
+	isToken0EffortFamily,
 	sourceAvailability,
 } from "./ui-model.ts";
 import {
 	buildEndpointSnapshot,
 	buildModelSnapshot,
+	buildPresetRecipesSnapshot,
 	buildPresetSnapshot,
 	buildPresetsSnapshot,
 	buildRoutingSnapshot,
 	buildSourceSettingsSnapshot,
 	hiddenTag,
+	modelTestConfirmMessage,
 	presetDefaultsKey,
 	presetFieldKey,
 	presetKey,
+	presetRecipeKey,
 	PRESET_FIELD_ORDER,
 	rescanConfirmMessage,
 	rescanNeedsConfirm,
+	type EndpointPanelSource,
 	type PresetField,
 	type PresetsPanelDefaults,
 } from "./ui/endpoint-panel.ts";
@@ -131,9 +141,11 @@ import {
 	ADD_NAME_KEY,
 	ADD_REGISTER_KEY,
 	ADD_SCAN_KEY,
+	ADD_SCAN_LOCAL_KEY,
 	ADD_URL_KEY,
 	buildAddModelSnapshot,
 	buildAddSnapshot,
+	buildLocalScanSnapshot,
 } from "./ui/add-panel.ts";
 import {
 	BACK_KEY,
@@ -216,6 +228,12 @@ export default async function (pi: ExtensionAPI) {
 		string,
 		{ label: string; levelSlugs: Record<ThinkingLevel, string>; reasoning: boolean }
 	>();
+	/** Base and adaptive models whose thinking level injects effort at token 0 (prefix KV invalidation on switch). */
+	const token0FamilyByModel = new Map<string, { id: string; label: string }>();
+	/** One-time-per-session token-0 thinking-level switch notice guard, keyed by `<provider>/<modelId>`. */
+	const notifiedToken0Switch = new Set<string>();
+	/** Last observed thinking level per `<provider>/<modelId>` for detecting actual level changes. */
+	const lastThinkingLevelByModel = new Map<string, string>();
 	/** Providers whose outgoing tool schemas get local grammar compatibility repair. */
 	const schemaRepairProviders = new Set<string>();
 	/** Repair notices already surfaced, so a per-request hook never spams the log. */
@@ -446,7 +464,7 @@ export default async function (pi: ExtensionAPI) {
 		if (verdict.kind === "keep-cache") throw new IncompleteScanError(provider.name, verdict.idCount);
 
 		const routePrefix = `${provider.name}/`;
-		for (const labels of [thinkingRoutes, fixedProfileLabels, baseDefaultLabels]) {
+		for (const labels of [thinkingRoutes, fixedProfileLabels, baseDefaultLabels, token0FamilyByModel]) {
 			for (const key of labels.keys()) {
 				if (key.startsWith(routePrefix)) labels.delete(key);
 			}
@@ -467,6 +485,7 @@ export default async function (pi: ExtensionAPI) {
 		const registeredConfigs: ModelConfig[] = [];
 		const baseModels: RegisteredBaseModel[] = [];
 		const profileRewriteChanges: ProfileRewriteChange[] = [];
+		const resolvedById = new Map<string, ResolvedModel>();
 		for (const config of configs) {
 			const modelServerType = config.serverType ?? serverType;
 			const modelRepetitionPenaltyKey = repetitionPenaltyKeyForServer(modelServerType);
@@ -475,6 +494,7 @@ export default async function (pi: ExtensionAPI) {
 			});
 			// A hidden model (for example an embedding model) is not registered.
 			if (resolved.hidden) continue;
+			resolvedById.set(config.id, resolved);
 			const rewrite = profileRewriteChange(provider, config.id, resolved);
 			if (rewrite) profileRewriteChanges.push(rewrite);
 			registeredConfigs.push(config);
@@ -513,6 +533,18 @@ export default async function (pi: ExtensionAPI) {
 					reasoning: resolved.reasoning,
 				});
 			}
+			if (
+				resolved.family &&
+				isToken0EffortFamily(resolved.family.id) &&
+				resolved.baseLevelParams &&
+				resolved.thinking &&
+				hasThinkingControl(resolved.thinking)
+			) {
+				token0FamilyByModel.set(routeKey(provider.name, config.id), {
+					id: resolved.family.id,
+					label: resolved.family.label,
+				});
+			}
 		}
 		const expansionOptions = {
 			repetitionPenaltyKey,
@@ -538,6 +570,13 @@ export default async function (pi: ExtensionAPI) {
 				routes,
 				repetitionPenaltyKey: repetitionPenaltyKeyByModel.get(baseId) ?? repetitionPenaltyKey,
 			});
+			const baseResolved = resolvedById.get(baseId);
+			if (baseResolved?.family && isToken0EffortFamily(baseResolved.family.id)) {
+				token0FamilyByModel.set(routeKey(provider.name, modelId), {
+					id: baseResolved.family.id,
+					label: baseResolved.family.label,
+				});
+			}
 		}
 		for (const base of baseModels) {
 			for (const profile of app.profiles(provider, base.id)) {
@@ -788,9 +827,40 @@ export default async function (pi: ExtensionAPI) {
 						: undefined,
 		);
 	};
-	pi.on("session_start", (_event, ctx) => updateThinkingProfileStatus(ctx));
-	pi.on("model_select", (_event, ctx) => updateThinkingProfileStatus(ctx));
-	pi.on("thinking_level_select", (_event, ctx) => updateThinkingProfileStatus(ctx));
+	const recordModelThinkingLevel = (ctx: ExtensionContext): void => {
+		if (ctx.model && ctx.thinkingLevel) {
+			lastThinkingLevelByModel.set(routeKey(ctx.model.provider, ctx.model.id), ctx.thinkingLevel);
+		}
+	};
+	pi.on("session_start", (_event, ctx) => {
+		notifiedToken0Switch.clear();
+		lastThinkingLevelByModel.clear();
+		recordModelThinkingLevel(ctx);
+		updateThinkingProfileStatus(ctx);
+	});
+	pi.on("session_before_switch", (_event, ctx) => {
+		notifiedToken0Switch.clear();
+		lastThinkingLevelByModel.clear();
+		updateThinkingProfileStatus(ctx);
+	});
+	pi.on("model_select", (_event, ctx) => {
+		recordModelThinkingLevel(ctx);
+		updateThinkingProfileStatus(ctx);
+	});
+	pi.on("thinking_level_select", (event, ctx) => {
+		updateThinkingProfileStatus(ctx);
+		if (!ctx.model) return;
+		const key = routeKey(ctx.model.provider, ctx.model.id);
+		const previousLevel = lastThinkingLevelByModel.get(key) ?? event?.previousLevel;
+		const nextLevel = ctx.thinkingLevel ?? event?.level;
+		if (nextLevel) lastThinkingLevelByModel.set(key, nextLevel);
+		if (!previousLevel || !nextLevel || previousLevel === nextLevel) return;
+		const family = token0FamilyByModel.get(key);
+		if (!family || notifiedToken0Switch.has(key)) return;
+		if (ctx.mode !== "tui" && !ctx.hasUI) return;
+		notifiedToken0Switch.add(key);
+		ctx.ui.notify(`Note: changing thinking level re-prefills the KV prefix on ${family.label}.`, "info");
+	});
 
 	// -----------------------------------------------------------------------
 	// UI helpers (Pi-standard SelectList dialog)
@@ -1746,7 +1816,14 @@ export default async function (pi: ExtensionAPI) {
 				const configs = (live?.models ?? provider.cachedModels ?? []).map(extractModelConfig);
 				const config = configs.find((c) => c.id === id);
 				if (config) {
-					await modelPanel(ctx, provider, config, configs, live ?? cachedCatalog(provider) ?? { models: [], serverType: provider.serverType ?? "OpenAI-compatible" });
+					await modelPanel(
+						ctx,
+						provider,
+						config,
+						configs,
+						live ?? cachedCatalog(provider) ?? { models: [], serverType: provider.serverType ?? "OpenAI-compatible" },
+						endpointPanelInput(provider, live, 0, []).source,
+					);
 					initialKey = action;
 				}
 				continue;
@@ -1774,6 +1851,55 @@ export default async function (pi: ExtensionAPI) {
 		}
 	}
 
+	/** Run the explicit 3-check Agent Readiness Smoke-Test Probe for one model. */
+	async function runModelAgentTest(
+		ctx: ExtensionCommandContext,
+		provider: DiscoveredProvider,
+		config: ModelConfig,
+		serverType: string | undefined,
+	): Promise<void> {
+		const effectiveServerType = config.serverType ?? serverType ?? provider.serverType ?? "OpenAI-compatible";
+		const resolved = resolveFor(provider, config, effectiveServerType);
+		const hasControls = Boolean(resolved.thinking && hasThinkingControl(resolved.thinking));
+		const offParams = hasControls ? resolved.baseLevelParams?.off : undefined;
+		const activeParams = hasControls ? resolved.baseLevelParams?.high : undefined;
+		const upstream = upstreamMember(provider.baseUrl);
+		if (upstream && ctx.mode !== "tui") {
+			emitText(
+				ctx,
+				`This test starts the llama-swap engine "${upstream.member}" and stops the engine that runs now.`,
+			);
+		}
+		const loaderMessage = upstream
+			? `Testing ${config.id} for coding agents... (starts "${upstream.member}")`
+			: `Testing ${config.id} for coding agents...`;
+		const report = await runLoader(ctx, loaderMessage, (signal) =>
+			runAgentReadinessProbe({
+				providerName: provider.name,
+				baseUrl: provider.baseUrl,
+				apiKey: provider.apiKey,
+				modelId: config.id,
+				serverType: effectiveServerType,
+				repairSchemas: shouldRepairToolSchemas(provider, effectiveServerType),
+				reasoning: resolved.reasoning,
+				offParams,
+				activeParams,
+				signal,
+			}),
+		);
+		if (!report) return;
+		const text = formatAgentReadinessLines(report).join("\n");
+		if (ctx.mode === "tui") {
+			await showReport(ctx, `Agent Readiness: ${config.id}`, text);
+		} else {
+			emitText(
+				ctx,
+				text,
+				report.overall === "failed" ? "error" : report.overall === "degraded" ? "warning" : "info",
+			);
+		}
+	}
+
 	/** Host for `ui/endpoint-panel.ts` model screen: live per-field overrides. */
 	async function modelPanel(
 		ctx: ExtensionCommandContext,
@@ -1781,6 +1907,7 @@ export default async function (pi: ExtensionAPI) {
 		config: ModelConfig,
 		allConfigs: ModelConfig[],
 		prefetched: { models: Record<string, unknown>[]; serverType: string },
+		source?: EndpointPanelSource,
 	): Promise<void> {
 		const armed = new Set<string>();
 		for (;;) {
@@ -1849,6 +1976,14 @@ export default async function (pi: ExtensionAPI) {
 							void persistModelOverrideRegister(ctx, provider, prefetched, "Model overrides cleared");
 							return { kind: "updated", message: "Overrides cleared. Automatic values are in use again." };
 						}
+						if (key === `model:${config.id}:test`) {
+							if (source && rescanNeedsConfirm(source) && !armed.has(key)) {
+								armed.add(key);
+								return { kind: "updated", message: modelTestConfirmMessage(source, config.id) };
+							}
+							armed.delete(key);
+							return { kind: "close", action: "test" };
+						}
 						if (key === `model:${config.id}:presets`) return { kind: "close", action: "presets" };
 						if (key === BACK_KEY) return { kind: "close", action: "back" };
 						return { kind: "none" };
@@ -1857,6 +1992,10 @@ export default async function (pi: ExtensionAPI) {
 			);
 			const action = result?.action;
 			if (!action || action === "back") return;
+			if (action === "test") {
+				await runModelAgentTest(ctx, provider, config, prefetched.serverType);
+				continue;
+			}
 			if (action === "presets") {
 				await presetsPanel(ctx, provider, config, allConfigs, prefetched);
 				continue;
@@ -1874,6 +2013,7 @@ export default async function (pi: ExtensionAPI) {
 			return buildModelSnapshot({
 				version: modelDiscoveryVersion(),
 				sourceName: provider.name,
+				source,
 				model: {
 					id: config.id,
 					flags: modelFlags(resolved),
@@ -1903,6 +2043,7 @@ export default async function (pi: ExtensionAPI) {
 					kind: resolved.kind,
 					reportSource: config.source,
 					contextWarning: resolved.contextWarning,
+					agentContextWarning: agentContextWarning(resolved),
 					presetCount: app.profiles(provider, config.id).length,
 					routingSummary: routingSummaryOf(provider, config.id),
 					overridden: Object.keys(ov).length > 0,
@@ -2029,6 +2170,7 @@ export default async function (pi: ExtensionAPI) {
 					apply: () => "Edit a preset to change its fields.",
 					activate: (key): PanelActionResult => {
 						if (key === `preset:${config.id}:add`) return { kind: "close", action: "add" };
+						if (key === `preset:${config.id}:recipe`) return { kind: "close", action: "recipe" };
 						if (key === defaultsKey) {
 							const defaults = presetDefaultsOf(provider, config, prefetched.serverType);
 							if (!defaults) return { kind: "error", message: "This model has no recommended presets." };
@@ -2051,7 +2193,7 @@ export default async function (pi: ExtensionAPI) {
 						}
 						if (key === BACK_KEY) return { kind: "close", action: "back" };
 						const prefix = `preset:${config.id}:`;
-						if (key.startsWith(prefix) && key !== `${prefix}add` && key !== `${prefix}empty`) {
+						if (key.startsWith(prefix) && key !== `${prefix}add` && key !== `${prefix}recipe` && key !== `${prefix}empty`) {
 							return { kind: "close", action: `edit:${key.slice(prefix.length)}` };
 						}
 						return { kind: "none" };
@@ -2060,6 +2202,10 @@ export default async function (pi: ExtensionAPI) {
 			);
 			const action = result?.action;
 			if (!action || action === "back") return;
+			if (action === "recipe") {
+				await presetRecipesPanel(ctx, provider, config, prefetched);
+				continue;
+			}
 			if (action === "defaults") {
 				await applyPresetDefaults(ctx, provider, config, prefetched);
 				continue;
@@ -2117,6 +2263,57 @@ export default async function (pi: ExtensionAPI) {
 				armed: [...armed],
 				page,
 			});
+		}
+	}
+
+	/** 1-click coding-agent recipe picker for `presetsPanel`. */
+	async function presetRecipesPanel(
+		ctx: ExtensionCommandContext,
+		provider: DiscoveredProvider,
+		config: ModelConfig,
+		prefetched: { models: Record<string, unknown>[]; serverType: string },
+	): Promise<void> {
+		const recipeIds = new Map<string, PresetRecipeId>(
+			PRESET_RECIPES.map((recipe) => [presetRecipeKey(config.id, recipe.id), recipe.id]),
+		);
+		const result = await runPanel(ctx, (deps) =>
+			new SettingsPanel({
+				...deps,
+				snapshot: () =>
+					buildPresetRecipesSnapshot({
+						version: modelDiscoveryVersion(),
+						sourceName: provider.name,
+						modelId: config.id,
+					}).snapshot,
+				apply: () => "Select a recipe above to create a preset.",
+				activate: (key): PanelActionResult => {
+					if (key === BACK_KEY) return { kind: "close", action: "back" };
+					const recipeId = recipeIds.get(key);
+					if (recipeId) return { kind: "close", action: recipeId };
+					return { kind: "none" };
+				},
+			}),
+		);
+		const action = result?.action;
+		if (!action || action === "back") return;
+		const recipeId = PRESET_RECIPES.find((r) => r.id === action)?.id;
+		if (!recipeId) return;
+		const resolved = resolveFor(provider, config, prefetched.serverType);
+		const famSampling = resolved.family ? familySampling(resolved.family, config.id, config.name) : undefined;
+		const fallbackSampling =
+			recipeId === "deep-architect"
+				? famSampling?.on
+				: recipeId === "fast-subagent"
+					? famSampling?.off
+					: undefined;
+		const existingSlugs = app.profiles(provider, config.id).map((p) => p.slug);
+		const profile = buildRecipePreset(recipeId, resolved.thinking, existingSlugs, fallbackSampling);
+		app.saveProfile(provider, config.id, profile);
+		const registered = await persistProfileChange(ctx, provider, prefetched);
+		if (registered) {
+			await refreshAdaptiveSelection(ctx, provider, config.id);
+			updateThinkingProfileStatus(ctx);
+			ctx.ui.notify(`Created preset "${profile.slug}" (${profileModelId(config.id, profile.slug)}).`, "info");
 		}
 	}
 
@@ -2496,7 +2693,12 @@ export default async function (pi: ExtensionAPI) {
 	}
 
 	/** Panel-native add flow (form → probe → review → register). */
-	async function addSourcePanel(ctx: ExtensionCommandContext, presetUrl?: string, presetName?: string): Promise<void> {
+	async function addSourcePanel(
+		ctx: ExtensionCommandContext,
+		presetUrl?: string,
+		presetName?: string,
+		initialNote?: string,
+	): Promise<void> {
 		const draft = {
 			url: presetUrl ?? "",
 			name: presetName?.trim() ?? "",
@@ -2507,6 +2709,7 @@ export default async function (pi: ExtensionAPI) {
 		};
 		let live: ScannedCatalog | null = null;
 		let urlError: string | undefined;
+		let formNote: string | undefined = initialNote;
 		let page = 0;
 
 		const toAddModels = (): { id: string; flags: string; summary: string; unreported: boolean }[] =>
@@ -2555,7 +2758,7 @@ export default async function (pi: ExtensionAPI) {
 					stage,
 					draft: { url: draft.url, name: draft.name || suggested(), hasKey: draft.hasKey, defaultContextWindow: draft.defaultContextWindow, defaultMaxTokens: draft.defaultMaxTokens },
 					models: toAddModels(),
-					note: live ? (live.models.length === 0 ? "online but no models reported" : undefined) : undefined,
+					note: live ? (live.models.length === 0 ? "online but no models reported" : undefined) : formNote,
 					urlError,
 					page,
 				});
@@ -2615,6 +2818,7 @@ export default async function (pi: ExtensionAPI) {
 					activate: (key): PanelActionResult => {
 						if (key === ADD_KEY_KEY) return { kind: "close", action: "apikey" };
 						if (key === ADD_SCAN_KEY) return { kind: "close", action: "scan" };
+						if (key === ADD_SCAN_LOCAL_KEY) return { kind: "close", action: "scan-local" };
 						if (key === ADD_REGISTER_KEY) return { kind: "close", action: "register" };
 						if (key === PAGE_PREV_KEY) {
 							page = Math.max(0, page - 1);
@@ -2646,6 +2850,18 @@ export default async function (pi: ExtensionAPI) {
 				}
 				draft.apiKey = key;
 				draft.hasKey = true;
+				continue;
+			}
+			if (action === "scan-local") {
+				const picked = await pickLocalServer(ctx);
+				if (picked) {
+					draft.url = picked.url;
+					draft.name = "";
+					urlError = undefined;
+					formNote = picked.authRequired
+						? "Server requires authentication — enter an API key before connecting."
+						: undefined;
+				}
 				continue;
 			}
 			if (action === "scan") {
@@ -2742,6 +2958,82 @@ export default async function (pi: ExtensionAPI) {
 		}
 	}
 
+	/** TUI localhost server picker returning a chosen unconfigured server (or `null` when cancelled/handled). */
+	async function pickLocalServer(
+		ctx: ExtensionCommandContext,
+		options: { openAddOnSelect?: boolean } = {},
+	): Promise<{ url: string; authRequired: boolean } | null> {
+		for (;;) {
+			const servers = await runLoader(ctx, "Scanning localhost ports for local servers...", (signal) =>
+				scanLocalServers({ existingSources: app.listSources(), signal }),
+			);
+			if (servers === null) return null;
+			let page = 0;
+			const rebuild = () => buildLocalScanSnapshot({ version: modelDiscoveryVersion(), servers, page });
+			const result = await runPanel(ctx, (deps) =>
+				new SettingsPanel({
+					...deps,
+					snapshot: () => rebuild().snapshot,
+					apply: () => "Select a discovered server above.",
+					activate: (key): PanelActionResult => {
+						if (key === PAGE_PREV_KEY) {
+							page = Math.max(0, page - 1);
+							return { kind: "updated" };
+						}
+						if (key === PAGE_NEXT_KEY) {
+							const pages = rebuild().pages;
+							page = Math.min(Math.max(0, pages - 1), page + 1);
+							return { kind: "updated" };
+						}
+						if (key === BACK_KEY) return { kind: "close", action: "back" };
+						if (key === "source:scan-local:rescan") return { kind: "close", action: "rescan" };
+						if (key === "source:add") return { kind: "close", action: "manual" };
+						if (key.startsWith("scan-local:add:") || key.startsWith("scan-local:open:")) {
+							return { kind: "close", action: key };
+						}
+						return { kind: "none" };
+					},
+				}),
+			);
+			const action = result?.action;
+			if (!action || action === "back") return null;
+			if (action === "rescan") continue;
+			if (action === "manual") {
+				if (options.openAddOnSelect) await addSourcePanel(ctx);
+				return null;
+			}
+			if (action.startsWith("scan-local:add:")) {
+				const idx = Number.parseInt(action.slice("scan-local:add:".length), 10);
+				const server = Number.isInteger(idx) ? servers[idx] : undefined;
+				if (!server) return null;
+				if (options.openAddOnSelect) {
+					await addSourcePanel(
+						ctx,
+						server.url,
+						undefined,
+						server.authRequired
+							? "Server requires authentication — enter an API key before connecting."
+							: undefined,
+					);
+					return null;
+				}
+				return { url: server.url, authRequired: server.authRequired };
+			}
+			if (action.startsWith("scan-local:open:")) {
+				const idx = Number.parseInt(action.slice("scan-local:open:".length), 10);
+				const server = Number.isInteger(idx) ? servers[idx] : undefined;
+				const existing = server?.existingSourceName ? app.findSource(server.existingSourceName) : undefined;
+				if (existing) await endpointPanel(ctx, existing);
+				return null;
+			}
+			return null;
+		}
+	}
+
+	async function localScanPanel(ctx: ExtensionCommandContext): Promise<void> {
+		await pickLocalServer(ctx, { openAddOnSelect: true });
+	}
+
 
 	async function showReport(ctx: ExtensionCommandContext, title: string, text: string): Promise<void> {
 		if (ctx.mode !== "tui") {
@@ -2827,6 +3119,10 @@ export default async function (pi: ExtensionAPI) {
 			}
 			if (action === "source:add") {
 				await addSourcePanel(ctx);
+				continue;
+			}
+			if (action === "source:scan-local") {
+				await localScanPanel(ctx);
 				continue;
 			}
 			if (action === "configure-advanced") {
@@ -3317,6 +3613,41 @@ export default async function (pi: ExtensionAPI) {
 						updateThinkingProfileStatus(ctx);
 						emitText(ctx, `Removed adaptive routing on "${intent.modelId}".`);
 					}
+					return;
+				}
+				case "scan-local":
+					if (ctx.mode === "tui") {
+						await localScanPanel(ctx);
+					} else {
+						const servers = await scanLocalServers({ existingSources: app.listSources() });
+						emitText(ctx, formatLocalScanLines(servers).join("\n"));
+					}
+					return;
+				case "model-test": {
+					const sources = intent.source
+						? [app.findSource(intent.source)].filter((s): s is NonNullable<typeof s> => Boolean(s))
+						: app.listSources();
+					if (intent.source && sources.length === 0) {
+						emitText(ctx, `Unknown source: ${intent.source}`, "error");
+						return;
+					}
+					const provider = sources.find((s) =>
+						(s.cachedModels ?? []).some((m) => String((m as { id?: unknown }).id ?? "") === intent.modelId),
+					);
+					if (!provider) {
+						emitText(
+							ctx,
+							`Model "${intent.modelId}" is not in any cached catalogue — add or rescan the source first.`,
+							"error",
+						);
+						return;
+					}
+					const config = cachedModelConfig(provider, intent.modelId);
+					if (!config) {
+						emitText(ctx, `Unknown model "${intent.modelId}" on source "${provider.name}".`, "error");
+						return;
+					}
+					await runModelAgentTest(ctx, provider, config, provider.serverType);
 					return;
 				}
 				case "rescan-all":

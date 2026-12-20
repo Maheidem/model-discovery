@@ -2055,3 +2055,205 @@ test("Splash standalone: detects Splash despite GGUF colon ID, registers thinkin
 		fixture.cleanup();
 	}
 });
+
+test("vLLM: detects /version, registers models, sends repetition_penalty and zero cloud cache keys on real pi inference", { concurrency: false }, async () => {
+	const modelId = "Qwen/Qwen3.8-27B";
+	const mock = await startFakeServer({
+		models: [{ id: modelId, owned_by: "vllm", root: modelId, max_model_len: 131072 }],
+		routes: {
+			"/version": { version: "0.11.0" },
+		},
+	});
+	const fixture = makeHome([
+		{
+			name: "vllm-e2e",
+			baseUrl: mock.baseUrl,
+			profileSchemaVersion: 3,
+			modelProfiles: {
+				[modelId]: [
+					{
+						slug: "rep-check",
+						chatTemplateKwargs: { enable_thinking: true, reasoning_effort: "medium", preserve_thinking: true },
+						sampling: { temperature: 0.8, repetitionPenalty: 1.07 },
+						exposeAsModel: true,
+					},
+				],
+			},
+		},
+	]);
+	const env = { PI_CACHE_RETENTION: "long" };
+	try {
+		const listed = await runPi(fixture.home, "vllm-e2e");
+		assert.match(listed.stdout, /Qwen\/Qwen3\.8-27B/);
+		const saved = readConfig(fixture.configPath)[0];
+		assert.equal(saved.serverType, "vLLM");
+
+		await runInference(fixture.home, "vllm-e2e", `${modelId}@rep-check`, "off", env);
+		const body = mock.lastChat();
+		assert.equal(body.model, modelId);
+		assert.equal(body.repetition_penalty, 1.07);
+		assert.equal(body.repeat_penalty, undefined);
+		assert.deepEqual(body.chat_template_kwargs, {
+			enable_thinking: true,
+			reasoning_effort: "medium",
+			preserve_thinking: true,
+		});
+		assert.equal("store" in body, false);
+		assert.equal("prompt_cache_key" in body, false);
+		assert.equal("prompt_cache_retention" in body, false);
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("SGLang: detects /get_server_info, registers context length, and runs real pi inference with zero cloud cache keys", { concurrency: false }, async () => {
+	const modelId = "Qwen/Qwen3-32B";
+	const mock = await startFakeServer({
+		models: [{ id: modelId, owned_by: "sglang", root: modelId }],
+		routes: {
+			"/get_server_info": {
+				version: "0.4.6",
+				context_length: 65536,
+				disable_radix_cache: false,
+				max_total_num_tokens: 262144,
+			},
+		},
+	});
+	const fixture = makeHome([
+		{
+			name: "sglang-e2e",
+			baseUrl: mock.baseUrl,
+			profileSchemaVersion: 3,
+			modelProfiles: {
+				[modelId]: [
+					{
+						slug: "strict-json",
+						chatTemplateKwargs: { enable_thinking: false },
+						sampling: { temperature: 0.2, topP: 0.9, repetitionPenalty: 1.03 },
+						exposeAsModel: true,
+					},
+				],
+			},
+		},
+	]);
+	const env = { PI_CACHE_RETENTION: "long" };
+	try {
+		const listed = await runPi(fixture.home, "sglang-e2e");
+		assert.match(listed.stdout, /Qwen\/Qwen3-32B/);
+		assert.match(listed.stdout, /65\.5K/);
+		const saved = readConfig(fixture.configPath)[0];
+		assert.equal(saved.serverType, "SGLang");
+
+		await runInference(fixture.home, "sglang-e2e", `${modelId}@strict-json`, "off", env);
+		const body = mock.lastChat();
+		assert.equal(body.model, modelId);
+		assert.equal(body.repetition_penalty, 1.03);
+		assert.equal(body.repeat_penalty, undefined);
+		assert.equal(body.temperature, 0.2);
+		assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false });
+		assert.equal("store" in body, false);
+		assert.equal("prompt_cache_key" in body, false);
+		assert.equal("prompt_cache_retention" in body, false);
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("/discover model <id> test runs headless agent readiness probe via real pi against a fake server", { concurrency: false }, async () => {
+	const modelId = "Qwen3.8-27B";
+	const mock = await startServer(async (request, response) => {
+		const url = request.url ?? "";
+		if (url === "/v1/models") {
+			response.writeHead(200, { "content-type": "application/json" });
+			response.end(JSON.stringify({ data: [{ id: modelId, owned_by: "vllm", root: modelId, max_model_len: 131072 }] }));
+			return;
+		}
+		if (url === "/version") {
+			response.writeHead(200, { "content-type": "application/json" });
+			response.end(JSON.stringify({ version: "0.11.0" }));
+			return;
+		}
+		if (url === "/v1/chat/completions") {
+			const chunks: Buffer[] = [];
+			for await (const chunk of request) chunks.push(Buffer.from(chunk));
+			const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Body;
+			const tools = Array.isArray(body.tools) ? body.tools : [];
+			const messages = Array.isArray(body.messages) ? (body.messages as Array<{ role: string }>) : [];
+			const kwargs = (body.chat_template_kwargs ?? {}) as Body;
+			response.writeHead(200, { "content-type": "application/json" });
+			if (tools.length > 0) {
+				response.end(
+					JSON.stringify({
+						choices: [
+							{
+								message: {
+									role: "assistant",
+									content: null,
+									tool_calls: [{ id: "call_1", type: "function", function: { name: "get_status", arguments: '{"target":{"service":"api"}}' } }],
+								},
+							},
+						],
+					}),
+				);
+				return;
+			}
+			if (messages.length >= 4) {
+				response.end(
+					JSON.stringify({
+						choices: [{ message: { role: "assistant", content: "2" } }],
+						usage: { prompt_tokens: 200, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 160 } },
+					}),
+				);
+				return;
+			}
+			response.end(
+				JSON.stringify({
+					choices: [
+						{
+							message: {
+								role: "assistant",
+								content: "OK",
+								...(kwargs.enable_thinking === true ? { reasoning_content: "step 1" } : {}),
+							},
+						},
+					],
+				}),
+			);
+			return;
+		}
+		response.writeHead(404);
+		response.end();
+	});
+	const fixture = makeHome([
+		{
+			name: "probe-e2e",
+			baseUrl: mock.baseUrl,
+			serverType: "vLLM",
+			cachedModels: [{ id: modelId, owned_by: "vllm", root: modelId, max_model_len: 131072 }],
+			lastScanned: 1,
+			profileSchemaVersion: 3,
+		},
+	]);
+	try {
+		const out = await runDiscover(fixture.home, `model ${modelId} test --source probe-e2e`);
+		assert.match(out, /Agent Readiness: probe-e2e\/Qwen3\.8-27B \(vLLM\) — READY/);
+		assert.match(out, /\[PASS\] tool-calling:/);
+		assert.match(out, /\[PASS\] thinking-control:/);
+		assert.match(out, /\[PASS\] kv-cache: Cache hit 80% \(160\/200 tok\)/);
+	} finally {
+		await mock.close();
+		fixture.cleanup();
+	}
+});
+
+test("/discover scan-local runs headlessly via real pi", { concurrency: false }, async () => {
+	const fixture = makeHome([]);
+	try {
+		const out = await runDiscover(fixture.home, "scan-local");
+		assert.match(out, /(?:Found \d+ local server|No local inference servers found on standard localhost ports)/);
+	} finally {
+		fixture.cleanup();
+	}
+});

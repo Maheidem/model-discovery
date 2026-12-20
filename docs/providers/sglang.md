@@ -1,78 +1,97 @@
-# SGLang
+# SGLang (`sglang.launch_server`)
 
-- **Source:** docs.sglang.io — "OpenAI APIs: Completions" + "Reasoning Parser" (researched 2026-08-28)
-- **Default port:** 30000 (`python -m sglang.srt.entrypoints.openai`) · GPU-first, prefix
-  caching, speculative decoding, multimodal
-- High-performance serving framework (LMSYS); also runnable inside LocalAI
+- **Source:** Official SGLang OpenAI API and runtime documentation (`docs.sglang.io`, updated `2026-12-19`).
+- **Default port:** `30000` (`python -m sglang.launch_server --model-path <model>`, configurable with `--port`).
+- **Purpose:** GPU-first serving engine with RadixAttention prefix caching, structured outputs, tool calling, speculative decoding, and Prometheus observability.
 
 ## Detection
 
-- `Server` header contains `sglang` → `"SGLang"` (works today)
+- `Server` header containing `sglang` -> `"SGLang"`.
+- `/v1/models` body fingerprint (works behind proxies that strip `Server` headers):
+  - `owned_by: "sglang"` (case-insensitive) -> `"SGLang"`.
+- **Generic `Server: uvicorn` fallback:** when `/v1/models` returns `Server: uvicorn` without an explicit engine marker and `GET /version` does not confirm vLLM, `enrichModels()` probes read-only `GET /get_server_info`. A valid SGLang server-info payload confirms `"SGLang"` and updates the scan `serverType`.
+- **Behind a mixed `llama-swap` source:**
+  - `GET /running` is checked first (fail closed; idle members receive zero requests).
+  - Ready `SGLang` members are probed via `/upstream/<member>/v1/models` and `/upstream/<member>/get_server_info`.
+  - Unloaded members use `meta.llamaswap` cold metadata (`server_type: "sglang"` normalizes to `"SGLang"`) or member-name inference without waking the engine.
 
 ## Model discovery
 
-- Standard OpenAI `/v1/models` shape — **no context metadata** (context is set at server
-  start via `--context-length` / `max_model_len`). 128000 fallback + TUI override.
-- Vision models are served the same way (Llava, Qwen2.5-VL, Gemma3, Llama 3.2-VL per the
-  vision docs) — no modality metadata in `/v1/models`, so VLM status needs a TUI toggle
-  or a user override (same situation as vLLM).
+### `GET /v1/models` (OpenAI layer)
 
-## Inference
+Standard OpenAI list (`id`, `object`, `created`, `owned_by`). SGLang often omits context length on `/v1/models`; runtime context is read from `GET /get_server_info`.
 
-### `POST /v1/chat/completions`
+### `GET /get_server_info` (native enrichment endpoint)
 
-Accepts the standard OpenAI Chat Completions parameters, extended via **`extra_body`**
-(top-level fields work too; `extra_body` is the OpenAI-client idiom):
+Read-only endpoint exposing runtime server configuration:
 
-| Field | Notes |
+```json
+{
+  "version": "0.4.6",
+  "context_length": 131072,
+  "disable_radix_cache": false,
+  "max_total_num_tokens": 262144,
+  "model_path": "Qwen/Qwen3-32B"
+}
+```
+
+- Reads `sglang_version` or `version` -> `cache.engineVersion`.
+- Reads positive `context_length` -> runtime `contextWindow` (preferred over catalog fallback).
+- Reads `disable_radix_cache === true` -> `cache.sglangRadixCacheDisabled = true`.
+- Reads positive `max_total_num_tokens` -> `cache.sglangMaxTotalTokens`.
+- Confirms `serverType: "SGLang"`.
+- A missing endpoint (`404` / `405` / `501`) returns enrichment `"none"`, not `"failed"`, and never throws.
+
+## Inference (`POST /v1/chat/completions`)
+
+### Sampling fields
+
+| Field | Wire behavior on SGLang |
 | --- | --- |
-| `chat_template_kwargs` | **the main reasoning knob** — args passed to the chat-template processor, e.g. `{"enable_thinking": false}` for Qwen3 |
-| `separate_reasoning` | `true` (default when a parser is set) → `reasoning_content` / `content` split; `false` → raw output |
-| `stream_reasoning` | `false` to buffer reasoning in streaming mode |
-| `return_meta_info`, `return_logprob`, `top_logprobs` | |
-| `top_k`, `min_p`, `max_new_tokens`, `repetition_penalty`, `presence_penalty`, `frequency_penalty` | native sampling params (all accept top-level or `extra_body`) |
-| `logit_bias` | `-100…100`, token-id keys — **supported** (vLLM/oMLX omit it) |
-| `structured_outputs` | JSON / regex / **EBNF** |
-| `min_new_tokens` | |
-| LoRA | `model: "base-model:adapter-name"` syntax |
+| `temperature`, `top_p`, `presence_penalty`, `frequency_penalty` | Standard OpenAI sampling fields. |
+| `top_k`, `min_p` | Accepted directly on the OpenAI endpoint. |
+| `repetition_penalty` | **Accepted.** Selected by `repetitionPenaltyKeyForServer("SGLang")`. |
+| `store`, `prompt_cache_key`, `prompt_cache_retention` | Cloud-only fields; disabled by `localModelCompat("SGLang")`. |
 
-### `POST /v1/completions`
+### Thinking controls
 
-Same extension surface (logit bias documented for both).
+- Server flag `--reasoning-parser <name>` (for example `qwen3`, `deepseek-r1`, `gemma4`) splits reasoning tokens into `message.reasoning_content` / `delta.reasoning_content`.
+- Thinking controls are sent through `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`).
+- `preserveThinkingKeyForServer("SGLang")` returns `"preserve_thinking"`.
 
-### Other endpoints
+### Adapter `compat`
 
-`/v1/embeddings` (embedding models), vision chat (same `/v1/chat/completions` with image
-parts), tool calling via native function-call parsers.
+`localModelCompat("SGLang", userCompat)` disables cloud-only fields and session affinity headers:
 
-## Reasoning — the parser model
+- `supportsStore: false`
+- `supportsLongCacheRetention: false`
+- `promptCacheKeyMode: "disabled"`
+- `sendSessionAffinityHeaders: false`
+- `supportsMidConvoSystemMessages: false`
+- `supportsMidConvoToolAdditions: false`
 
-Server flag **`--reasoning-parser <name>`** selects the tag parser; then the API splits
-reasoning into `message.reasoning_content` (non-stream) / `delta.reasoning_content`
-(streaming). Supported models & parsers (from the docs table):
+Explicit user `compat` overrides always take precedence.
 
-| Model family | Parser | Thinking toggle |
+## KV caching and `/discover doctor` telemetry
+
+### Passive scan metadata and warnings
+
+- Records `engineVersion`, `sglangMaxTotalTokens`, and `sglangRadixCacheDisabled` from `GET /get_server_info`.
+- When `disable_radix_cache` is `true`, `/discover doctor` prints an explicit cache warning (`disable_radix_cache=true (RadixAttention prefix caching disabled)`).
+
+### Live Prometheus telemetry (`GET /metrics`)
+
+`/discover doctor` queries read-only `GET /metrics` (2 s timeout, optional `Authorization: Bearer <key>`, zero external parser dependencies, never throws, strict fail-closed `GET /running` check behind `/upstream/<member>` and mixed `llama-swap`):
+
+| Prometheus metric | Doctor field | Notes |
 | --- | --- | --- |
-| DeepSeek-R1 (R1, R1-0528, R1-Distill, V3.1, …) | `deepseek_r1` | — |
-| Qwen3 / Qwen3-Thinking | `qwen3` | `chat_template_kwargs.enable_thinking` (`false` off) |
-| Gemma 4 | `gemma4` | — |
-| Apertus 2509 | `apertus2509` | `enable_thinking` param |
-| …more in the upstream table | | |
+| `sglang:cache_hit_rate` | `cacheHitPct` | Normalized from `[0, 1]` ratio to `%` (averaged across ranks/series). |
+| `sglang:token_usage` | `kvUsagePct` | Normalized from `[0, 1]` ratio to `%` (averaged across ranks/series). |
+| `sglang:num_running_reqs` | `runningRequests` | Summed across series. |
 
-**Thinking is on/off via `chat_template_kwargs`** — exactly the mechanism the plugin's
-profile `chatTemplateKwargs` already stores. The oMLX Qwen special-case
-(`thinkingFormat: "qwen-chat-template"`) has a direct SGLang analogue.
+## Support status
 
-## Gaps / tuning work
-
-1. **Thinking detection**: SGLang models with a configured parser are reasoning-capable —
-   but the plugin can't see the parser config from `/v1/models`. Options: (a) user toggle
-   in the TUI (like the oMLX Qwen heuristic), (b) probe a tiny completion and inspect for
-   `reasoning_content`. Both are cheap; (a) is safer.
-2. When toggled on, set `supportsReasoningEffort: true` + the Qwen-style
-   `chat_template_kwargs` profile support (the storage already exists; only the
-   server-type special-case is missing, mirroring `omlx.md`).
-3. **`logit_bias`** is supported — could unlock a future "token bias" profile field.
-4. Sampling: `min_p`, `top_k`, `repetition_penalty` all first-class — plugin mapping is
-   already correct for SGLang. ✅
-5. Context window: no runtime metadata — keep fallback + override.
+- **Direct SGLang (`http://host:30000` or `/upstream/<member>`):** detected as `"SGLang"`, enriched via `GET /get_server_info`, and monitored via Prometheus `GET /metrics`.
+- **Generic `Server: uvicorn` proxy:** confirmed automatically via `GET /get_server_info`.
+- **Mixed `llama-swap` root:** detected and probed only when `/running` reports the member as `ready`.
+- **Wire contract:** `repetition_penalty`, `chat_template_kwargs`, cloud-leak-free `localModelCompat`, passive `disable_radix_cache` warnings, and live doctor telemetry.

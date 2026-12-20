@@ -1,0 +1,32 @@
+{
+  "id": "kimi-k2-thinking",
+  "label": "Kimi K2 Thinking",
+  "sources": [
+    "https://huggingface.co/moonshotai/Kimi-K2-Thinking",
+    "https://huggingface.co/moonshotai/Kimi-K2-Thinking/raw/main/chat_template.jinja",
+    "https://unsloth.ai/docs/models/tutorials/kimi-k2-thinking-how-to-run-locally.md"
+  ],
+  "match": [
+    "kimi[-_ ]?k2[-_ ]?thinking"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 262144
+  },
+  "sampling": {
+    "off": {
+      "temperature": 1,
+      "minP": 0.01
+    },
+    "on": {
+      "temperature": 1,
+      "minP": 0.01
+    }
+  },
+  "notes": {
+    "thinking": "Always-thinking reasoning model with no enable_thinking toggle or reasoning_effort control in chat_template.jinja.",
+    "sampling": "Moonshot card recommends temperature=1.0; Unsloth guide pairs it with min_p=0.01."
+  }
+}

@@ -70,6 +70,7 @@ export const DISCOVER_ACTIONS: readonly DiscoverAction[] = [
 	// --- Sources (add/remove dual-pathed today; rename/auth/defaults TUI-only) ---
 	{ key: "source:<name>", verb: "source open <name>", appMethod: "findSource" },
 	{ key: "source:add", verb: "source add <url>", appMethod: "saveSource" },
+	{ key: "source:scan-local", verb: "scan-local", appMethod: "listSources" },
 	{ key: "source:remove", verb: "source remove <name> --yes", appMethod: "removeSource" },
 	{ key: "source:rename", verb: "source rename <name> <new>", appMethod: "renameSource" },
 	{ key: "source:credential", verb: "source auth <name> --key-from-env API_KEY", appMethod: "setCredential" },
@@ -84,6 +85,7 @@ export const DISCOVER_ACTIONS: readonly DiscoverAction[] = [
 	{ key: "model:<id>:defaults", verb: "model <id> defaults off", appMethod: "saveSource" },
 	{ key: "model:<id>:family", verb: "model <id> family auto", appMethod: "saveSource" },
 	{ key: "model:<id>:hidden", verb: "model <id> hidden on", appMethod: "saveSource" },
+	{ key: "model:<id>:test", verb: "model <id> test", appMethod: "listSources" },
 
 	// --- Presets CRUD (index.ts:1103/1243/1262) ---
 	{ key: "presets", verb: "", appMethod: "profiles" },
@@ -91,6 +93,7 @@ export const DISCOVER_ACTIONS: readonly DiscoverAction[] = [
 	{ key: "preset:<modelId>:<slug>:<field>", verb: "preset set <name> <modelId> <slug> <field> <n>", appMethod: "saveProfile" },
 	{ key: "preset:<modelId>:<slug>:remove", verb: "preset remove <name> <modelId> <slug> --yes", appMethod: "removeProfile" },
 	{ key: "preset:<modelId>:defaults", verb: "preset defaults <name> <modelId> --yes", appMethod: "applyFamilyDefaults" },
+	{ key: "preset:<modelId>:recipe", verb: "", appMethod: "saveProfile" },
 
 	// --- Adaptive routing (index.ts:994/1164/1165) ---
 	{ key: "routing", verb: "", appMethod: "profileRouting" },
@@ -119,6 +122,7 @@ export const IMPLEMENTED_PANEL_KEYS: readonly string[] = [
 	"routing",
 	"source:<name>",
 	"source:add",
+	"source:scan-local",
 	"source:remove",
 	"source:rename",
 	"source:credential",
@@ -131,7 +135,9 @@ export const IMPLEMENTED_PANEL_KEYS: readonly string[] = [
 	"model:<id>:defaults",
 	"model:<id>:family",
 	"model:<id>:hidden",
+	"model:<id>:test",
 	"preset:<modelId>:defaults",
+	"preset:<modelId>:recipe",
 	"preset:<modelId>:<slug>",
 	"preset:<modelId>:<slug>:<field>",
 	"preset:<modelId>:<slug>:remove",

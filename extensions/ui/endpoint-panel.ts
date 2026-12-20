@@ -13,7 +13,7 @@
  */
 
 import { formatAge } from "./home.ts";
-import { KNOWN_REASONING_EFFORTS } from "../profiles.ts";
+import { KNOWN_REASONING_EFFORTS, PRESET_RECIPES, type PresetRecipe, type PresetRecipeId } from "../profiles.ts";
 import {
 	BACK_KEY,
 	pageRows,
@@ -34,6 +34,8 @@ export const SOURCE_SETTINGS_PANEL_ROWS = 23;
 export const MODEL_PANEL_ROWS = 23;
 /** Fixed frame height — custom presets & aliases list. */
 export const PRESETS_PANEL_ROWS = 23;
+/** Fixed frame height — 1-click preset recipe picker. */
+export const PRESET_RECIPES_PANEL_ROWS = 23;
 /** Fixed frame height — preset editor. */
 export const PRESET_PANEL_ROWS = 23;
 /** Fixed frame height — adaptive alias routing editor. */
@@ -137,6 +139,12 @@ export function rescanNeedsConfirm(source: EndpointPanelSource): boolean {
 export function rescanConfirmMessage(source: EndpointPanelSource): string {
 	const member = upstreamMember(source.baseUrl)?.member ?? source.name;
 	return `Press enter again to start the engine "${member}" of "${source.name}" — the engine that runs now stops.`;
+}
+
+/** The text of the first press on a "Test for agents" row when the llama-swap member is not running. */
+export function modelTestConfirmMessage(source: EndpointPanelSource, modelId: string): string {
+	const member = upstreamMember(source.baseUrl)?.member ?? source.name;
+	return `Press enter again to test "${modelId}" — starts the engine "${member}" of "${source.name}" and stops the active engine.`;
 }
 
 function sourceStatusBadge(s: EndpointPanelSource): string {
@@ -415,6 +423,8 @@ export interface ModelPanelModel {
 	reportSource: string;
 	/** One line when the engine loads the model with less context than the model accepts. */
 	contextWarning?: string;
+	/** One line when the effective context window is tight for coding agents (`<= 16,384`). */
+	agentContextWarning?: string;
 	presetCount: number;
 	routingSummary: string;
 	overridden: boolean;
@@ -423,6 +433,8 @@ export interface ModelPanelModel {
 export interface ModelPanelInput {
 	version: string;
 	sourceName: string;
+	/** Optional source metadata (enables idle llama-swap confirmation on the Test row). */
+	source?: EndpointPanelSource;
 	model: ModelPanelModel;
 	armed?: readonly string[];
 }
@@ -533,6 +545,30 @@ export function buildModelSnapshot(input: ModelPanelInput): BuiltPanel {
 	const armed = input.armed ?? [];
 	const m = input.model;
 	const clearKey = `model:${m.id}:clear`;
+	const testKey = `model:${m.id}:test`;
+	const testUpstream = input.source ? upstreamMember(input.source.baseUrl) : null;
+	const testRow: PanelRow =
+		input.source && rescanNeedsConfirm(input.source) && testUpstream
+			? {
+					key: testKey,
+					label: "Test for agents",
+					...armCell(testKey, `start "${testUpstream.member}" · stops active engine`, armed),
+					kind: "action",
+				}
+			: testUpstream
+				? {
+						key: testKey,
+						label: "Test for agents",
+						value: `tools, thinking, KV cache · starts "${testUpstream.member}"`,
+						valueStyle: "warning",
+						kind: "action",
+					}
+				: {
+						key: testKey,
+						label: "Test for agents",
+						value: "tools, thinking, KV cache ›",
+						kind: "action",
+					};
 	const overrides = modelOverrideRows(m);
 	const actions: PanelRow[] = [
 		{
@@ -541,6 +577,7 @@ export function buildModelSnapshot(input: ModelPanelInput): BuiltPanel {
 			value: customizeSummary(m),
 			kind: "action",
 		},
+		testRow,
 		m.overridden
 			? { key: clearKey, label: "Reset overrides", ...armCell(clearKey, `overrides on "${m.id}"`, armed), kind: "action" }
 			: { key: clearKey, label: "Reset overrides", value: "using automatic values", valueStyle: "muted", kind: "info", disabled: true },
@@ -553,6 +590,7 @@ export function buildModelSnapshot(input: ModelPanelInput): BuiltPanel {
 		`thinking: ${describeThinkingProfile(m.thinking)}`,
 	];
 	const shortcuts: PanelShortcut[] = [
+		{ key: "t", label: "test", action: testKey },
 		{ key: "p", label: "presets", action: `model:${m.id}:presets` },
 		{ key: "v", label: "vision", action: `model:${m.id}:vision` },
 		{ key: "q", label: "back", action: BACK_KEY },
@@ -572,9 +610,11 @@ export function buildModelSnapshot(input: ModelPanelInput): BuiltPanel {
 						? `hidden from /model: pi does not register this model${m.overridden ? " · custom override" : ""}`
 						: m.contextWarning
 							? `⚠ ${m.contextWarning}`
-							: m.hasDefaults && m.defaultsOn
-								? "base model adapts automatically on Shift-Tab · no @adaptive alias needed"
-								: `each row shows the effective value and its source${m.overridden ? " · custom override" : ""}`,
+							: m.agentContextWarning
+								? `⚠ ${m.agentContextWarning}`
+								: m.hasDefaults && m.defaultsOn
+									? "base model adapts automatically on Shift-Tab · no @adaptive alias needed"
+									: `each row shows the effective value and its source${m.overridden ? " · custom override" : ""}`,
 				],
 				idleMessage: `edits save and re-register immediately for "${m.id}"`,
 				shortcuts,
@@ -641,16 +681,23 @@ export function buildPresetsSnapshot(input: PresetsPanelInput): BuiltPanel {
 			: `${input.routingSummary} ›`;
 	const actions: PanelRow[] = [
 		{ key: `preset:${input.modelId}:add`, label: "Create custom preset", value: "+ new fixed or routed preset", kind: "action" },
+		{
+			key: `preset:${input.modelId}:recipe`,
+			label: "Create from recipe…",
+			value: "Strict JSON, Fast Subagent, Deep Architect ›",
+			kind: "action",
+		},
 		presetDefaultsRow(input.modelId, input.defaults, input.armed),
 		{ key: `routing:${input.modelId}`, label: "Adaptive alias (@adaptive)…", value: routingValue, kind: "action" },
 		{ key: BACK_KEY, label: "Back to model", value: "esc", kind: "action", valueStyle: "muted" },
 	];
 	const shortcuts: PanelShortcut[] = [
 		{ key: "n", label: "new", action: `preset:${input.modelId}:add` },
+		{ key: "c", label: "recipe", action: `preset:${input.modelId}:recipe` },
 		{ key: "r", label: "routing", action: `routing:${input.modelId}` },
 		{ key: "q", label: "back", action: BACK_KEY },
 	];
-	// 1 top + 2 summary + 2 headers + 4 actions + 2 detail + 1 msg + 1 shortcuts + 1 nav + 1 bottom = 15 → 8 preset rows.
+	// 1 top + 2 summary + 2 headers + 5 actions + 2 detail + 1 msg + 1 shortcuts + 1 nav + 1 bottom = 16 → 7 preset rows.
 	const chrome = 1 + 2 + 2 + actions.length + 2 + 1 + (shortcuts.length ? 1 : 0) + 1 + 1;
 	const rows = input.presets.length
 		? input.presets.map(
@@ -689,13 +736,74 @@ export function buildPresetsSnapshot(input: PresetsPanelInput): BuiltPanel {
 					input.defaults ? describePresetDefaults(input.defaults) : `adaptive alias: ${input.routingSummary}`,
 					`adaptive alias: ${input.routingSummary}${pageNote}`,
 				],
-				idleMessage: "enter edits a preset · n creates · r adaptive alias · esc back",
+				idleMessage: "enter edits a preset · n creates · c recipe · r adaptive alias · esc back",
 				shortcuts,
 			},
 			PRESETS_PANEL_ROWS,
 		),
 		page: window.page,
 		pages: window.pages,
+	};
+}
+
+// ---------------------------------------------------------------------------
+// 1-click preset recipes picker (exact 23-row fixed frame)
+// ---------------------------------------------------------------------------
+
+export interface PresetRecipesPanelInput {
+	version: string;
+	sourceName: string;
+	modelId: string;
+	recipes?: readonly PresetRecipe[];
+}
+
+const RECIPE_DISPLAY: Record<PresetRecipeId, { label: string; value: string }> = {
+	"strict-json": { label: "Strict JSON / Deterministic", value: "temp 0.2 · thinking off · structured tools ›" },
+	"fast-subagent": { label: "Fast Subagent", value: "thinking off / lowest effort · low latency ›" },
+	"deep-architect": { label: "Deep Coding / Architect", value: "highest effort · preserve thinking ›" },
+};
+
+export function presetRecipeKey(modelId: string, recipeId: PresetRecipeId): string {
+	return `preset:${modelId}:recipe:${recipeId}`;
+}
+
+export function buildPresetRecipesSnapshot(input: PresetRecipesPanelInput): BuiltPanel {
+	const recipes = input.recipes ?? PRESET_RECIPES;
+	const recipeRows: PanelRow[] = recipes.map((recipe): PanelRow => {
+		const display = RECIPE_DISPLAY[recipe.id];
+		return {
+			key: presetRecipeKey(input.modelId, recipe.id),
+			label: display?.label ?? recipe.label,
+			value: display?.value ?? `${recipe.description} ›`,
+			kind: "action",
+		};
+	});
+	const actions: PanelRow[] = [
+		{ key: BACK_KEY, label: "Back to presets", value: "esc", kind: "action", valueStyle: "muted" },
+	];
+	const shortcuts: PanelShortcut[] = [{ key: "q", label: "back", action: BACK_KEY }];
+	return {
+		snapshot: padToFrame(
+			{
+				title: `Preset recipes: ${input.modelId}`,
+				summaryLines: [
+					`v${input.version} · source ${input.sourceName} · 1-click coding-agent presets`,
+					"tailored automatically to this model's supported thinking controls",
+				],
+				sections: [
+					{ title: `Recipes (${recipeRows.length})`, rows: recipeRows },
+					{ title: "Navigation", rows: actions },
+				],
+				detailLines: [
+					"creates and registers a ready-to-use visible preset alias (@slug) immediately",
+				],
+				idleMessage: "enter creates a preset from the selected recipe · esc back",
+				shortcuts,
+			},
+			PRESET_RECIPES_PANEL_ROWS,
+		),
+		page: 0,
+		pages: 1,
 	};
 }
 

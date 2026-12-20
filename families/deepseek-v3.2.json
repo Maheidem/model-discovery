@@ -1,0 +1,50 @@
+{
+  "id": "deepseek-v3.2",
+  "label": "DeepSeek V3.2",
+  "sources": [
+    "https://huggingface.co/deepseek-ai/DeepSeek-V3.2",
+    "https://huggingface.co/deepseek-ai/DeepSeek-V3.2/raw/main/generation_config.json",
+    "https://huggingface.co/deepseek-ai/DeepSeek-V3.2/raw/main/encoding/encoding_dsv32.py",
+    "https://raw.githubusercontent.com/ggml-org/llama.cpp/master/models/templates/deepseek-ai-DeepSeek-V3.2.jinja"
+  ],
+  "match": [
+    "^(?!.*[-_]base(?![a-z0-9])).*deepseek[-_ ]?v?3[._]2(?!\\d)"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 163840
+  },
+  "variants": [
+    {
+      "match": [
+        "speciale"
+      ],
+      "capabilities": {
+        "tools": false
+      }
+    }
+  ],
+  "thinking": {
+    "toggle": true,
+    "efforts": [],
+    "readsPreserve": false,
+    "sendPreserve": false,
+    "defaultOn": false
+  },
+  "sampling": {
+    "off": {
+      "temperature": 1,
+      "topP": 0.95
+    },
+    "on": {
+      "temperature": 1,
+      "topP": 0.95
+    }
+  },
+  "notes": {
+    "thinking": "Official HF repo ships Python encoding_dsv32.py (thinking_mode=chat|thinking, drop_thinking=true) without a Jinja file; llama.cpp template reads enable_thinking (default false). DeepSeek-V3.2-Speciale is reasoning-only without tool calling.",
+    "sampling": "Official generation_config.json and README recommend temperature=1.0, top_p=0.95."
+  }
+}

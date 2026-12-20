@@ -11,6 +11,7 @@ mlx-lm / MTPLX) the server source code.
 > The Ollama and LM Studio pages were written again on 2026-11-27 from the answers of live
 > servers. The Basalt page was written on 2026-12-17 from live captures on Basalt 0.8.0.
 > The Splash page was written on 2026-12-19 from Splash 1.8.2 server source.
+> The vLLM and SGLang pages were updated on 2026-12-19 for native enrichment and Prometheus telemetry.
 > The other pages have the research of 2026-08-28.
 
 ## Providers covered
@@ -20,12 +21,12 @@ mlx-lm / MTPLX) the server source code.
 | llama.cpp (`llama-server`) | 8080 | [llama-cpp.md](llama-cpp.md) | ✅ detected + `/props` & router `/models` enrichment |
 | Basalt (`jesdga95/basalt`) | 8084 | [basalt.md](basalt.md) | ✅ detected (direct and behind mixed `llama-swap`) + `/props` & `reasoning.supported_efforts` enrichment + `repetition_penalty` & `preserve_reasoning` wire keys |
 | Splash (`splash serve`) | 8000 | [splash.md](splash.md) | ✅ detected (direct and behind mixed `llama-swap`) + `/status` & `reasoning`/`vision`/`input_modalities` enrichment + `later_system`-gated `compat`, `repetition_penalty`, `llguidance` schema repair & live doctor telemetry |
-| vLLM | 8000 | [vllm.md](vllm.md) | ✅ detected, metadata gap |
+| vLLM | 8000 | [vllm.md](vllm.md) | ✅ detected (`Server`, `owned_by`, `root` + `max_model_len`, or `uvicorn` + `/version`) + `/version` enrichment + Prometheus `/metrics` doctor telemetry |
 | Ollama | 11434 | [ollama.md](ollama.md) | ✅ detected (also through a proxy) + `/api/tags`, `/api/ps`, `/api/show` enrichment; OpenAI sampling fields only |
 | LM Studio | 1234 | [lm-studio.md](lm-studio.md) | ✅ detected (also through a proxy) + `/api/v0/models`, `/api/v1/models` enrichment |
 | oMLX | 8000 | [omlx.md](omlx.md) | ✅ best-supported (own server + status enrichment) |
 | MTPLX | 8000 | [mtplx.md](mtplx.md) | ✅ detected via `capability` field (0.7.0) |
-| SGLang | 30000 | [sglang.md](sglang.md) | ✅ detected, thinking gap |
+| SGLang | 30000 | [sglang.md](sglang.md) | ✅ detected (`Server`, `owned_by`, or `uvicorn` + `/get_server_info`) + `/get_server_info` enrichment (`context_length`, `disable_radix_cache` warning) + Prometheus `/metrics` doctor telemetry |
 | mlx-lm (official MLX) | 8080 | [mlx-lm.md](mlx-lm.md) | ⚠️ undetected, no metadata |
 | LocalAI / KoboldCpp / Jan / TGI / mlx-openai-server | — | [other.md](other.md) | ⚠️ generic only |
 
@@ -36,8 +37,9 @@ mlx-lm / MTPLX) the server source code.
 2. **Detect server type** (`detectServerType`):
    - `Server` header containing `llama-cpp`/`llama.cpp`, `basalt`, `splash`, `ollama`, `vllm`, `sglang`,
      `lm-studio`/`lmstudio`, `omlx`; `X-Powered-By: omlx`
-   - `owned_by` fallbacks: `omlx`, `basalt`, `splash`, `vllm`, `llamacpp`, `llama-swap`, `organization_owner` (LM Studio), `library` (Ollama)
-   - body fingerprints: `basalt` object -> Basalt; `meta.llamaswap` -> llama-swap; **`capability` field on `/v1/models` entries → MTPLX** (0.7.0)
+   - `owned_by` fallbacks: `omlx`, `basalt`, `splash`, `vllm`, `sglang`, `llamacpp`, `llama-swap`, `organization_owner` (LM Studio), `library` (Ollama)
+   - body fingerprints: `basalt` object -> Basalt; `meta.llamaswap` -> llama-swap; **`capability` field on `/v1/models` entries → MTPLX** (0.7.0); `root` + `max_model_len` -> vLLM
+   - generic `Server: uvicorn` fallback: `GET /version` confirms vLLM; else `GET /get_server_info` confirms SGLang
    - model ids containing `:` → Ollama
    - else `OpenAI-compatible`
 3. **Native-endpoint enrichment** (`enrichModels`) — one best-effort pass, fills
@@ -47,6 +49,8 @@ mlx-lm / MTPLX) the server source code.
    - llama.cpp `GET /props` → runtime `n_ctx`, `modalities.vision` and `chat_template` (single-model); when `role: "router"`, probes `GET /models` for unloaded models and per-model `status.args`/`status.preset`/`architecture`
    - Basalt `GET /props` (or `GET /props?model=<id>` on `--config` multi-model servers) + `/v1/models` `reasoning.supported_efforts` → runtime `n_ctx`, `modalities.vision`, `--lazy` load state, thinking controls, and `supports_preserve_reasoning`
    - Splash `GET /status` + `/v1/models` `reasoning`, `vision`, `input_modalities` → runtime `max_context_tokens`, vision, `reasoning_switch`, `chat_template.later_system`, `later_tools`, `weights.released`, `prep_slots`, `gpu_share`, and SSD disk usage
+   - vLLM `GET /version` (also probed on generic `Server: uvicorn`) → confirms `"vLLM"` and stores `cache.engineVersion`; `/discover doctor` probes Prometheus `GET /metrics`
+   - SGLang `GET /get_server_info` (also probed on generic `Server: uvicorn`) → confirms `"SGLang"` and stores `cache.engineVersion`, runtime `context_length`, `max_total_num_tokens`, and `disable_radix_cache` warning; `/discover doctor` probes Prometheus `GET /metrics`
    - llama-swap `GET /running` (fail closed) → probes `/upstream/<member>/v1/models` and `/props` only for ready members; reads official `meta.llamaswap` cold metadata (`issue #264`) for unloaded members without waking them; keeps per-model `serverType` so mixed sources send the right wire keys
    - oMLX `GET /v1/models/status` → effective `max_context_window`, `max_tokens`,
      `loaded`, `thinking_default` (matched by physical id *and* user alias)
@@ -112,13 +116,18 @@ data. A failed call (a timeout, a connection error, another status) keeps the na
 of the earlier scan for each model with the same id. `tests/enrichment.test.ts` and
 `tests/engines.test.ts` cover it with local HTTP fixtures.
 
+## Done in 0.19.0 (vLLM and SGLang)
+
+| # | Provider | What changed |
+| --- | --- | --- |
+| 15 | vLLM | Detected via `Server` header, `owned_by: "vllm"`, `root` + `max_model_len`, or `Server: uvicorn` + `GET /version`. Enriched via read-only `GET /version` (`cache.engineVersion`). `/discover doctor` parses Prometheus `GET /metrics` (`prefix_cache_hits_total`/`prefix_cache_queries_total`, `gpu_prefix_cache_hit_rate`, `kv_cache_usage_perc`/`gpu_cache_usage_perc`, `num_requests_running`) with Bearer auth and L019 fail-closed protection. |
+| 16 | SGLang | Detected via `Server` header, `owned_by: "sglang"`, or `Server: uvicorn` + `GET /get_server_info`. Enriched via read-only `GET /get_server_info` (`engineVersion`, runtime `context_length`, `max_total_num_tokens`, and `disable_radix_cache` warning). `/discover doctor` parses Prometheus `GET /metrics` (`cache_hit_rate`, `token_usage`, `num_running_reqs`) with Bearer auth and L019 fail-closed protection. |
+
 ## Remaining gaps (next tuning candidates, ranked)
 
 | # | Provider | Gap | What's available but unused |
 | --- | --- | --- | --- |
-| 2 | vLLM | `/v1/models` has no context info → 128000 fallback | server was started with `--max-model-len`; some builds expose `/get_model_info` (verify at runtime); top-level `reasoning_effort` + `--reasoning-parser` thinking could be detected/advertised |
 | 7 | mlx-lm | No detection signal, zero metadata | needs a **manual server-type field** in the TUI (would also help Jan/LocalAI/KoboldCpp/TGI) |
-| 8 | SGLang | thinking via `chat_template_kwargs` + `--reasoning-parser` not advertised | map `reasoning_content` support per parser like oMLX's Qwen special-case (TUI toggle) |
 | 9 | Ollama | The OpenAI layer maps only `temperature`, `top_p`, `presence_penalty`, `frequency_penalty` | **native `/api/chat`** accepts all sampling values in `options` — a backend migration, not a config flip |
 
 ## Conventions used in the per-provider docs

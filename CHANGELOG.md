@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.19.0] - 2026-12-20
+
+### Added
+
+- **Zero-Config Localhost Auto-Discovery (`extensions/local-scan.ts`, `extensions/commands.ts`, `extensions/ui/home.ts`, `extensions/ui/add-panel.ts`, `extensions/index.ts`):**
+  - Added `/discover scan-local` and the 23-row `Scan localhost…` picker from Home and Add Source.
+  - Concurrently probes standard local ports (`8123`, `8000`, `8080`, `8081`, `11434`, `1234`, `30000`), detects authenticated engines (`401`/`403`, e.g., oMLX/Splash), deduplicates `localhost`/`127.0.0.1`/`[::1]`, and strictly skips `llama-swap` `/upstream/*` paths so standby engines are never woken.
+- **Agent Readiness Smoke Test (`extensions/agent-probe.ts`, `extensions/commands.ts`, `extensions/ui/endpoint-panel.ts`, `extensions/index.ts`):**
+  - Added `/discover model <id> test [--source <name>]` and the `Test for agents` action on the Model panel (with two-press confirmation for idle `llama-swap` members).
+  - Runs 3 micro-probes against the selected model: **tool calling** (including `$defs`/`$ref` schema repair), **thinking control** (detecting `<think>`/`[THINK]` or `delta.reasoning` leaks into `content` and off-level leaks), and **2-turn KV cache + tok/s** (`cached_tokens` / `timings.cache_n`), with full secret redaction.
+- **First-class `vLLM` and `SGLang` provider support (`extensions/providers.ts`, `extensions/profiles.ts`, `extensions/model-plan.ts`, `extensions/ui-model.ts`, `families/index.json`, `docs/providers/vllm.md`, `docs/providers/sglang.md`):**
+  - Native engine detection via `/version`, `/get_server_info`, and `/v1/models` body signatures; `vLLM` and `SGLang` added to `LOCAL_ENGINES` for deterministic `$defs`/`$ref` schema repair and to `families/index.json` `servers`.
+  - Passive cache enrichment (including SGLang `disable_radix_cache` warning) and live Prometheus `/metrics` telemetry parsing in `/discover doctor` (prefix cache hit ratio, radix cache hit rate, KV cache usage, running/waiting requests).
+- **1-Click Preset Recipes & Agent Guardrails (`extensions/profiles.ts`, `extensions/model-plan.ts`, `extensions/ui/endpoint-panel.ts`, `extensions/ui-model.ts`, `extensions/index.ts`):**
+  - Added `PRESET_RECIPES` (`strict-json`, `fast-subagent`, `deep-architect`), `buildRecipePreset`, and the 23-row `Create from recipe…` picker in the Presets panel.
+  - Added `agentContextWarning` (`<= 16,384` tokens) in the Model panel and `/discover doctor`.
+  - Added a once-per-session soft notification (`notifiedToken0Switch`) on `thinking_level_select` when switching thinking levels mid-conversation on token-0 effort-injection families (`isToken0EffortFamily`).
+- **Community Open-Weight Model Families Pack (`families/*.json`, `families/index.json` rev `5` → `6`, 38 total families):**
+  - Added 23 primary-source-verified families across DeepSeek (`deepseek-r1`, `deepseek-v3.1`, `deepseek-v3.2`, `deepseek-v4`, `deepseek-v4.1`), GLM (`glm-4.6`, `glm-4.7`, `glm-5`, `glm-5.2`, `glm-5.3`), GPT-OSS (`gpt-oss`), MiniMax (`minimax-m2`, `minimax-m3`, `minimax-m3.1`), Kimi (`kimi-k2`, `kimi-k2-thinking`, `kimi-k2.5`, `kimi-k2.6`, `kimi-k2.7-code`, `kimi-k3`), K2-Horizon (`k2-horizon`), Mistral Small 4 (`mistral-small-4`), and Devstral (`devstral`), including 9 newly verified token-0 effort families in `isToken0EffortFamily`.
+
+### Changed
+
+- Updated [README.md](README.md) and [docs/model-families.md](docs/model-families.md) for `vLLM`, `SGLang`, localhost scanning, agent readiness testing, preset recipes, and all 38 bundled model families; replaced a legacy LAN IP example comment in `extensions/providers.ts`.
+
 ## [0.18.0] - 2026-12-19
 
 ### Added

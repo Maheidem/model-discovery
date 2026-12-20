@@ -108,6 +108,7 @@ export interface ResolvedModel {
 
 export const FALLBACK_CONTEXT_WINDOW = 128_000;
 export const FALLBACK_MAX_TOKENS = 16_384;
+export const AGENT_MIN_CONTEXT_WINDOW = 16_384;
 
 /**
  * The engines that list the capabilities of each model. For these engines, a
@@ -149,6 +150,17 @@ export function contextLimitWarning(
 	if (contextWindow >= maxContextWindow) return null;
 	const number = (value: number): string => value.toLocaleString("en-US");
 	return `engine context ${number(contextWindow)} (${CONTEXT_ORIGIN_TEXT[contextWindowFrom]}) of ${number(maxContextWindow)} maximum · ${where}`;
+}
+
+/**
+ * One-line warning when a visible chat model's effective context window is
+ * `<= 16,384` tokens, which is tight for coding agents with tool definitions.
+ * Returns `undefined` for hidden models, non-chat models, or larger windows.
+ */
+export function agentContextWarning(resolved: ResolvedModel): string | undefined {
+	if (resolved.hidden || resolved.kind !== "chat") return undefined;
+	if (resolved.contextWindow > AGENT_MIN_CONTEXT_WINDOW) return undefined;
+	return `Context ${resolved.contextWindow.toLocaleString("en-US")} is tight for coding agents with tools (recommended >= 32,768).`;
 }
 
 /** The preset kind of a level control: "off", "on", or the effort name. */

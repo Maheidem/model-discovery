@@ -1,0 +1,41 @@
+{
+  "id": "deepseek-v3.1",
+  "label": "DeepSeek V3.1",
+  "sources": [
+    "https://huggingface.co/deepseek-ai/DeepSeek-V3.1",
+    "https://huggingface.co/deepseek-ai/DeepSeek-V3.1-Terminus",
+    "https://huggingface.co/deepseek-ai/DeepSeek-V3.1-Terminus/raw/main/generation_config.json",
+    "https://raw.githubusercontent.com/ggml-org/llama.cpp/master/models/templates/deepseek-ai-DeepSeek-V3.1.jinja",
+    "https://unsloth.ai/docs/models/tutorials/deepseek-v3.1-how-to-run-locally.md"
+  ],
+  "match": [
+    "^(?!.*[-_]base(?![a-z0-9])).*deepseek[-_ ]?v?3[._]1(?!\\d)"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 163840
+  },
+  "thinking": {
+    "toggle": true,
+    "efforts": [],
+    "readsPreserve": false,
+    "sendPreserve": false,
+    "defaultOn": false
+  },
+  "sampling": {
+    "off": {
+      "temperature": 0.6,
+      "topP": 0.95
+    },
+    "on": {
+      "temperature": 0.6,
+      "topP": 0.95
+    }
+  },
+  "notes": {
+    "thinking": "CAVEAT: Official HF tokenizer_config.json reads thinking (default false), not enable_thinking. llama.cpp (deepseek-ai-DeepSeek-V3.1.jinja), Unsloth GGUFs, vLLM, and SGLang accept enable_thinking as an alias.",
+    "sampling": "Official generation_config.json and Unsloth guide agree: temperature=0.6, top_p=0.95."
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "id": "kimi-k2.7-code",
+  "label": "Kimi K2.7 Code",
+  "sources": [
+    "https://huggingface.co/moonshotai/Kimi-K2.7-Code",
+    "https://huggingface.co/moonshotai/Kimi-K2.7-Code/raw/main/chat_template.jinja",
+    "https://huggingface.co/moonshotai/Kimi-K2.7-Code/raw/main/generation_config.json",
+    "https://unsloth.ai/docs/models/kimi-k2.7-code.md"
+  ],
+  "match": [
+    "^(?!.*(?:^|[/\\\\])mmproj[-_]).*kimi[-_ ]?k2[._]7(?!\\d)"
+  ],
+  "capabilities": {
+    "image": true,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 262144
+  },
+  "sampling": {
+    "off": {
+      "temperature": 1,
+      "topP": 0.95
+    },
+    "on": {
+      "temperature": 1,
+      "topP": 0.95
+    }
+  },
+  "notes": {
+    "thinking": "Thinking-only with preserve_thinking unconditionally baked into chat_template.jinja; instant mode is not supported and no toggle or reasoning_effort exists.",
+    "sampling": "Official generation_config.json, card, and Unsloth guide agree: temperature=1.0, top_p=0.95."
+  }
+}

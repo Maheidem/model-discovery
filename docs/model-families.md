@@ -99,7 +99,28 @@ With no server value, the name decides: `asr`, `stt`, `whisper` or `aligner` is 
 | `qwen3.5` (4B and larger) | yes | none | no | yes | no | <https://huggingface.co/Qwen/Qwen3.5-9B/raw/main/chat_template.jinja> |
 | `qwen3.6` | yes | none | yes | yes | yes | <https://huggingface.co/Qwen/Qwen3.6-35B-A3B/raw/main/chat_template.jinja> |
 | `qwen3.8` (27B, Flash) | yes | low, medium, xhigh | yes | yes | yes | <https://huggingface.co/Qwen/Qwen3.8-27B/raw/main/chat_template.jinja> |
+| `deepseek-v4.1` (Flash) | yes | low, high, max | no | yes | no | <https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/raw/main/chat_template.jinja> |
+| `deepseek-v4` (Flash, Pro) | yes | low, high, max | no | yes | no | <https://raw.githubusercontent.com/ggml-org/llama.cpp/master/models/templates/deepseek-ai-DeepSeek-V4-Flash-0731.jinja> |
+| `deepseek-v3.2` | yes | none | no | no | no | <https://raw.githubusercontent.com/ggml-org/llama.cpp/master/models/templates/deepseek-ai-DeepSeek-V3.2.jinja> |
+| `deepseek-v3.1` | yes | none | no | no | no | <https://raw.githubusercontent.com/ggml-org/llama.cpp/master/models/templates/deepseek-ai-DeepSeek-V3.1.jinja> |
+| `deepseek-r1` | no | none | no | n/a | no | <https://huggingface.co/deepseek-ai/DeepSeek-R1-0528> |
 | `gemma4` | yes | none | yes | no | no | <https://huggingface.co/google/gemma-4-31B-it/raw/main/chat_template.jinja> |
+| `glm-5.3` (5.3, 5.3-Flash) | no | low, high, max | no | yes | no | <https://huggingface.co/zai-org/GLM-5.3/raw/main/chat_template.jinja> |
+| `glm-5.2` | yes | high, max | no | yes | no | <https://huggingface.co/zai-org/GLM-5.2/raw/main/chat_template.jinja> |
+| `glm-5` (5, 5.1) | yes | none | no | yes | no | <https://huggingface.co/zai-org/GLM-5/raw/main/chat_template.jinja> |
+| `glm-4.7` (4.7, 4.7-Flash) | yes | none | no | yes | no | <https://huggingface.co/zai-org/GLM-4.7/raw/main/chat_template.jinja> |
+| `glm-4.6` (4.6, 4.6V) | yes | none | no | yes | no | <https://huggingface.co/zai-org/GLM-4.6/raw/main/chat_template.jinja> |
+| `gpt-oss` (120B, 20B) | no | low, medium, high | no | yes | no | <https://huggingface.co/openai/gpt-oss-120b/raw/main/chat_template.jinja> |
+| `minimax-m3.1` (Flash) | no | low, medium, high, xhigh, max | no | yes | no | <https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash/raw/main/chat_template.jinja> |
+| `minimax-m3` | yes | none | no | yes | no | <https://huggingface.co/MiniMaxAI/MiniMax-M3/raw/main/chat_template.jinja> |
+| `minimax-m2` (M2–M2.7) | no | none | no | n/a | no | <https://huggingface.co/MiniMaxAI/MiniMax-M2.5/raw/main/chat_template.jinja> |
+| `k2-horizon` (IFM) | no | low, medium, high | no | yes | no | <https://huggingface.co/IFM/K2-Horizon-32B/raw/main/chat_template.jinja> |
+| `kimi-k3` (K3, K3.1-Pro) | no | low, high, max | no | yes | no | <https://raw.githubusercontent.com/ggml-org/llama.cpp/master/models/templates/Kimi-K3.jinja> |
+| `kimi-k2.7-code` | no | none | no | n/a | no | <https://huggingface.co/moonshotai/Kimi-K2.7-Code/raw/main/chat_template.jinja> |
+| `kimi-k2.6` | yes | none | yes | yes | yes | <https://huggingface.co/moonshotai/Kimi-K2.6/raw/main/chat_template.jinja> |
+| `kimi-k2.5` | yes | none | no | yes | no | <https://huggingface.co/moonshotai/Kimi-K2.5/raw/main/chat_template.jinja> |
+| `kimi-k2-thinking` | no | none | no | n/a | no | <https://huggingface.co/moonshotai/Kimi-K2-Thinking/raw/main/chat_template.jinja> |
+| `kimi-k2` (Instruct) | no | none | no | n/a | no | <https://huggingface.co/moonshotai/Kimi-K2-Instruct-0905/raw/main/chat_template.jinja> |
 | `inkling` (v1) | no | none, minimal, low, medium, high, max | no | yes | no | <https://huggingface.co/thinkingmachines/Inkling/raw/main/chat_template.jinja> |
 | `inkling2-small` | no | none, minimal, low, medium, high, xhigh, max | no | yes | no | Model card (no template URL in the source list): <https://huggingface.co/thinkingmachines/Inkling-2-Small> |
 | `inkling2-mini` | no | none, minimal, low, medium, high, xhigh, max | no | yes | no | <https://huggingface.co/thinkingmachines/Inkling-2-Mini/raw/main/chat_template.jinja> |
@@ -107,6 +128,8 @@ With no server value, the name decides: `asr`, `stt`, `whisper` or `aligner` is 
 | `lfm3-omni` (Omni-2B) | no | none | no | n/a | no | <https://huggingface.co/LiquidAI/LFM3-Omni-2B/raw/main/chat_template.jinja> |
 | `muse-glimmer-1.5` (30B) | no | low, medium, high, xhigh | no | yes | no | <https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/raw/main/chat_template.jinja> |
 | `mistral5-nemochonk` (Nano, Flash) | no | low, high, max | no | yes | no | <https://raw.githubusercontent.com/ggml-org/llama.cpp/master/models/templates/mistralai-NemoChonk.jinja> |
+| `mistral-small-4` (119B) | no | none, high | no | no | no | <https://huggingface.co/mistralai/Mistral-Small-4-119B-2603/raw/main/chat_template.jinja> |
+| `devstral` (Small, Devstral 2) | no | none | no | n/a | no | <https://huggingface.co/mistralai/Devstral-Small-2-24B-Instruct-2512> |
 | `nemotron-cascade-3` (30B-A3B) | yes | none | no | yes | no | <https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/raw/main/chat_template.jinja> |
 
 Notes:
@@ -119,6 +142,14 @@ Notes:
 - `muse-glimmer-1.5`: the template reads `reasoning_effort` only (no `enable_thinking` switch) and raises on values outside `low`, `medium`, `high`, `xhigh` (default `xhigh`), injecting `Reasoning strength: <8|32|256|512>.` into the token-0 system block. Because there is no `off`/`none` effort, pi `off` maps to `low`. Prior `reasoning_content` is rendered unconditionally into `<|start|>assistant to=self<|message|>` blocks without reading `preserve_thinking`. Muse Glimmer 1.0 (`Muse-Glimmer-30B`, 131K context) uses `reasoning_strength` instead of `reasoning_effort` and is intentionally excluded. Helper repos (`*-assistant`, `dflash-*`, `mmproj-*`) are excluded.
 - `mistral5-nemochonk`: official Tekken v15 checkpoints (`NemoChonk-Nano-95B-A7B-Preview`, `NemoChonk-Flash-422B-A24B-Preview`) ship no `chat_template.jinja`; `tekken.json` `model_settings_builder` allows only `low`, `high`, and `max` (default `high`) in the token-0 `[MODEL_SETTINGS]` block, with no `enable_thinking` toggle or `off`/`none` level (pi `off` maps to `low`). Prior reasoning is rendered unconditionally into `[THINK]...[/THINK]` blocks (Basalt exposes `supports_preserve_reasoning` via `/props` and defaults `preserve_thinking` to `true`). On oMLX, the synthetic template causes `/v1/models/status` to report `reasoning_efforts: []`; this family supplies `["low", "high", "max"]` so `max` is not lost. Sidecar `mmproj-*` files are excluded; `-mtp` checkpoints are full chat models and stay matched.
 - `nemotron-cascade-3`: the template reads `enable_thinking` (default `true`) and `truncate_history_thinking` (default `false`, preserving prior reasoning by default without `preserve_thinking`), with no `reasoning_effort` or `reasoning_budget`. Older NVIDIA 30B-A3B models (`Nemotron-3-Nano`, `Nemotron-Cascade-2`, `Nemotron-3.5-Lightning`) and non-chat `Nemotron-Labs-*` models (`Audex`, `Image`, `Transcribe`) are intentionally excluded.
+- `deepseek-v4.1` and `deepseek-v4`: `enable_thinking` plus `reasoning_effort` in `low`, `high`, `max` (oMLX asserts `low|high|max` strictly on V4.1; effort is injected into the token-0 system prompt). Templates use `drop_thinking` (auto-disabled when tools are present) rather than `preserve_thinking`. `deepseek-v4` sets `image: true` only for `vision` variants.
+- `deepseek-v3.2`, `deepseek-v3.1`, and `deepseek-r1`: `deepseek-v3.2` (`Speciale` disables tools) and `deepseek-v3.1` default thinking off; raw HuggingFace `DeepSeek-V3.1` reads `thinking`, while `llama.cpp`, Unsloth, vLLM and SGLang accept `enable_thinking`. `deepseek-r1` is always-thinking with no switch and is listed before `qwen3` in `families/index.json` so `DeepSeek-R1-0528-Qwen3-8B` matches `deepseek-r1`.
+- `glm-5.3`, `glm-5.2`, `glm-5`, `glm-4.7`, and `glm-4.6`: GLM templates use `clear_thinking` rather than `preserve_thinking`, so `sendPreserve` is `false` on all GLM families. `glm-5.3` (`5.3-Flash` has native vision; `5.3` is text-only) cannot disable thinking (`efforts: low, high, max`; `off` maps to `low`; token-0 system block). `glm-5.2` combines `enable_thinking` with `high`/`max` (token-0 system block). `glm-4.6` has a `4.6V` variant with vision, 131K context, and distinct sampling. (`GLM-4.5` is omitted because no official or Unsloth sampling values are published.)
+- `gpt-oss`: Harmony template injects `Reasoning: low|medium|high` at token 0 (default `medium`, no `enable_thinking` toggle; `off` maps to `low`).
+- `minimax-m3.1`, `minimax-m3`, and `minimax-m2`: `minimax-m3.1` injects `<effort>` (`low`..`max`) in the system prompt with no toggle (`off` maps to `low`). `minimax-m3` reads `thinking_mode` (`enabled|disabled|adaptive`) in the raw template; oMLX translates `enable_thinking` to `thinking_mode`. `minimax-m2` (`M2` through `M2.7`, with `M2.7` at 204800 context) is always-thinking with no switch.
+- `k2-horizon`: published by IFM (not Moonshot AI). Always-thinking with `reasoning_effort` in `low`, `medium`, `high` injected at the final assistant turn (`<ifm|think*>`), so mid-session effort changes preserve prefix KV cache; `off` maps to `low`.
+- `kimi-k3`, `kimi-k2.7-code`, `kimi-k2.6`, `kimi-k2.5`, `kimi-k2-thinking`, and `kimi-k2`: `kimi-k3` (`K3` and `K3.1-Pro`) is thinking-only with `low`, `high`, `max` injected as an internal system message (raw `encoding_k3.py`/`Kimi-K3.jinja` name the kwarg `thinking_effort`; API/Unsloth expose `reasoning_effort`). `kimi-k2.7-code` is thinking-only with preserve baked in. `kimi-k2.6` and `kimi-k2.5` check `thinking` in raw HF templates (Unsloth/`llama.cpp`/vLLM map `enable_thinking`); only `kimi-k2.6` reads and sends `preserve_thinking`. `kimi-k2-thinking` is always-thinking; `kimi-k2` (`Instruct` / `0905`) is non-reasoning.
+- `mistral-small-4` and `devstral`: `mistral-small-4` accepts only `reasoning_effort` in `none` or `high` (default `none`, token-0 `[MODEL_SETTINGS]`) and raises on other values. `devstral` is non-reasoning; `Devstral-Small-2` (24B 2512) enables vision and 256K context, `Devstral-2` (123B 2512) enables 256K context (text-only), and earlier Devstral Small checkpoints default to 128K text-only.
 
 ### Fallback capabilities
 
@@ -132,7 +163,28 @@ Each context value is a fallback only. The server value wins.
 | `qwen3.5` | yes | no | yes | 262144 |
 | `qwen3.6` | yes | no | yes | 262144 |
 | `qwen3.8` | yes | no | yes | 262144 |
+| `deepseek-v4.1` | yes | no | yes | 262144 (native 1048576) |
+| `deepseek-v4` | `vision` variant: yes. Others: no | no | yes | 262144 (native 1048576) |
+| `deepseek-v3.2` | no | no | `Speciale`: no. Others: yes | 163840 |
+| `deepseek-v3.1` | no | no | yes | 163840 |
+| `deepseek-r1` | no | no | yes | Distill/Qwen/Llama: 131072. Others: 163840 |
 | `gemma4` | yes | E2B and E4B: yes. Other sizes: no | yes | E2B and E4B: 131072. 12B, 26B and 31B: 262144 |
+| `glm-5.3` | `Flash`: yes. Base: no | no | yes | 262144 (native 1048576) |
+| `glm-5.2` | no | no | yes | 262144 (native 1048576) |
+| `glm-5` (5, 5.1) | no | no | yes | 202752 |
+| `glm-4.7` | no | no | yes | 202752 |
+| `glm-4.6` | `4.6V`: yes. Base: no | no | yes | `4.6V`: 131072. Base: 202752 |
+| `gpt-oss` | no | no | yes | 131072 |
+| `minimax-m3.1` | yes | no | yes | 262144 (native 1048576) |
+| `minimax-m3` | yes | no | yes | 262144 (native 1048576) |
+| `minimax-m2` | no | no | yes | `M2.7`: 204800. Others: 196608 |
+| `k2-horizon` (IFM) | no | no | yes | 262144 (native 524288) |
+| `kimi-k3` | yes | no | yes | 262144 (native 1048576) |
+| `kimi-k2.7-code` | yes | no | yes | 262144 |
+| `kimi-k2.6` | yes | no | yes | 262144 |
+| `kimi-k2.5` | yes | no | yes | 262144 |
+| `kimi-k2-thinking` | no | no | yes | 262144 |
+| `kimi-k2` | no | no | yes | `0905`: 262144. Others: 131072 |
 | `inkling` | no (not known) | not set | yes | 131072 |
 | `inkling2-small` | yes | not set | yes | 1000000 |
 | `inkling2-mini` | yes | not set | yes | 1000000 |
@@ -140,6 +192,8 @@ Each context value is a fallback only. The server value wins.
 | `lfm3-omni` (Omni-2B) | yes | yes | yes | 128000 |
 | `muse-glimmer-1.5` (30B) | yes | no | yes | 262144 (native 1048576) |
 | `mistral5-nemochonk` (Nano, Flash) | yes | no | yes | 262144 (native 1048576) |
+| `mistral-small-4` (119B) | yes | no | yes | 262144 (native 1048576) |
+| `devstral` | `Small-2` (24B 2512): yes. Others: no | no | yes | Devstral 2 / 2512: 262144. Earlier: 131072 |
 | `nemotron-cascade-3` (30B-A3B) | no | no | yes | 262144 (native 1048576) |
 
 ## 3. Bundled sampling
@@ -311,6 +365,74 @@ Source: <https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B>. No Unsl
 | topK | 0 |
 
 The card specifies `top_k: -1` (disabled) in vLLM `--override-generation-config`, encoded as `topK: 0` in the family schema (`topK >= 0`). No separate non-thinking sampling or `min_p`/penalties are published.
+
+### DeepSeek (`deepseek-v4.1`, `deepseek-v4`, `deepseek-v3.2`, `deepseek-v3.1`, `deepseek-r1`)
+
+Sources: official HuggingFace `deepseek-ai/*` cards and `generation_config.json`, plus Unsloth guides (`deepseek-v4.1-flash`, `deepseek-v4`, `deepseek-v3.1`, `deepseek-r1-0528`).
+
+| Family | Off / On sampling | Extra preset |
+| --- | --- | --- |
+| `deepseek-v4.1` | `temperature` 1.0, `topP` 1.0, `topK` 0, `minP` 0 | — |
+| `deepseek-v4` | `temperature` 1.0, `topP` 1.0 | `thinking-agentic`: `temperature` 1.0, `topP` 0.95 |
+| `deepseek-v3.2` | `temperature` 1.0, `topP` 0.95 | — |
+| `deepseek-v3.1` | `temperature` 0.6, `topP` 0.95 | — |
+| `deepseek-r1` | `temperature` 0.6, `topP` 0.95 | — |
+
+### GLM (`glm-5.3`, `glm-5.2`, `glm-5`, `glm-4.7`, `glm-4.6`)
+
+Sources: official HuggingFace `zai-org/GLM-*` cards and `generation_config.json`, plus Unsloth guides (`glm-5.3`, `glm-5.2`, `glm-5`, `glm-5.1`, `glm-4.7`, `glm-4.6`).
+
+| Family | Off / On sampling | Extra preset / variant |
+| --- | --- | --- |
+| `glm-5.3` | `temperature` 1.0, `topP` 0.95 | `thinking-agentic`: `temperature` 1.0, `topP` 1.0 |
+| `glm-5.2` | `temperature` 1.0, `topP` 0.95 | `thinking-agentic`: `temperature` 1.0, `topP` 1.0 |
+| `glm-5` (5, 5.1) | `temperature` 1.0, `topP` 0.95, `repetitionPenalty` 1.0 | `thinking-coding`: `temperature` 0.7, `topP` 1.0, `repetitionPenalty` 1.0 |
+| `glm-4.7` | `temperature` 1.0, `topP` 0.95, `repetitionPenalty` 1.0 | `thinking-coding`: `temperature` 0.7, `topP` 1.0, `repetitionPenalty` 1.0 |
+| `glm-4.6` | `temperature` 1.0, `topP` 0.95, `topK` 40 | `4.6V` variant: `temperature` 0.8, `topP` 0.6, `topK` 2, `repetitionPenalty` 1.1 |
+
+### `gpt-oss`
+
+Sources: <https://huggingface.co/openai/gpt-oss-120b>, <https://unsloth.ai/docs/models/gpt-oss-how-to-run-and-fine-tune.md>.
+
+| Value | Off and on |
+| --- | --- |
+| temperature | 1.0 |
+| topP | 1.0 |
+| topK | 0 |
+| minP | 0 |
+
+### MiniMax (`minimax-m3.1`, `minimax-m3`, `minimax-m2`)
+
+Sources: official HuggingFace `MiniMaxAI/*` cards and `generation_config.json`, plus Unsloth guides (`minimax-m3.1-flash`, `minimax-m3`, `minimax-m25`, `minimax-m27`).
+
+| Family | Off / On sampling |
+| --- | --- |
+| `minimax-m3.1` | `temperature` 1.0, `topP` 0.95, `topK` 0, `minP` 0 |
+| `minimax-m3` | `temperature` 1.0, `topP` 0.95, `topK` 40 (Unsloth wins over card) |
+| `minimax-m2` | `temperature` 1.0, `topP` 0.95, `topK` 40 |
+
+### K2 Horizon (IFM) and Kimi (`moonshotai`)
+
+Sources: <https://huggingface.co/IFM/K2-Horizon-32B>, official `moonshotai/Kimi-*` cards, and Unsloth guides (`kimi-k3`, `kimi-k2.7-code`, `kimi-k2.6`, `kimi-k2.5`, `kimi-k2-thinking`).
+
+| Family | Off sampling | On sampling | Extra preset |
+| --- | --- | --- | --- |
+| `k2-horizon` | `temperature` 1.0, `topP` 0.95 | `temperature` 1.0, `topP` 0.95 | — |
+| `kimi-k3` | `temperature` 1.0, `topP` 0.95 | `temperature` 1.0, `topP` 0.95 | `thinking-agentic`: `temperature` 1.0, `topP` 1.0 |
+| `kimi-k2.7-code` | `temperature` 1.0, `topP` 0.95 | `temperature` 1.0, `topP` 0.95 | — |
+| `kimi-k2.6` | `temperature` 0.6, `topP` 0.95 | `temperature` 1.0, `topP` 0.95 | — |
+| `kimi-k2.5` | `temperature` 0.6, `topP` 0.95, `minP` 0.01 | `temperature` 1.0, `topP` 0.95, `minP` 0.01 | — |
+| `kimi-k2-thinking` | `temperature` 1.0, `minP` 0.01 | `temperature` 1.0, `minP` 0.01 | — |
+| `kimi-k2` | `temperature` 0.6 | `temperature` 0.6 | — |
+
+### `mistral-small-4` and `devstral`
+
+Sources: <https://huggingface.co/mistralai/Mistral-Small-4-119B-2603>, <https://huggingface.co/mistralai/Devstral-Small-2-24B-Instruct-2512>, <https://huggingface.co/mistralai/Devstral-2-123B-Instruct-2512>, and Unsloth Devstral guides.
+
+| Family | Off sampling | On sampling |
+| --- | --- | --- |
+| `mistral-small-4` | `temperature` 0.1 | `temperature` 0.7 |
+| `devstral` | `temperature` 0.15 | `temperature` 0.15 |
 
 ## 4. Level map
 

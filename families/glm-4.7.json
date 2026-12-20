@@ -1,0 +1,55 @@
+{
+  "id": "glm-4.7",
+  "label": "GLM 4.7",
+  "sources": [
+    "https://huggingface.co/zai-org/GLM-4.7",
+    "https://huggingface.co/zai-org/GLM-4.7/raw/main/chat_template.jinja",
+    "https://huggingface.co/zai-org/GLM-4.7-Flash",
+    "https://huggingface.co/zai-org/GLM-4.7-Flash/raw/main/chat_template.jinja",
+    "https://unsloth.ai/docs/models/tutorials/glm-4.7.md",
+    "https://unsloth.ai/docs/models/tutorials/glm-4.7-flash.md"
+  ],
+  "match": [
+    "glm[-_ ]?4[._]7(?!\\d)"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 202752
+  },
+  "thinking": {
+    "toggle": true,
+    "efforts": [],
+    "readsPreserve": false,
+    "sendPreserve": false,
+    "defaultOn": true
+  },
+  "sampling": {
+    "off": {
+      "temperature": 1,
+      "topP": 0.95,
+      "repetitionPenalty": 1
+    },
+    "on": {
+      "temperature": 1,
+      "topP": 0.95,
+      "repetitionPenalty": 1
+    }
+  },
+  "extraPresets": [
+    {
+      "slug": "thinking-coding",
+      "thinking": "on",
+      "sampling": {
+        "temperature": 0.7,
+        "topP": 1,
+        "repetitionPenalty": 1
+      }
+    }
+  ],
+  "notes": {
+    "thinking": "Official chat_template.jinja reads enable_thinking (default true) and clear_thinking (not preserve_thinking). No reasoning_effort control.",
+    "sampling": "Z.ai and Unsloth recommend temperature=1.0, top_p=0.95, repeat_penalty=1.0 (disabled) for general use, and temperature=0.7, top_p=1.0 for tool-calling / coding benchmarks (min_p=0.01 optional for llama.cpp)."
+  }
+}

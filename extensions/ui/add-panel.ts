@@ -20,11 +20,14 @@
  * because a panel `input` row echoes what you type.
  */
 
-import { BACK_KEY, pageRows, padToFrame, type PanelRow, type PanelShortcut, type PanelSnapshot } from "@maheidem/pi-panel-kit";
+import { BACK_KEY, pageRows, padToFrame, type PanelRow, type PanelShortcut, type PanelSnapshot, type RowPage } from "@maheidem/pi-panel-kit";
+import type { DiscoveredLocalServer } from "../local-scan.ts";
 import { upstreamMember } from "../providers.ts";
 
 /** Fixed frame height — the form and the review stage both render this tall. */
 export const ADD_PANEL_ROWS = 23;
+/** Fixed frame height — localhost server scan picker. */
+export const LOCAL_SCAN_PANEL_ROWS = 23;
 /** Fixed frame height — the per-model editor inside the review stage. */
 export const ADD_MODEL_PANEL_ROWS = 15;
 
@@ -32,6 +35,7 @@ export const ADD_URL_KEY = "cfg:add:url";
 export const ADD_NAME_KEY = "cfg:add:name";
 export const ADD_KEY_KEY = "cfg:add:apiKey";
 export const ADD_SCAN_KEY = "add:scan";
+export const ADD_SCAN_LOCAL_KEY = "source:scan-local";
 
 /** A probe of a llama-swap member URL starts that engine. The row says so. */
 function engineStartText(url: string): string {
@@ -191,6 +195,13 @@ export function buildAddSnapshot(input: AddPanelInput): PanelSnapshot {
 					valueStyle: input.draft.url ? "accent" : "muted",
 					disabled: !input.draft.url,
 				},
+				{
+					key: ADD_SCAN_LOCAL_KEY,
+					label: "Scan localhost…",
+					value: "find running local servers ›",
+					kind: "action",
+					valueStyle: input.draft.url ? "muted" : "accent",
+				},
 				{ key: BACK_KEY, label: "Cancel", value: "esc · nothing is saved", kind: "action", valueStyle: "muted" },
 			];
 
@@ -276,4 +287,104 @@ export function buildAddModelSnapshot(input: AddModelPanelInput): PanelSnapshot 
 		},
 		ADD_MODEL_PANEL_ROWS,
 	);
+}
+
+export interface LocalScanPanelInput {
+	version: string;
+	servers: readonly DiscoveredLocalServer[];
+	page?: number;
+}
+
+export interface BuiltLocalScanPanel {
+	snapshot: PanelSnapshot;
+	page: number;
+	pages: number;
+}
+
+/** 23-row fixed-frame picker of servers discovered by `scanLocalServers()`. */
+export function buildLocalScanSnapshot(input: LocalScanPanelInput): BuiltLocalScanPanel {
+	const newCount = input.servers.filter((server) => !server.alreadyConfigured).length;
+	const configuredCount = input.servers.length - newCount;
+	const serverRows: PanelRow[] = input.servers.length
+		? input.servers.map((server, index): PanelRow => {
+				const detailParts: string[] = [];
+				if (server.authRequired) detailParts.push("auth required");
+				else if (typeof server.modelCount === "number") {
+					detailParts.push(`${server.modelCount} ${server.modelCount === 1 ? "model" : "models"}`);
+				}
+				detailParts.push(`${server.latencyMs}ms`);
+				if (server.alreadyConfigured) {
+					return {
+						key: `scan-local:open:${index}`,
+						label: `${server.serverType} · ${server.url}`,
+						value: `configured (${server.existingSourceName ?? "saved"}) · ${detailParts.join(", ")} ›`,
+						valueStyle: "muted",
+						kind: "action",
+					};
+				}
+				return {
+					key: `scan-local:add:${index}`,
+					label: `${server.serverType} · ${server.url}`,
+					value: `${detailParts.join(", ")} · add ›`,
+					valueStyle: server.authRequired ? "warning" : "accent",
+					kind: "action",
+				};
+			})
+		: [
+				{
+					key: "scan-local:empty",
+					label: "No local servers found",
+					value: "enter a URL manually or start a local server",
+					valueStyle: "muted",
+					kind: "info",
+				},
+			];
+
+	const actions: PanelRow[] = [
+		{ key: "source:scan-local:rescan", label: "Scan again", value: "↻ re-probe localhost ports", kind: "action" },
+		{ key: "source:add", label: "Enter URL manually…", value: "+ custom host or port", kind: "action" },
+		{ key: BACK_KEY, label: "Back", value: "esc", kind: "action", valueStyle: "muted" },
+	];
+
+	const shortcuts: PanelShortcut[] = [
+		{ key: "r", label: "rescan", action: "source:scan-local:rescan" },
+		{ key: "a", label: "manual URL", action: "source:add" },
+		{ key: "q", label: "back", action: BACK_KEY },
+	];
+
+	const summaryLines = [
+		`Model Discovery v${input.version} · localhost scan`,
+		input.servers.length
+			? `${input.servers.length} server(s) found · ${newCount} new, ${configuredCount} configured`
+			: "no local inference servers found on standard localhost ports",
+	];
+	const detailLines = [
+		"read-only probe of localhost ports · llama-swap members are never started",
+	];
+
+	// 1 top + 2 summary + 2 headers + 3 actions + 1 detail + 1 msg + 1 shortcuts + 1 nav + 1 bottom = 13 → 10 server rows/page.
+	const chrome = 1 + summaryLines.length + 2 + actions.length + detailLines.length + 1 + (shortcuts.length ? 1 : 0) + 1 + 1;
+	const window: RowPage = pageRows(serverRows, Math.max(1, LOCAL_SCAN_PANEL_ROWS - chrome), input.page ?? 0);
+	const pageNote = window.pages > 1 ? `page ${window.page + 1}/${window.pages} · ` : "";
+
+	return {
+		snapshot: padToFrame(
+			{
+				title: "Local servers",
+				summaryLines,
+				sections: [
+					{ title: `Discovered (${input.servers.length})`, rows: window.rows },
+					{ title: "Actions", rows: actions },
+				],
+				detailLines,
+				idleMessage: input.servers.length
+					? `${pageNote}enter adds a new server or opens a configured source`
+					: "r scans again · a enters a URL manually · esc back",
+				shortcuts,
+			},
+			LOCAL_SCAN_PANEL_ROWS,
+		),
+		page: window.page,
+		pages: window.pages,
+	};
 }
