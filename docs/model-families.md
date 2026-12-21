@@ -130,6 +130,8 @@ With no server value, the name decides: `asr`, `stt`, `whisper` or `aligner` is 
 | `mistral5-nemochonk` (Nano, Flash) | no | low, high, max | no | yes | no | <https://raw.githubusercontent.com/ggml-org/llama.cpp/master/models/templates/mistralai-NemoChonk.jinja> |
 | `mistral-small-4` (119B) | no | none, high | no | no | no | <https://huggingface.co/mistralai/Mistral-Small-4-119B-2603/raw/main/chat_template.jinja> |
 | `devstral` (Small, Devstral 2) | no | none | no | n/a | no | <https://huggingface.co/mistralai/Devstral-Small-2-24B-Instruct-2512> |
+| `flint` (Flint, v1.1) | no | none | no | n/a | no | <https://huggingface.co/RecursiveSI/flint-v1.1/raw/main/chat_template.jinja> |
+| `nemotron-3.5` (Lightning, Super-VL, Bolt) | yes | none | no | yes | no | <https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/raw/main/chat_template.jinja> |
 | `nemotron-cascade-3` (30B-A3B) | yes | none | no | yes | no | <https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/raw/main/chat_template.jinja> |
 
 Notes:
@@ -142,6 +144,8 @@ Notes:
 - `muse-glimmer-1.5`: the template reads `reasoning_effort` only (no `enable_thinking` switch) and raises on values outside `low`, `medium`, `high`, `xhigh` (default `xhigh`), injecting `Reasoning strength: <8|32|256|512>.` into the token-0 system block. Because there is no `off`/`none` effort, pi `off` maps to `low`. Prior `reasoning_content` is rendered unconditionally into `<|start|>assistant to=self<|message|>` blocks without reading `preserve_thinking`. Muse Glimmer 1.0 (`Muse-Glimmer-30B`, 131K context) uses `reasoning_strength` instead of `reasoning_effort` and is intentionally excluded. Helper repos (`*-assistant`, `dflash-*`, `mmproj-*`) are excluded.
 - `mistral5-nemochonk`: official Tekken v15 checkpoints (`NemoChonk-Nano-95B-A7B-Preview`, `NemoChonk-Flash-422B-A24B-Preview`) ship no `chat_template.jinja`; `tekken.json` `model_settings_builder` allows only `low`, `high`, and `max` (default `high`) in the token-0 `[MODEL_SETTINGS]` block, with no `enable_thinking` toggle or `off`/`none` level (pi `off` maps to `low`). Prior reasoning is rendered unconditionally into `[THINK]...[/THINK]` blocks (Basalt exposes `supports_preserve_reasoning` via `/props` and defaults `preserve_thinking` to `true`). On oMLX, the synthetic template causes `/v1/models/status` to report `reasoning_efforts: []`; this family supplies `["low", "high", "max"]` so `max` is not lost. Sidecar `mmproj-*` files are excluded; `-mtp` checkpoints are full chat models and stay matched.
 - `nemotron-cascade-3`: the template reads `enable_thinking` (default `true`) and `truncate_history_thinking` (default `false`, preserving prior reasoning by default without `preserve_thinking`), with no `reasoning_effort` or `reasoning_budget`. Older NVIDIA 30B-A3B models (`Nemotron-3-Nano`, `Nemotron-Cascade-2`, `Nemotron-3.5-Lightning`) and non-chat `Nemotron-Labs-*` models (`Audex`, `Image`, `Transcribe`) are intentionally excluded.
+- `flint`: always-thinking coding-agent MoE (`RecursiveSI/flint` and `flint-v1.1`, 39.8B-A2.5B). `chat_template.jinja` has no `enable_thinking` or `reasoning_effort` switch and renders prior `reasoning_content` unconditionally inside `<think>...</think>`. Passing `enable_thinking: false` on vLLM can cause `<think>` tokens to leak into `content`.
+- `nemotron-3.5`: covers NVIDIA Nemotron 3.5 chat/VLM models (`Lightning-30B-A3B`, `Super-VL-120B-A12B`, `Bolt-74B-A9B`) and excludes non-chat or specialized repos (`asr-streaming`, `Parse`, `Transcribe`, `Rerank`, `Content-Safety`, `Decision`). Templates read `enable_thinking` (default `true`) and `truncate_history_thinking` (default `true`); `Super-VL` and `Bolt` enable native vision and read a custom boolean `medium_effort` kwarg rather than `reasoning_effort`.
 - `deepseek-v4.1` and `deepseek-v4`: `enable_thinking` plus `reasoning_effort` in `low`, `high`, `max` (oMLX asserts `low|high|max` strictly on V4.1; effort is injected into the token-0 system prompt). Templates use `drop_thinking` (auto-disabled when tools are present) rather than `preserve_thinking`. `deepseek-v4` sets `image: true` only for `vision` variants.
 - `deepseek-v3.2`, `deepseek-v3.1`, and `deepseek-r1`: `deepseek-v3.2` (`Speciale` disables tools) and `deepseek-v3.1` default thinking off; raw HuggingFace `DeepSeek-V3.1` reads `thinking`, while `llama.cpp`, Unsloth, vLLM and SGLang accept `enable_thinking`. `deepseek-r1` is always-thinking with no switch and is listed before `qwen3` in `families/index.json` so `DeepSeek-R1-0528-Qwen3-8B` matches `deepseek-r1`.
 - `glm-5.3`, `glm-5.2`, `glm-5`, `glm-4.7`, and `glm-4.6`: GLM templates use `clear_thinking` rather than `preserve_thinking`, so `sendPreserve` is `false` on all GLM families. `glm-5.3` (`5.3-Flash` has native vision; `5.3` is text-only) cannot disable thinking (`efforts: low, high, max`; `off` maps to `low`; token-0 system block). `glm-5.2` combines `enable_thinking` with `high`/`max` (token-0 system block). `glm-4.6` has a `4.6V` variant with vision, 131K context, and distinct sampling. (`GLM-4.5` is omitted because no official or Unsloth sampling values are published.)
@@ -194,6 +198,8 @@ Each context value is a fallback only. The server value wins.
 | `mistral5-nemochonk` (Nano, Flash) | yes | no | yes | 262144 (native 1048576) |
 | `mistral-small-4` (119B) | yes | no | yes | 262144 (native 1048576) |
 | `devstral` | `Small-2` (24B 2512): yes. Others: no | no | yes | Devstral 2 / 2512: 262144. Earlier: 131072 |
+| `flint` (Flint, v1.1) | no | no | yes | 262144 |
+| `nemotron-3.5` (Lightning, Super-VL, Bolt) | `Super-VL` and `Bolt`: yes. `Lightning`: no | no | yes | 262144 |
 | `nemotron-cascade-3` (30B-A3B) | no | no | yes | 262144 (native 1048576) |
 
 ## 3. Bundled sampling
@@ -433,6 +439,15 @@ Sources: <https://huggingface.co/mistralai/Mistral-Small-4-119B-2603>, <https://
 | --- | --- | --- |
 | `mistral-small-4` | `temperature` 0.1 | `temperature` 0.7 |
 | `devstral` | `temperature` 0.15 | `temperature` 0.15 |
+
+### `flint` and `nemotron-3.5`
+
+Sources: <https://huggingface.co/RecursiveSI/flint-v1.1>, <https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16>, <https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16>, <https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16>, and Unsloth guides.
+
+| Family | Off / On sampling |
+| --- | --- |
+| `flint` | `temperature` 1.0, `topP` 0.95, `topK` 20 |
+| `nemotron-3.5` | `temperature` 1.0, `topP` 0.95 |
 
 ## 4. Level map
 

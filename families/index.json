@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "revision": 6,
-  "updated": "2026-12-20",
+  "revision": 7,
+  "updated": "2026-12-21",
   "files": [
     "qwen4.json",
     "qwen3.8.json",
@@ -40,6 +40,8 @@
     "mistral5-nemochonk.json",
     "mistral-small-4.json",
     "devstral.json",
+    "flint.json",
+    "nemotron-3.5.json",
     "nemotron-cascade-3.json"
   ],
   "servers": {

@@ -84,12 +84,12 @@ afterEach(() => {
 	delete process.env.PI_MODEL_DISCOVERY_NO_FAMILY_UPDATE;
 });
 
-test("the bundled registry loads all thirty-eight families with no rejected file", { concurrency: false }, () => {
+test("the bundled registry loads all forty families with no rejected file", { concurrency: false }, () => {
 	assert.deepEqual(bundled.rejected, []);
 	assert.equal(bundled.layer, "bundled");
 	assert.equal(bundled.index.schemaVersion, FAMILY_SCHEMA_VERSION);
-	assert.equal(bundled.index.revision, 6);
-	assert.equal(bundled.index.files.length, 38);
+	assert.equal(bundled.index.revision, 7);
+	assert.equal(bundled.index.files.length, 40);
 	assert.deepEqual(
 		bundled.families.map((family) => family.id),
 		[
@@ -130,6 +130,8 @@ test("the bundled registry loads all thirty-eight families with no rejected file
 			"mistral5-nemochonk",
 			"mistral-small-4",
 			"devstral",
+			"flint",
+			"nemotron-3.5",
 			"nemotron-cascade-3",
 		],
 	);
@@ -146,12 +148,12 @@ test("the bundled registry loads all thirty-eight families with no rejected file
 test("with no cache the bundled data is in use", { concurrency: false }, () => {
 	const registry = loadFamilyRegistry();
 	assert.equal(registry.layer, "bundled");
-	assert.equal(registry.families.length, 38);
+	assert.equal(registry.families.length, 40);
 	assert.deepEqual(describeFamilyRegistry(registry), [
 		"Family data layer: bundled",
 		`Revision: ${bundled.index.revision}`,
 		`Updated: ${bundled.index.updated}`,
-		"Families: 38",
+		"Families: 40",
 	]);
 });
 
@@ -160,7 +162,7 @@ test("a refresh writes the cache, and the cache wins when its revision is higher
 		const now = Date.UTC(2027, 0, 2);
 		const result = await refreshFamilies({ now });
 		assert.deepEqual(result, { status: "updated", revision: bundled.index.revision + 1, rejected: [] });
-		assert.equal(fake.requests.length, 39);
+		assert.equal(fake.requests.length, 41);
 		assert.equal(statSync(FAMILIES_CACHE_PATH).mode & 0o777, 0o600);
 		assert.deepEqual(readdirSync(dirname(FAMILIES_CACHE_PATH)).filter((name) => name.endsWith(".tmp")), []);
 		const cache = JSON.parse(readFileSync(FAMILIES_CACHE_PATH, "utf-8"));
@@ -173,14 +175,14 @@ test("a refresh writes the cache, and the cache wins when its revision is higher
 		assert.equal(registry.layer, "cache");
 		assert.equal(registry.fetchedAt, now);
 		assert.equal(registry.index.revision, bundled.index.revision + 1);
-		assert.equal(registry.families.length, 38);
+		assert.equal(registry.families.length, 40);
 		assert.ok(registry.families.every((family) => family.label.endsWith("(remote)")));
 		assert.deepEqual(describeFamilyRegistry(registry), [
 			"Family data layer: cache",
 			`Revision: ${bundled.index.revision + 1}`,
 			"Updated: 2027-01-01",
 			"Fetched: 2027-01-02T00:00:00.000Z",
-			"Families: 38",
+			"Families: 40",
 		]);
 	});
 });
@@ -206,7 +208,7 @@ test("a family file that fails validation is rejected and the bundled copy is us
 		const registry = loadFamilyRegistry();
 		assert.equal(registry.layer, "cache");
 		assert.deepEqual(registry.rejected, result.rejected);
-		assert.equal(registry.families.length, 38);
+		assert.equal(registry.families.length, 40);
 		const gemma = registry.families.find((family) => family.id === "gemma4");
 		assert.equal(gemma?.label, "Gemma 4");
 		assert.equal(registry.families.find((family) => family.id === "qwen3.8")?.label, "Qwen 3.8 (remote)");

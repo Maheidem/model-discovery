@@ -56,7 +56,7 @@ Every registered base model (`<model>`) is **already adaptive** across Pi's seve
 - **Auto-healing stored presets:** If a model's family changes or a stored preset sends a thinking value the server now rejects, stored presets and routing are rewritten safely on registration while preserving valid custom presets.
 - **Customize anytime:** Open **Custom presets & aliases…** (or run `/discover preset defaults`) to copy family presets into your config, create 1-click coding-agent presets from **Create from recipe…** (`Strict JSON / Deterministic`, `Fast Subagent`, `Deep Coding / Architect`), create fixed `<model>@<slug>` aliases, or map a custom `<model>@adaptive` router. Toggle **Adaptive defaults** off (`defaults off`) to revert a base model to switch-only behavior.
 
-**38 bundled families** (`families/index.json`, rev 6 — see [docs/model-families.md](docs/model-families.md) for the complete 38-family table, sampling defaults, and template sources):
+**40 bundled families** (`families/index.json`, rev 7 — see [docs/model-families.md](docs/model-families.md) for the complete 40-family table, sampling defaults, and template sources):
 
 | Series | Bundled Family IDs | Thinking Controls | Vision |
 | --- | --- | --- | --- |
@@ -67,7 +67,7 @@ Every registered base model (`<model>`) is **already adaptive** across Pi's seve
 | **MiniMax** (3) | `minimax-m3.1`, `minimax-m3`, `minimax-m2` | Toggle + efforts on M3.1; toggle on M3; always-on on M2 | No |
 | **Mistral / Devstral** (3) | `mistral5-nemochonk`, `mistral-small-4`, `devstral` | Efforts (`low`/`high`/`max`) on NemoChonk, (`none`/`high`) on Small 4; Devstral non-reasoning | NemoChonk & Small 4 |
 | **Inkling** (3) | `inkling2-small`, `inkling2-mini`, `inkling` | Efforts (`none`–`max`, 6–7 levels) | v2 Small & Mini |
-| **Gemma, LFM3 & Others** (7) | `gemma4`, `lfm3`, `lfm3-omni`, `gpt-oss`, `muse-glimmer-1.5`, `nemotron-cascade-3`, `k2-horizon` | Toggle on Gemma 4 / Cascade 3 / K2-Horizon; efforts on GPT-OSS & Muse Glimmer 1.5; LFM3 server-driven | Gemma 4, LFM3 Omni, Muse 1.5 |
+| **Gemma, LFM3 & Others** (9) | `gemma4`, `lfm3`, `lfm3-omni`, `gpt-oss`, `muse-glimmer-1.5`, `flint`, `nemotron-3.5`, `nemotron-cascade-3`, `k2-horizon` | Toggle on Gemma 4 / Nemotron 3.5 / Cascade 3; efforts on GPT-OSS / Muse 1.5 / K2-Horizon; Flint always-on; LFM3 server-driven | Gemma 4, LFM3 Omni, Muse 1.5, Nemotron 3.5 Super-VL/Bolt |
 
 Family definitions refresh automatically in the background at most once every 24 hours without requiring a package update, or immediately via `/discover families update`. Set `PI_MODEL_DISCOVERY_NO_FAMILY_UPDATE=1` to disable auto-refresh or `PI_MODEL_DISCOVERY_FAMILIES_URL` to mirror from a custom base URL.
 

@@ -221,7 +221,11 @@ const MODELS: [string, ModelKind, string | undefined][] = [
 	["Nemotron_Cascade_3_30B_A3B", "chat", "nemotron-cascade-3"],
 	["nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", "chat", undefined],
 	["nvidia/Nemotron-Cascade-2-30B-A3B", "chat", undefined],
-	["nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", "chat", undefined],
+	["nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", "chat", "nemotron-3.5"],
+	["nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4", "chat", "nemotron-3.5"],
+	["nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-GGUF", "chat", "nemotron-3.5"],
+	["RecursiveSI/flint", "chat", "flint"],
+	["unsloth/flint-v1.1-GGUF", "chat", "flint"],
 	["nvidia/Nemotron-Labs-Audex-30B-A3B", "chat", undefined],
 	["nvidia/Nemotron-Labs-Image-30B-A3B", "chat", undefined],
 	["nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", "chat", undefined],
@@ -1289,4 +1293,41 @@ test("Mistral Small 4 and Devstral families: none/high efforts and vision/contex
 		tools: true,
 		contextWindow: 131072,
 	});
+});
+
+test("Flint and Nemotron 3.5 families: matching, exclusions, variants, and sampling", () => {
+	// Flint: always-thinking coding agent MoE (no toggle/efforts), T=1.0, topP=0.95, topK=20
+	assert.equal(matchFamily(registry, "RecursiveSI/flint")?.id, "flint");
+	assert.equal(matchFamily(registry, "unsloth/flint-v1.1-GGUF")?.id, "flint");
+	assert.equal(matchFamily(registry, "flintstone-7b"), undefined);
+	const fl = family("flint");
+	assert.equal(fl.thinking, undefined);
+	assert.deepEqual(familyCapabilities(fl, "RecursiveSI/flint-v1.1"), {
+		image: false,
+		audio: false,
+		tools: true,
+		contextWindow: 262144,
+	});
+	assert.deepEqual(fl.sampling.on, { temperature: 1, topP: 0.95, topK: 20 });
+
+	// Nemotron 3.5: matches Lightning (text-only), Super-VL (+vision), Bolt (+vision); excludes Cascade 3 & non-chat models
+	assert.equal(matchFamily(registry, "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16")?.id, "nemotron-3.5");
+	assert.equal(matchFamily(registry, "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4")?.id, "nemotron-3.5");
+	assert.equal(matchFamily(registry, "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-GGUF")?.id, "nemotron-3.5");
+	assert.equal(matchFamily(registry, "nvidia/Nemotron-Labs-Cascade-3-30B-A3B")?.id, "nemotron-cascade-3");
+	assert.equal(matchFamily(registry, "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"), undefined);
+	assert.equal(matchFamily(registry, "nvidia/Nemotron-3.5-Parse"), undefined);
+	assert.equal(matchFamily(registry, "nvidia/Nemotron-3.5-Content-Safety"), undefined);
+
+	const n35 = family("nemotron-3.5");
+	const tN35 = resolveThinkingProfile(undefined, n35);
+	assert.ok(tN35);
+	assert.equal(tN35.toggle, true);
+	assert.deepEqual(tN35.efforts, []);
+	assert.equal(tN35.preserveThinking, false);
+	assert.equal(tN35.defaultOn, true);
+	assert.equal(familyCapabilities(n35, "NVIDIA-Nemotron-3.5-Lightning-30B-A3B").image, false);
+	assert.equal(familyCapabilities(n35, "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B").image, true);
+	assert.equal(familyCapabilities(n35, "NVIDIA-Nemotron-3.5-Bolt-74B-A9B").image, true);
+	assert.deepEqual(n35.sampling.on, { temperature: 1, topP: 0.95 });
 });

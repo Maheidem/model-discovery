@@ -2365,6 +2365,12 @@ test("fetchDoctorCacheTelemetry parses vLLM and SGLang Prometheus /metrics with 
 		'vllm:gpu_cache_usage_perc{model_name="m"} 0.55',
 		'vllm:num_requests_running{model_name="m"} 1',
 	].join("\n");
+	const vllmGpuCounterMetrics = [
+		'vllm:gpu_prefix_cache_hits_total{engine="0"} 600',
+		'vllm:gpu_prefix_cache_queries_total{engine="0"} 1000',
+		'vllm:kv_cache_usage_perc{engine="0"} 0.25',
+		'vllm:num_requests_running{engine="0"} 1',
+	].join("\n");
 	const sglangMetrics = [
 		'sglang:cache_hit_rate{tp_rank="0"} 0.90',
 		'sglang:cache_hit_rate{tp_rank="1"} 0.80',
@@ -2383,6 +2389,11 @@ test("fetchDoctorCacheTelemetry parses vLLM and SGLang Prometheus /metrics with 
 		if (req.url === "/vllm-v0/metrics") {
 			res.writeHead(200, { "content-type": "text/plain" });
 			res.end(vllmV0Metrics);
+			return;
+		}
+		if (req.url === "/vllm-gpu-counters/metrics") {
+			res.writeHead(200, { "content-type": "text/plain" });
+			res.end(vllmGpuCounterMetrics);
 			return;
 		}
 		if (req.url === "/sglang/metrics") {
@@ -2432,6 +2443,19 @@ test("fetchDoctorCacheTelemetry parses vLLM and SGLang Prometheus /metrics with 
 			engine: "vLLM",
 			cacheHitPct: 75,
 			kvUsagePct: 55,
+			runningRequests: 1,
+		});
+
+		// Direct vLLM V1 gpu_prefix_cache_*_total counter variant
+		const vGpu = await fetchDoctorCacheTelemetry({
+			name: "vllm-gpu-counters",
+			baseUrl: `${base}/vllm-gpu-counters`,
+			serverType: "vLLM",
+		});
+		assert.deepEqual(vGpu, {
+			engine: "vLLM",
+			cacheHitPct: 60,
+			kvUsagePct: 25,
 			runningRequests: 1,
 		});
 

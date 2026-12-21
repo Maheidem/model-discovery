@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.19.1] - 2026-12-21
+
+### Added
+
+- **Two new bundled model families (`families/index.json` rev `6` → `7`, 40 total families):**
+  - **`flint`** (`families/flint.json`): `RecursiveSI/flint` & `flint-v1.1` (39.8B-A2.5B coding-agent MoE, `262144` context, always-thinking without toggle/effort switch, `temperature: 1.0`, `topP: 0.95`, `topK: 20`).
+  - **`nemotron-3.5`** (`families/nemotron-3.5.json`): NVIDIA Nemotron 3.5 `Lightning-30B-A3B`, `Super-VL-120B-A12B` (+vision), and `Bolt-74B-A9B` (+vision) (`262144` fallback context, `enable_thinking` toggle default on, `temperature: 1.0`, `topP: 0.95`; excludes non-chat/specialized variants such as `asr-streaming`, `Parse`, `Transcribe`, `Rerank`, `Content-Safety`, `Decision`).
+- **vLLM Prometheus `gpu_prefix_cache_*_total` counter fallback (`extensions/providers.ts`):** `parseVllmMetricsTelemetry` now also accepts `vllm:gpu_prefix_cache_hits_total` / `vllm:gpu_prefix_cache_queries_total` before falling back to the V0 `vllm:gpu_prefix_cache_hit_rate` gauge.
+
 ## [0.19.0] - 2026-12-20
 
 ### Added

@@ -1,0 +1,52 @@
+{
+  "id": "nemotron-3.5",
+  "label": "Nemotron 3.5",
+  "sources": [
+    "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+    "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/raw/main/chat_template.jinja",
+    "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/raw/main/generation_config.json",
+    "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/raw/main/chat_template.jinja",
+    "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/raw/main/chat_template.jinja"
+  ],
+  "match": [
+    "nemotron[-_ ]?3[._]5[-_ ]?(?:lightning|super|bolt)"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 262144
+  },
+  "variants": [
+    {
+      "match": [
+        "super[-_ ]?vl|bolt"
+      ],
+      "capabilities": {
+        "image": true
+      }
+    }
+  ],
+  "thinking": {
+    "toggle": true,
+    "efforts": [],
+    "readsPreserve": false,
+    "sendPreserve": false,
+    "defaultOn": true
+  },
+  "sampling": {
+    "off": {
+      "temperature": 1,
+      "topP": 0.95
+    },
+    "on": {
+      "temperature": 1,
+      "topP": 0.95
+    }
+  },
+  "notes": {
+    "scope": "Matches Nemotron 3.5 chat/VLM models (Lightning, Super-VL, Bolt) and intentionally excludes non-chat or specialized models (asr-streaming, Parse, Transcribe, Rerank, Content-Safety, Decision) and Nemotron-Labs-Cascade-3.",
+    "thinking": "Templates read enable_thinking (default true) and truncate_history_thinking (default true, dropping prior reasoning). Super-VL and Bolt also read a custom boolean medium_effort kwarg rather than standard reasoning_effort.",
+    "sampling": "Official generation_config.json and NVIDIA/Unsloth guides agree across Lightning, Super-VL, and Bolt: temperature=1.0, top_p=0.95."
+  }
+}

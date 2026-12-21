@@ -96,7 +96,7 @@ Explicit user `compat` overrides always take precedence.
 
 | Prometheus metric | Doctor field | Notes |
 | --- | --- | --- |
-| `vllm:prefix_cache_hits_total` and `vllm:prefix_cache_queries_total` | `cacheHitPct` | Primary V1 calculation: `(hits / queries) * 100` (summed across label series). |
+| `vllm:prefix_cache_hits_total` / `vllm:gpu_prefix_cache_hits_total` and `vllm:prefix_cache_queries_total` / `vllm:gpu_prefix_cache_queries_total` | `cacheHitPct` | Primary V1 calculation: `(hits / queries) * 100` (summed across label series). |
 | `vllm:gpu_prefix_cache_hit_rate` | `cacheHitPct` | V0 fallback when V1 counters are absent or zero queries; ignores negative sentinel values. |
 | `vllm:kv_cache_usage_perc` or `vllm:gpu_cache_usage_perc` | `kvUsagePct` | Normalized from `[0, 1]` ratio to `%` (averaged across series). |
 | `vllm:num_requests_running` | `runningRequests` | Summed across series. |

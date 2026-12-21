@@ -1,0 +1,36 @@
+{
+  "id": "flint",
+  "label": "Flint",
+  "sources": [
+    "https://huggingface.co/RecursiveSI/flint",
+    "https://huggingface.co/RecursiveSI/flint-v1.1",
+    "https://huggingface.co/RecursiveSI/flint-v1.1/raw/main/chat_template.jinja",
+    "https://huggingface.co/RecursiveSI/flint-v1.1/raw/main/generation_config.json",
+    "https://huggingface.co/RecursiveSI/flint-v1.1/raw/main/config.json"
+  ],
+  "match": [
+    "(?:^|[^a-z0-9])flint(?:[-_ ]?v?\\d+(?:[._]\\d+)?)?(?:$|[^a-z0-9])"
+  ],
+  "capabilities": {
+    "image": false,
+    "audio": false,
+    "tools": true,
+    "contextWindow": 262144
+  },
+  "sampling": {
+    "off": {
+      "temperature": 1,
+      "topP": 0.95,
+      "topK": 20
+    },
+    "on": {
+      "temperature": 1,
+      "topP": 0.95,
+      "topK": 20
+    }
+  },
+  "notes": {
+    "thinking": "Always-thinking coding agent MoE (RecursiveSI/flint and flint-v1.1, 39.8B-A2.5B): chat_template.jinja has no enable_thinking or reasoning_effort switch and renders prior reasoning_content unconditionally inside <think>...</think>. Passing enable_thinking=false on vLLM can leak <think> into content.",
+    "sampling": "Official generation_config.json, model card, and Unsloth guide agree: temperature=1.0, top_p=0.95, top_k=20 (greedy decoding is not recommended)."
+  }
+}

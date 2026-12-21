@@ -2291,8 +2291,12 @@ function prometheusRatioToPct(value: number | undefined): number | undefined {
 
 function parseVllmMetricsTelemetry(text: string | undefined, member?: string): DoctorCacheTelemetry | undefined {
 	if (!text) return undefined;
-	const hits = parsePrometheusMetric(text, "vllm:prefix_cache_hits_total", "sum");
-	const queries = parsePrometheusMetric(text, "vllm:prefix_cache_queries_total", "sum");
+	const hits =
+		parsePrometheusMetric(text, "vllm:prefix_cache_hits_total", "sum") ??
+		parsePrometheusMetric(text, "vllm:gpu_prefix_cache_hits_total", "sum");
+	const queries =
+		parsePrometheusMetric(text, "vllm:prefix_cache_queries_total", "sum") ??
+		parsePrometheusMetric(text, "vllm:gpu_prefix_cache_queries_total", "sum");
 	let cacheHitPct: number | undefined;
 	if (hits !== undefined && queries !== undefined && queries > 0 && hits >= 0) {
 		cacheHitPct = roundPct(Math.min(100, (hits / queries) * 100));
